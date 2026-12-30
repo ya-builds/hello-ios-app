@@ -1047,32 +1047,48 @@ private struct HTMLDocument {
 
 
 /// Chapter headings and episode titles read from a
-/// saved contents page, in the page's own order:
-/// an element matching the domain's chapter-heading
-/// markers (by id, class or tag name) starts a
-/// chapter, and every known episode link after it
-/// belongs to that chapter until the next heading.
+/// contents page when that page is saved, in the
+/// page's own order: an element matching the
+/// domain's chapter-heading markers (by id, class
+/// or tag name) starts a chapter, and every episode
+/// link after it belongs to that chapter until the
+/// next heading. The result is recorded in the
+/// database at save time; opening the contents
+/// never reads a contents page again, however many
+/// episodes the work has.
+///
 /// The judgement is generic — the markers are the
-/// domain's registered wordings, and an episode is
-/// a link whose address is already known as one of
-/// this work's episodes (chain, remembered list or
-/// saved pages), so links to other works on the
-/// same page never enter. Nothing is fetched: the
-/// caller passes the saved contents pages' HTML in
-/// contents order, and the heading carries across
-/// a contents page boundary (a chapter that starts
-/// on an earlier contents page does not repeat its
-/// heading at the top of the next one).
+/// domain's registered wordings, and a link is one
+/// of this work's episodes when its address is
+/// already known as one (chain, remembered list,
+/// saved pages or an earlier contents record), or
+/// when it stands under a registered contents
+/// page's own path on the same host (the work's
+/// contents at /work/ and its episodes at
+/// /work/<episode>), or when it matches the
+/// domain's registered novel-page patterns. Links
+/// to other works on the same page meet none of
+/// these and never enter. A chapter that starts on
+/// an earlier contents page does not repeat its
+/// heading at the top of the next one, so the
+/// caller seeds `initialHeading` from the records
+/// of the earlier contents pages.
 enum NovelContentsChapterParser {
     struct Assignment: Equatable {
+        var urlString: String
         var chapterHeading: String?
         var title: String?
+        var contentsIndex: Int
+        var contentsOrder: Int
     }
 
     static func parse(
-        pages: [(html: String, pageURL: URL)],
+        page: (html: String, pageURL: URL,
+               contentsIndex: Int),
         settings: NovelDomainSettings,
-        knownEpisodeKeys: Set<String>
+        knownEpisodeKeys: Set<String>,
+        contentsURLs: [URL],
+        initialHeading: String?
     ) -> [String: Assignment] {
         let headingWordings =
             settings.effectiveChapterHeadingWording
@@ -1081,69 +1097,100 @@ enum NovelContentsChapterParser {
         // work without chapters (or a domain whose
         // heading marker is still unregistered)
         // still gets its episode titles.
-        guard !knownEpisodeKeys.isEmpty
-        else { return [:] }
-        var result: [String: Assignment] = [:]
-        var currentHeading: String?
-        for page in pages {
-            let document = HTMLDocument.parse(page.html)
-            // Heading elements, outermost only: a
-            // marker matching both a container and
-            // the element inside it is one heading.
-            var headingOrders: [Int: String] = [:]
-            var headingElements: [HTMLNode] = []
-            for element in document.elements {
-                guard element.tag != "script",
-                      element.tag != "style",
-                      element.tag != "head",
-                      headingWordings.contains(where: {
-                          $0.matches(
-                              element.attributes["id"]
-                                  ?? "")
-                              || $0.matches(
-                                  element.attributes[
-                                      "class"] ?? "")
-                              || $0.matches(element.tag)
-                      }),
-                      !headingElements.contains(where: {
-                          isAncestor($0, of: element)
-                      })
-                else { continue }
-                let text = element.textContent(
-                    keepFurigana: settings.keepsFurigana)
-                    .split(whereSeparator: {
-                        $0.isWhitespace
-                    })
-                    .joined(separator: " ")
-                guard !text.isEmpty else { continue }
-                headingElements.append(element)
-                headingOrders[element.order] = text
+        let contentsKeys = Set(contentsURLs.map(
+            PageArchiveStore.normalizedURLKey))
+        func isEpisodeLink(_ url: URL) -> Bool {
+            let key = PageArchiveStore
+                .normalizedURLKey(url)
+            if contentsKeys.contains(key) { return false }
+            if knownEpisodeKeys.contains(key) {
+                return true
             }
-            for element in document.elements {
-                if let heading =
-                    headingOrders[element.order] {
-                    currentHeading = heading
-                    continue
+            guard url.host == page.pageURL.host
+            else { return false }
+            // Under a contents page's own path: the
+            // contents path itself is the work, and
+            // anything below it on the same host is
+            // part of the work. A contents path of
+            // "/" names no work, so it admits nothing
+            // on its own.
+            for contentsURL in contentsURLs
+            where contentsURL.host == url.host {
+                var base = contentsURL.path
+                if !base.hasSuffix("/") { base += "/" }
+                if base != "/",
+                   url.path.hasPrefix(base),
+                   url.path.count > base.count {
+                    return true
                 }
-                guard element.tag == "a",
-                      let href = element.attributes["href"],
-                      let resolved = URL(
-                          string: href,
-                          relativeTo: page.pageURL)?
-                          .absoluteURL
-                else { continue }
-                let key = PageArchiveStore
-                    .normalizedURLKey(resolved)
-                guard knownEpisodeKeys.contains(key),
-                      result[key] == nil
-                else { continue }
-                result[key] = Assignment(
-                    chapterHeading: currentHeading,
-                    title: episodeTitle(
-                        of: element,
-                        keepFurigana:
-                            settings.keepsFurigana))
             }
+            return settings
+                .matchesEpisodeRegexPatterns(url)
+        }
+        var result: [String: Assignment] = [:]
+        var currentHeading = initialHeading
+        var order = 0
+        let document = HTMLDocument.parse(page.html)
+        // Heading elements, outermost only: a
+        // marker matching both a container and
+        // the element inside it is one heading.
+        var headingOrders: [Int: String] = [:]
+        var headingElements: [HTMLNode] = []
+        for element in document.elements {
+            guard element.tag != "script",
+                  element.tag != "style",
+                  element.tag != "head",
+                  headingWordings.contains(where: {
+                      $0.matches(
+                          element.attributes["id"]
+                              ?? "")
+                          || $0.matches(
+                              element.attributes[
+                                  "class"] ?? "")
+                          || $0.matches(element.tag)
+                  }),
+                  !headingElements.contains(where: {
+                      isAncestor($0, of: element)
+                  })
+            else { continue }
+            let text = element.textContent(
+                keepFurigana: settings.keepsFurigana)
+                .split(whereSeparator: {
+                    $0.isWhitespace
+                })
+                .joined(separator: " ")
+            guard !text.isEmpty else { continue }
+            headingElements.append(element)
+            headingOrders[element.order] = text
+        }
+        for element in document.elements {
+            if let heading =
+                headingOrders[element.order] {
+                currentHeading = heading
+                continue
+            }
+            guard element.tag == "a",
+                  let href = element.attributes["href"],
+                  let resolved = URL(
+                      string: href,
+                      relativeTo: page.pageURL)?
+                      .absoluteURL
+            else { continue }
+            let key = PageArchiveStore
+                .normalizedURLKey(resolved)
+            guard isEpisodeLink(resolved),
+                  result[key] == nil
+            else { continue }
+            result[key] = Assignment(
+                urlString: resolved.absoluteString,
+                chapterHeading: currentHeading,
+                title: episodeTitle(
+                    of: element,
+                    keepFurigana:
+                        settings.keepsFurigana),
+                contentsIndex: page.contentsIndex,
+                contentsOrder: order)
+            order += 1
         }
         return result
     }
@@ -1246,6 +1293,85 @@ enum NovelBodyExtractionService {
         try? await Task.sleep(for: .seconds(seconds))
     }
 
+    /// Reads one contents page being saved and
+    /// records every episode it names (title and
+    /// the chapter heading it belongs to) in the
+    /// database. The heading a chapter started
+    /// under on an earlier contents page carries
+    /// over from those pages' records, so saving
+    /// the contents pages in order records the
+    /// whole work; a contents page saved before
+    /// the earlier ones records its own headings
+    /// and leaves the carried heading to be filled
+    /// when the earlier page is saved.
+    private static func recordContentsPage(
+        item: LinkItem, pageURL: URL,
+        contentsIndex: Int, html: String,
+        settings: NovelDomainSettings,
+        store: NovelStore
+    ) {
+        var knownKeys = Set(
+            store.episodeList(for: item.id).map(
+                PageArchiveStore.normalizedURLKey))
+        for chain in store.episodeChainsByItem[
+            item.id.uuidString] ?? [] {
+            for urlString in chain {
+                if let url = URL(string: urlString) {
+                    knownKeys.insert(
+                        PageArchiveStore
+                            .normalizedURLKey(url))
+                }
+            }
+        }
+        for entry in CoreDatabase.savedPageCatalog(
+            siteID: item.id) {
+            knownKeys.insert(entry.normalizedURL)
+        }
+        let held = CoreDatabase
+            .loadNovelContentsRecords(siteID: item.id)
+        for record in held {
+            knownKeys.insert(record.normalizedURL)
+        }
+        let initialHeading = held
+            .filter {
+                ($0.contentsIndex ?? Int.max)
+                    < contentsIndex
+                    && $0.chapterHeading != nil
+            }
+            .max {
+                ($0.contentsIndex ?? 0,
+                 $0.contentsOrder ?? 0)
+                    < ($1.contentsIndex ?? 0,
+                       $1.contentsOrder ?? 0)
+            }?.chapterHeading
+        let assignments = NovelContentsChapterParser
+            .parse(
+                page: (html: html, pageURL: pageURL,
+                       contentsIndex: contentsIndex),
+                settings: settings,
+                knownEpisodeKeys: knownKeys,
+                contentsURLs:
+                    store.contentsURLs(for: item),
+                initialHeading: initialHeading)
+        let records = assignments
+            .sorted { $0.value.contentsOrder
+                < $1.value.contentsOrder }
+            .map { key, assignment in
+                NovelContentsRecord(
+                    urlString: assignment.urlString,
+                    normalizedURL: key,
+                    title: assignment.title,
+                    chapterHeading:
+                        assignment.chapterHeading,
+                    contentsIndex:
+                        assignment.contentsIndex,
+                    contentsOrder:
+                        assignment.contentsOrder)
+            }
+        CoreDatabase.mergeNovelContentsRecords(
+            siteID: item.id, records: records)
+    }
+
     static func prepare(
         itemID: UUID, registeredURL: URL?,
         pageURL: URL, archiveData: Data,
@@ -1257,9 +1383,6 @@ enum NovelBodyExtractionService {
                 forHost: pageURL.host) != nil
         else { return Prepared() }
         let item = store.registration(for: itemID)
-        if let item, store.isContentsURL(pageURL, for: item) {
-            return Prepared()
-        }
         guard let html = PageArchiveStore
             .mainResourceHTML(from: archiveData)
         else { return Prepared() }
@@ -1279,6 +1402,22 @@ enum NovelBodyExtractionService {
         }
         let settings = store.domainSettings(
             forHost: pageURL.host)
+        // A contents page extracts no body text.
+        // Saving it is the one moment its chapter
+        // headings and episode titles are read and
+        // recorded in the database, so opening the
+        // contents later reads records alone and
+        // never this page again.
+        if let item,
+           let contentsIndex = store.contentsIndex(
+               of: pageURL, for: item) {
+            recordContentsPage(
+                item: item, pageURL: pageURL,
+                contentsIndex: contentsIndex,
+                html: html, settings: settings,
+                store: store)
+            return Prepared()
+        }
         let links = NovelLinkDetector.judgeHTML(
             html: html, currentURL: pageURL,
             item: item, store: store)

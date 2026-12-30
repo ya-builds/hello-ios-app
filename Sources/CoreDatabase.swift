@@ -109,6 +109,12 @@ struct SavedPageCatalogEntry: Codable, Equatable, Identifiable {
     /// non-novel page); such a page simply carries no
     /// relation in the catalogue.
     var novelTitle: String? = nil
+    /// Chapter heading recorded at save time, when
+    /// the page itself carries one (the chapter's
+    /// first page on some sites). Nil on the pages
+    /// after it and on pages saved before headings
+    /// were recorded.
+    var novelChapterHeading: String? = nil
     var novelPreviousURL: String? = nil
     var novelNextURL: String? = nil
     var hasNovelText: Bool = false
@@ -122,6 +128,7 @@ struct SavedPageCatalogEntry: Codable, Equatable, Identifiable {
         etag: String?, lastModified: String?,
         byteCount: Int64, extractedByteCount: Int64 = 0,
         novelTitle: String? = nil,
+        novelChapterHeading: String? = nil,
         novelPreviousURL: String? = nil,
         novelNextURL: String? = nil,
         hasNovelText: Bool = false
@@ -137,6 +144,7 @@ struct SavedPageCatalogEntry: Codable, Equatable, Identifiable {
         self.byteCount = byteCount
         self.extractedByteCount = extractedByteCount
         self.novelTitle = novelTitle
+        self.novelChapterHeading = novelChapterHeading
         self.novelPreviousURL = novelPreviousURL
         self.novelNextURL = novelNextURL
         self.hasNovelText = hasNovelText
@@ -146,7 +154,8 @@ struct SavedPageCatalogEntry: Codable, Equatable, Identifiable {
         case siteID, urlString, normalizedURL, fileName
         case savedAt, firstSavedAt, etag, lastModified
         case byteCount, extractedByteCount
-        case novelTitle, novelPreviousURL, novelNextURL
+        case novelTitle, novelChapterHeading
+        case novelPreviousURL, novelNextURL
         case hasNovelText
     }
 
@@ -175,6 +184,8 @@ struct SavedPageCatalogEntry: Codable, Equatable, Identifiable {
             Int64.self, forKey: .extractedByteCount) ?? 0
         novelTitle = try container.decodeIfPresent(
             String.self, forKey: .novelTitle)
+        novelChapterHeading = try container.decodeIfPresent(
+            String.self, forKey: .novelChapterHeading)
         novelPreviousURL = try container.decodeIfPresent(
             String.self, forKey: .novelPreviousURL)
         novelNextURL = try container.decodeIfPresent(
@@ -182,6 +193,39 @@ struct SavedPageCatalogEntry: Codable, Equatable, Identifiable {
         hasNovelText = try container.decodeIfPresent(
             Bool.self, forKey: .hasNovelText) ?? false
     }
+}
+
+/// One episode's contents record: the episode title
+/// and the chapter heading it belongs to, recorded
+/// in the database when a page is saved or extracted
+/// (the episode page itself, or a contents page
+/// naming the episode), never by re-reading a saved
+/// contents page when the contents is opened. The
+/// heading is the chapter the episode belongs to,
+/// not only the heading printed above it: the
+/// contents shows it once, where it first appears,
+/// and not again while the same heading continues.
+/// Kept apart from the saved-page catalogue because
+/// an episode that is not saved yet can already have
+/// a title and a heading from a contents page, and
+/// deleting a saved page does not delete them.
+/// Travels in backups with the other novel records;
+/// an older backup without it keeps the current
+/// records, like the episode chains.
+struct NovelContentsRecord: Codable, Equatable {
+    var urlString: String
+    var normalizedURL: String
+    var title: String? = nil
+    var chapterHeading: String? = nil
+    /// Which registered contents page named this
+    /// episode (0-based, registration order) and its
+    /// order on that page, when the record came from
+    /// a contents page. Lets a later contents page
+    /// carry the heading across the page boundary
+    /// from the records alone. Nil for a record that
+    /// only ever came from the episode page itself.
+    var contentsIndex: Int? = nil
+    var contentsOrder: Int? = nil
 }
 
 /// Episode numbers of one novel registration, held in
@@ -679,6 +723,18 @@ enum CoreDatabaseSchema {
             )
             """,
             """
+            CREATE TABLE IF NOT EXISTS novel_contents_records (
+                site_id TEXT NOT NULL,
+                normalized_url TEXT NOT NULL,
+                url TEXT NOT NULL,
+                title TEXT,
+                chapter_heading TEXT,
+                contents_index INTEGER,
+                contents_order INTEGER,
+                PRIMARY KEY (site_id, normalized_url)
+            )
+            """,
+            """
             CREATE TABLE IF NOT EXISTS saved_pages (
                 site_id TEXT NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
                 normalized_url TEXT NOT NULL,
@@ -691,6 +747,7 @@ enum CoreDatabaseSchema {
                 byte_count INTEGER NOT NULL DEFAULT 0,
                 extracted_byte_count INTEGER NOT NULL DEFAULT 0,
                 novel_title TEXT,
+                novel_chapter_heading TEXT,
                 novel_previous_url TEXT,
                 novel_next_url TEXT,
                 has_novel_text INTEGER NOT NULL DEFAULT 0,
@@ -824,6 +881,24 @@ enum CoreDatabaseSchema {
                 progress_text TEXT
             )
             """)
+        // Contents records (episode title / chapter
+        // heading per episode), added with the held
+        // contents. Existing databases gain an empty
+        // table; records are written at the next save
+        // or extraction of each page, and nothing
+        // already stored is converted.
+        try db.execute("""
+            CREATE TABLE IF NOT EXISTS novel_contents_records (
+                site_id TEXT NOT NULL,
+                normalized_url TEXT NOT NULL,
+                url TEXT NOT NULL,
+                title TEXT,
+                chapter_heading TEXT,
+                contents_index INTEGER,
+                contents_order INTEGER,
+                PRIMARY KEY (site_id, normalized_url)
+            )
+            """)
         try db.execute("""
             CREATE TABLE IF NOT EXISTS saved_pages (
                 site_id TEXT NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
@@ -837,6 +912,7 @@ enum CoreDatabaseSchema {
                 byte_count INTEGER NOT NULL DEFAULT 0,
                 extracted_byte_count INTEGER NOT NULL DEFAULT 0,
                 novel_title TEXT,
+                novel_chapter_heading TEXT,
                 novel_previous_url TEXT,
                 novel_next_url TEXT,
                 has_novel_text INTEGER NOT NULL DEFAULT 0,
@@ -865,6 +941,7 @@ enum CoreDatabaseSchema {
             ("extracted_byte_count",
              "INTEGER NOT NULL DEFAULT 0"),
             ("novel_title", "TEXT"),
+            ("novel_chapter_heading", "TEXT"),
             ("novel_previous_url", "TEXT"),
             ("novel_next_url", "TEXT"),
             ("has_novel_text",
@@ -3436,6 +3513,7 @@ extension CoreDatabase {
                 + "\(column("byte_count")),"
                 + "\(column("extracted_byte_count")),"
                 + "\(column("novel_title")),"
+                + "\(column("novel_chapter_heading")),"
                 + "\(column("novel_previous_url")),"
                 + "\(column("novel_next_url")),"
                 + "\(column("has_novel_text")) "
@@ -3443,7 +3521,7 @@ extension CoreDatabase {
                 + "ORDER BY \(order)",
             values: siteValues
         ).compactMap { row in
-            guard row.count == 14,
+            guard row.count == 15,
                   let siteText = row[0].string,
                   let siteID = UUID(uuidString: siteText),
                   let url = row[1].string,
@@ -3461,9 +3539,10 @@ extension CoreDatabase {
                 byteCount: row[8].int ?? 0,
                 extractedByteCount: row[9].int ?? 0,
                 novelTitle: row[10].string,
-                novelPreviousURL: row[11].string,
-                novelNextURL: row[12].string,
-                hasNovelText: row[13].int == 1)
+                novelChapterHeading: row[11].string,
+                novelPreviousURL: row[12].string,
+                novelNextURL: row[13].string,
+                hasNovelText: row[14].int == 1)
         }
     }
 
@@ -3502,6 +3581,7 @@ extension CoreDatabase {
             .int(entry.byteCount),
             .int(entry.extractedByteCount),
             CoreJSON.text(entry.novelTitle),
+            CoreJSON.text(entry.novelChapterHeading),
             CoreJSON.text(entry.novelPreviousURL),
             CoreJSON.text(entry.novelNextURL),
             .int(entry.hasNovelText ? 1 : 0)
@@ -3510,7 +3590,8 @@ extension CoreDatabase {
             "SELECT site_id,normalized_url,url,file_name,saved_at,"
                 + "first_saved_at,etag,last_modified,byte_count,"
                 + "extracted_byte_count,novel_title,"
-                + "novel_previous_url,novel_next_url,"
+                + "novel_chapter_heading,novel_previous_url,"
+                + "novel_next_url,"
                 + "has_novel_text "
                 + "FROM saved_pages "
                 + "WHERE site_id = ? AND normalized_url = ?",
@@ -3522,9 +3603,9 @@ extension CoreDatabase {
                 site_id,normalized_url,url,file_name,saved_at,
                 first_saved_at,etag,last_modified,byte_count,
                 extracted_byte_count,novel_title,
-                novel_previous_url,novel_next_url,
-                has_novel_text)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                novel_chapter_heading,novel_previous_url,
+                novel_next_url,has_novel_text)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(site_id,normalized_url) DO UPDATE SET
                 url=excluded.url,
                 file_name=excluded.file_name,
@@ -3536,6 +3617,8 @@ extension CoreDatabase {
                 extracted_byte_count=
                     excluded.extracted_byte_count,
                 novel_title=excluded.novel_title,
+                novel_chapter_heading=
+                    excluded.novel_chapter_heading,
                 novel_previous_url=
                     excluded.novel_previous_url,
                 novel_next_url=excluded.novel_next_url,
@@ -4269,6 +4352,7 @@ extension CoreDatabase {
             "day_records", "done_history",
             "novel_progress", "novel_episodes",
             "novel_episode_chains", "novel_episode_numbers",
+            "novel_contents_records",
             "saved_pages",
             "points_account", "point_unlocks",
             "point_awards", "health_awards",
@@ -4433,6 +4517,235 @@ extension CoreDatabase {
         }
     }
 
+
+    // MARK: Novel contents records
+
+    private static func novelContentsRecordsTableExists(
+        in db: SQLiteConnection
+    ) throws -> Bool {
+        let tables = try db.query(
+            "SELECT name FROM sqlite_master "
+                + "WHERE type = 'table' AND name = "
+                + "'novel_contents_records'")
+        return !tables.isEmpty
+    }
+
+    /// Merges records into one registration's rows.
+    /// A field the new record does not carry keeps
+    /// the recorded one: an episode page after a
+    /// chapter's first page carries no heading, and
+    /// that must not erase the heading a contents
+    /// page (or the chapter's first page) recorded.
+    /// A field it does carry replaces the old one,
+    /// so a renamed chapter or episode title follows
+    /// at the next save of a page naming it.
+    private static func mergeNovelContentsRecords(
+        siteID: UUID,
+        records: [NovelContentsRecord],
+        in db: SQLiteConnection
+    ) throws {
+        guard try novelContentsRecordsTableExists(in: db)
+        else { return }
+        let exists = try db.query(
+            "SELECT 1 FROM sites WHERE id = ?",
+            values: [.text(siteID.uuidString)])
+        guard !exists.isEmpty else { return }
+        for record in records {
+            guard !record.normalizedURL.isEmpty,
+                  record.title != nil
+                    || record.chapterHeading != nil
+            else { continue }
+            try db.execute(
+                """
+                INSERT INTO novel_contents_records(
+                    site_id,normalized_url,url,title,
+                    chapter_heading,contents_index,
+                    contents_order)
+                VALUES(?,?,?,?,?,?,?)
+                ON CONFLICT(site_id,normalized_url)
+                DO UPDATE SET
+                    url=excluded.url,
+                    title=COALESCE(
+                        excluded.title, title),
+                    chapter_heading=COALESCE(
+                        excluded.chapter_heading,
+                        chapter_heading),
+                    contents_index=COALESCE(
+                        excluded.contents_index,
+                        contents_index),
+                    contents_order=CASE
+                        WHEN excluded.contents_index
+                            IS NOT NULL
+                        THEN excluded.contents_order
+                        ELSE contents_order END
+                """,
+                values: [
+                    .text(siteID.uuidString),
+                    .text(record.normalizedURL),
+                    .text(record.urlString),
+                    CoreJSON.text(record.title),
+                    CoreJSON.text(record.chapterHeading),
+                    record.contentsIndex.map {
+                        .int(Int64($0))
+                    } ?? .null,
+                    record.contentsOrder.map {
+                        .int(Int64($0))
+                    } ?? .null
+                ])
+        }
+    }
+
+    /// Records written at save / extraction time,
+    /// merged into the database in one transaction.
+    /// A contents page naming a thousand episodes
+    /// writes its thousand rows here, once, instead
+    /// of the contents reading the page again.
+    static func mergeNovelContentsRecords(
+        siteID: UUID,
+        records: [NovelContentsRecord]
+    ) {
+        guard !records.isEmpty, !protected("novel"),
+              databaseExists || legacyDataExists
+        else { return }
+        try? transaction {
+            try withDatabase { db in
+                try mergeNovelContentsRecords(
+                    siteID: siteID, records: records,
+                    in: db)
+            }
+        }
+    }
+
+    /// One registration's contents records. Empty
+    /// when there is no readable database or the
+    /// table does not exist yet; the contents then
+    /// shows episode numbers alone until a save or
+    /// extraction records titles and headings.
+    static func loadNovelContentsRecords(
+        siteID: UUID
+    ) -> [NovelContentsRecord] {
+        loadNovelContentsRecords(siteIDs: [siteID])
+    }
+
+    static func loadNovelContentsRecords(
+        siteIDs: [UUID]
+    ) -> [NovelContentsRecord] {
+        guard !siteIDs.isEmpty else { return [] }
+        prepareForUse()
+        guard databaseExists,
+              let rows = try? withDatabase({ db in
+                  guard try novelContentsRecordsTableExists(
+                      in: db)
+                  else { return [[CoreDatabaseValue]]() }
+                  let placeholders = siteIDs
+                      .map { _ in "?" }
+                      .joined(separator: ",")
+                  return try db.query(
+                      "SELECT normalized_url,url,title,"
+                          + "chapter_heading,contents_index,"
+                          + "contents_order "
+                          + "FROM novel_contents_records "
+                          + "WHERE site_id IN (\(placeholders))",
+                      values: siteIDs.map {
+                          .text($0.uuidString)
+                      })
+              })
+        else { return [] }
+        return rows.compactMap { row in
+            guard row.count == 6,
+                  let normalized = row[0].string,
+                  let url = row[1].string
+            else { return nil }
+            return NovelContentsRecord(
+                urlString: url,
+                normalizedURL: normalized,
+                title: row[2].string,
+                chapterHeading: row[3].string,
+                contentsIndex: row[4].int.map(Int.init),
+                contentsOrder: row[5].int.map(Int.init))
+        }
+    }
+
+    /// Every registration's contents records, by
+    /// site ID string, for a backup.
+    static func loadAllNovelContentsRecords()
+        -> [String: [NovelContentsRecord]]
+    {
+        prepareForUse()
+        guard databaseExists,
+              let rows = try? withDatabase({ db in
+                  guard try novelContentsRecordsTableExists(
+                      in: db)
+                  else { return [[CoreDatabaseValue]]() }
+                  return try db.query(
+                      "SELECT site_id,normalized_url,url,"
+                          + "title,chapter_heading,"
+                          + "contents_index,contents_order "
+                          + "FROM novel_contents_records "
+                          + "ORDER BY site_id,contents_index,"
+                          + "contents_order,normalized_url")
+              })
+        else { return [:] }
+        var result: [String: [NovelContentsRecord]] = [:]
+        for row in rows where row.count == 7 {
+            guard let key = row[0].string,
+                  let normalized = row[1].string,
+                  let url = row[2].string
+            else { continue }
+            result[key, default: []].append(
+                NovelContentsRecord(
+                    urlString: url,
+                    normalizedURL: normalized,
+                    title: row[3].string,
+                    chapterHeading: row[4].string,
+                    contentsIndex: row[5].int.map(Int.init),
+                    contentsOrder: row[6].int.map(Int.init)))
+        }
+        return result
+    }
+
+    /// Drops contents records: every registration's
+    /// when `siteID` is nil (a replace restore
+    /// carrying its own records), else one
+    /// registration's (an add restore overwriting
+    /// that site's records with the file's).
+    static func clearNovelContentsRecords(
+        siteID: UUID? = nil
+    ) {
+        guard !protected("novel"),
+              databaseExists || legacyDataExists
+        else { return }
+        try? transaction {
+            try withDatabase { db in
+                guard try novelContentsRecordsTableExists(
+                    in: db)
+                else { return }
+                if let siteID {
+                    try db.execute(
+                        "DELETE FROM novel_contents_records "
+                            + "WHERE site_id = ?",
+                        values: [.text(siteID.uuidString)])
+                } else {
+                    try db.execute(
+                        "DELETE FROM novel_contents_records")
+                }
+            }
+        }
+    }
+
+    /// Copies one registration's contents records to
+    /// another (duplication, like the position and
+    /// the chains).
+    static func copyNovelContentsRecords(
+        from sourceID: UUID, to targetID: UUID
+    ) {
+        let records = loadNovelContentsRecords(
+            siteID: sourceID)
+        guard !records.isEmpty else { return }
+        mergeNovelContentsRecords(
+            siteID: targetID, records: records)
+    }
+
     @discardableResult
     static func upsertSavedPageCatalog(
         _ entry: SavedPageCatalogEntry
@@ -4485,6 +4798,24 @@ extension CoreDatabase {
                         ])
                 }
                 try upsertSavedPage(entry, in: db)
+                // The same save records the episode
+                // title / chapter heading the page
+                // carried, so the contents reads the
+                // database alone. A page carrying
+                // neither leaves any record standing.
+                if entry.novelTitle != nil
+                    || entry.novelChapterHeading != nil {
+                    try mergeNovelContentsRecords(
+                        siteID: entry.siteID,
+                        records: [NovelContentsRecord(
+                            urlString: entry.urlString,
+                            normalizedURL:
+                                entry.normalizedURL,
+                            title: entry.novelTitle,
+                            chapterHeading:
+                                entry.novelChapterHeading)],
+                        in: db)
+                }
             }
             }
             return true
@@ -4663,6 +4994,10 @@ extension CoreDatabase {
                             + "WHERE site_id = ?",
                         values: [.text(id.uuidString)])
                     try db.execute(
+                        "DELETE FROM novel_contents_records "
+                            + "WHERE site_id = ?",
+                        values: [.text(id.uuidString)])
+                    try db.execute(
                         "DELETE FROM sites WHERE id = ?",
                         values: [.text(id.uuidString)])
                 }
@@ -4765,6 +5100,10 @@ extension CoreDatabase {
                             values: [.text(id.uuidString)])
                         try db.execute(
                             "DELETE FROM novel_episode_numbers "
+                                + "WHERE site_id = ?",
+                            values: [.text(id.uuidString)])
+                        try db.execute(
+                            "DELETE FROM novel_contents_records "
                                 + "WHERE site_id = ?",
                             values: [.text(id.uuidString)])
                         try db.execute(

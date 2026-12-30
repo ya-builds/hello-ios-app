@@ -1981,6 +1981,8 @@ enum PageArchiveStore {
                         byteCount: byteCount,
                         extractedByteCount: page.novelBytes,
                         novelTitle: page.novelTitle,
+                        novelChapterHeading:
+                            page.novelChapterHeading,
                         novelPreviousURL:
                             page.novelPreviousURL,
                         novelNextURL: page.novelNextURL,
@@ -2346,6 +2348,8 @@ enum PageArchiveStore {
                         extractedByteCount:
                             installed.novelBytes,
                         novelTitle: metadata.novelTitle,
+                        novelChapterHeading:
+                            metadata.novelChapterHeading,
                         novelPreviousURL:
                             metadata.novelPreviousURL,
                         novelNextURL: metadata.novelNextURL,
@@ -2423,6 +2427,8 @@ enum PageArchiveStore {
                     byteCount: byteCount,
                     extractedByteCount: page.novelBytes,
                     novelTitle: page.novelTitle,
+                    novelChapterHeading:
+                        page.novelChapterHeading,
                     novelPreviousURL: page.novelPreviousURL,
                     novelNextURL: page.novelNextURL,
                     hasNovelText: page.hasNovelText))
@@ -2860,6 +2866,8 @@ enum PageArchiveStore {
                             extractedByteCount:
                                 page.extractedByteCount,
                             novelTitle: page.novelTitle,
+                            novelChapterHeading:
+                                page.novelChapterHeading,
                             novelPreviousURL:
                                 page.novelPreviousURL,
                             novelNextURL: page.novelNextURL,
@@ -2998,6 +3006,8 @@ enum PageArchiveStore {
                             extractedByteCount:
                                 page.extractedByteCount,
                             novelTitle: page.novelTitle,
+                            novelChapterHeading:
+                                page.novelChapterHeading,
                             novelPreviousURL:
                                 page.novelPreviousURL,
                             novelNextURL: page.novelNextURL,
@@ -3203,6 +3213,8 @@ enum PageArchiveStore {
                         byteCount: byteCount,
                         extractedByteCount: page.novelBytes,
                         novelTitle: page.novelTitle,
+                        novelChapterHeading:
+                            page.novelChapterHeading,
                         novelPreviousURL:
                             page.novelPreviousURL,
                         novelNextURL: page.novelNextURL,
@@ -3524,6 +3536,8 @@ enum PageArchiveStore {
                         extractedByteCount:
                             page.novelBytes,
                         novelTitle: metadata.novelTitle,
+                        novelChapterHeading:
+                            metadata.novelChapterHeading,
                         novelPreviousURL:
                             metadata.novelPreviousURL,
                         novelNextURL: metadata.novelNextURL,
@@ -3724,6 +3738,8 @@ enum PageArchiveStore {
                         byteCount: byteCount,
                         extractedByteCount: page.novelBytes,
                         novelTitle: page.novelTitle,
+                        novelChapterHeading:
+                            page.novelChapterHeading,
                         novelPreviousURL:
                             page.novelPreviousURL,
                         novelNextURL: page.novelNextURL,

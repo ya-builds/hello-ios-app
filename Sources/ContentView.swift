@@ -1961,6 +1961,12 @@ struct SettingsBackup: Codable {
     var novelEpisodeChains: [String: [[String]]]? = nil
     var novelEpisodeChainStarts: [String: [String]]? = nil
     var novelEpisodeChainEnds: [String: [String]]? = nil
+    /// Episode titles and chapter headings recorded
+    /// in the database at save / extraction time.
+    /// Optional so older backup files still decode;
+    /// missing keeps the current records on restore.
+    var novelContentsRecords:
+        [String: [NovelContentsRecord]]? = nil
     var appearance: AppearanceBackup?
     var behavior: BehaviorBackup?
     var tasks: TaskBackup?
@@ -2047,7 +2053,8 @@ struct SettingsBackup: Codable {
              novelSettings,
              novelProgress, novelEpisodeLists,
              novelEpisodeChains, novelEpisodeChainStarts,
-             novelEpisodeChainEnds, appearance, behavior,
+             novelEpisodeChainEnds, novelContentsRecords,
+             appearance, behavior,
              tasks, notifications, taskAddPermissions, appLock,
              shareSiteConfirmation, backupMain, backupSync,
              backupSyncDestinations,
@@ -2654,6 +2661,7 @@ extension SettingsBackup {
             novelEpisodeChains: nil,
             novelEpisodeChainStarts: nil,
             novelEpisodeChainEnds: nil,
+            novelContentsRecords: nil,
             appearance: nil,
             behavior: nil,
             tasks: nil,
@@ -2798,6 +2806,11 @@ extension SettingsBackup {
                 [String].self,
                 forKey: .novelEpisodeChainEnds,
                 label: "小説の話のつながり")
+        novelContentsRecords =
+            container.tolerantOptionalDictionary(
+                [NovelContentsRecord].self,
+                forKey: .novelContentsRecords,
+                label: "小説の目次記録")
         appearance = container.tolerantOptional(
             AppearanceBackup.self, forKey: .appearance, label: "見た目設定")
         behavior = container.tolerantOptional(
@@ -13064,6 +13077,8 @@ struct ContentView: View {
                     settings.novelEpisodeChainStarts,
                 episodeChainEnds:
                     settings.novelEpisodeChainEnds,
+                contentsRecords:
+                    settings.novelContentsRecords,
                 replace: options.novel == .replace,
                 overwriteConflicts: options.novelConflict == .overwrite,
                 idMap: linkIDMap
@@ -14791,6 +14806,7 @@ struct ContentView: View {
                 "novelEpisodeLists", "novelEpisodeChains",
                 "novelEpisodeChainStarts",
                 "novelEpisodeChainEnds",
+                "novelContentsRecords",
                 "appearance", "behavior",
                 "tasks", "notifications", "taskAddPermissions",
                 "appLock", "shareSiteConfirmation",
@@ -14925,6 +14941,7 @@ struct ImportBackupView: View {
             || backup.settings?.novelProgress != nil
             || backup.settings?.novelEpisodeLists != nil
             || backup.settings?.novelEpisodeChains != nil
+            || backup.settings?.novelContentsRecords != nil
     }
     private var hasRecords: Bool {
         backup.dayRecords != nil || backup.doneHistory != nil

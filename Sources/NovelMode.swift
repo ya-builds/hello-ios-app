@@ -594,6 +594,52 @@ struct NovelDomainSettings: Codable, Equatable {
         }
     }
 
+    /// The registered novel-page patterns, compiled.
+    /// A pattern that does not compile is ignored on
+    /// its own; the rest still filter.
+    var compiledEpisodeRegexPatterns:
+        [NSRegularExpression] {
+        episodeRegexPatterns
+            .map {
+                $0.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+            }
+            .filter { !$0.isEmpty }
+            .compactMap {
+                try? NSRegularExpression(pattern: $0)
+            }
+    }
+
+    /// Whether a URL matches a registered
+    /// novel-page pattern. A pattern may name the
+    /// domain, so it is tried against the full URL
+    /// as well as the path + query. False when no
+    /// pattern is registered; callers that treat
+    /// "no pattern" as "no filtering" check
+    /// `compiledEpisodeRegexPatterns` themselves.
+    /// The one pattern judgement, shared by the
+    /// previous/next link judgement and the
+    /// contents-page recording.
+    func matchesEpisodeRegexPatterns(
+        _ url: URL
+    ) -> Bool {
+        let patterns = compiledEpisodeRegexPatterns
+        guard !patterns.isEmpty else { return false }
+        var target = url.path
+        if let query = url.query, !query.isEmpty {
+            target += "?" + query
+        }
+        return patterns.contains { pattern in
+            [target, url.absoluteString].contains {
+                pattern.firstMatch(
+                    in: $0,
+                    range: NSRange(
+                        $0.startIndex..., in: $0))
+                    != nil
+            }
+        }
+    }
+
     enum CodingKeys: String, CodingKey { case maxConcurrent, waitSeconds, prefetchCount, bulkPrefetchCount, individualPrefetchCount, prefetchBasis, autoUpdateIntervalMinutes, previousWording, nextWording, contentsPreviousWording, contentsNextWording, episodeRegexPatterns, chapterTitleWording, chapterHeadingWording, bodyStartWording, bodyEndWording, bodyKeepFurigana, bodyKeepImages, bodyDiscardPageData, bodyExtractionWaitSeconds, openingDisplay }
     init(from decoder: Decoder) throws {
         _ = decoder.decodeIssues
@@ -1387,6 +1433,8 @@ final class NovelStore: ObservableObject {
             episodeChainEndsByItem[targetID.uuidString] =
                 episodeChainEndsByItem[sourceID.uuidString]
         }
+        CoreDatabase.copyNovelContentsRecords(
+            from: sourceID, to: targetID)
         if let target = registration(for: targetID) {
             refreshEpisodeNumbers(for: target)
         }
@@ -1525,6 +1573,52 @@ final class NovelStore: ObservableObject {
         }
     }
 
+    /// Relation segments from the database alone:
+    /// the remembered chains plus each saved page's
+    /// recorded previous / next from the catalogue.
+    /// The one segment shape the held-numbers count
+    /// and the saved-episodes contents both number
+    /// from, so neither reads saved-page files.
+    private func catalogueChainSegments(
+        group: [LinkItem],
+        entryByKey: [String: SavedPageCatalogEntry],
+        contentsKeys: Set<String>
+    ) -> [[String]] {
+        var rawSegments: [[String]] = []
+        for registration in group {
+            rawSegments += episodeChainsByItem[
+                registration.id.uuidString] ?? []
+        }
+        for entry in entryByKey.values {
+            if contentsKeys.contains(
+                entry.normalizedURL) { continue }
+            func usable(_ urlString: String?) -> String? {
+                guard let urlString,
+                      let url = URL(string: urlString),
+                      !contentsKeys.contains(
+                          PageArchiveStore
+                              .normalizedURLKey(url)),
+                      PageArchiveStore.normalizedURLKey(url)
+                          != entry.normalizedURL
+                else { return nil }
+                return urlString
+            }
+            var segment: [String] = []
+            if let previous = usable(
+                entry.novelPreviousURL) {
+                segment.append(previous)
+            }
+            segment.append(entry.urlString)
+            if let next = usable(entry.novelNextURL) {
+                segment.append(next)
+            }
+            if segment.count > 1 {
+                rawSegments.append(segment)
+            }
+        }
+        return rawSegments
+    }
+
     /// Counts one same-URL group's numbers from the
     /// database catalogue and the remembered chains
     /// and position, and writes each registration's
@@ -1561,41 +1655,9 @@ final class NovelStore: ObservableObject {
         }
         let savedKeys = Set(entryByKey.keys)
             .subtracting(contentsKeys)
-        // Relation segments: the remembered chains
-        // plus each saved page's recorded previous /
-        // next from the catalogue.
-        var rawSegments: [[String]] = []
-        for registration in group {
-            rawSegments += episodeChainsByItem[
-                registration.id.uuidString] ?? []
-        }
-        for entry in entryByKey.values {
-            if contentsKeys.contains(
-                entry.normalizedURL) { continue }
-            func usable(_ urlString: String?) -> String? {
-                guard let urlString,
-                      let url = URL(string: urlString),
-                      !contentsKeys.contains(
-                          PageArchiveStore
-                              .normalizedURLKey(url)),
-                      PageArchiveStore.normalizedURLKey(url)
-                          != entry.normalizedURL
-                else { return nil }
-                return urlString
-            }
-            var segment: [String] = []
-            if let previous = usable(
-                entry.novelPreviousURL) {
-                segment.append(previous)
-            }
-            segment.append(entry.urlString)
-            if let next = usable(entry.novelNextURL) {
-                segment.append(next)
-            }
-            if segment.count > 1 {
-                rawSegments.append(segment)
-            }
-        }
+        let rawSegments = catalogueChainSegments(
+            group: group, entryByKey: entryByKey,
+            contentsKeys: contentsKeys)
         for target in group {
             guard isNovel(target) else {
                 storeEpisodeNumbers(nil, for: target.id)
@@ -2339,67 +2401,86 @@ final class NovelStore: ObservableObject {
     }
 
     /// The saved-episodes contents, built from the
-    /// same chain numbering, remembered episode list
-    /// and save-time records as everything else: no
-    /// separate episode judgement. Unsaved episodes
-    /// appear as frames up to the known total; their
-    /// URL comes from the chain (a saved page's
-    /// recorded next page, and so on) or from the
-    /// remembered list, the same sources episode
-    /// jumps use. Episodes neither source names stay
-    /// frames without a URL. When the chain relations
-    /// conflict, numbering falls back to the
-    /// remembered list alone, like episode jumps do.
+    /// database records alone: the saved-page
+    /// catalogue (saved or not, body text or not),
+    /// the remembered chains and episode list for
+    /// the numbering, and the contents records for
+    /// episode titles and chapter headings. No
+    /// saved-page folder is scanned, no metadata
+    /// file is read and no contents page is read
+    /// again, however many episodes the work has:
+    /// titles and headings were recorded when each
+    /// page was saved or extracted. Unsaved
+    /// episodes appear as frames up to the known
+    /// total; their URL comes from the chain (a
+    /// saved page's recorded next page, and so on)
+    /// or from the remembered list, the same
+    /// sources episode jumps use. Episodes neither
+    /// source names stay frames without a URL. When
+    /// the chain relations conflict, numbering
+    /// falls back to the remembered list alone,
+    /// like episode jumps do. A chapter heading is
+    /// shown once, on the first episode recorded
+    /// under it, and not again while the same
+    /// heading continues; when it changes, the new
+    /// heading is added there.
     func savedContentsEntries(
         for item: LinkItem
     ) -> [SavedContentsEntry] {
         // Opening the contents is a read of the novel:
         // write the held numbers from the catalogue
         // first, so the total here and the list's
-        // numbers are the same row. The entries
-        // themselves still come from the save-time
-        // records on disk, as before.
+        // numbers are the same row.
         refreshEpisodeNumbers(for: item)
+        let group = sameURLRegistrations(for: item)
         let contentsKeys = Set(
-            sameURLRegistrations(for: item).flatMap {
+            group.flatMap {
                 contentsURLs(for: $0).map(
                     PageArchiveStore.normalizedURLKey)
             })
-        var savedByKey:
-            [String: PageArchiveStore.RecordedNovelLinks]
+        var entryByKey: [String: SavedPageCatalogEntry]
             = [:]
-        for registration in sameURLRegistrations(for: item) {
-            for recorded in PageArchiveStore
-                .recordedNovelLinks(
-                    itemID: registration.id,
-                    registeredURL: registration.url) {
-                let key = PageArchiveStore
-                    .normalizedURLKey(recorded.pageURL)
-                if contentsKeys.contains(key) { continue }
-                if savedByKey[key] == nil {
-                    savedByKey[key] = recorded
-                }
+        for registration in group {
+            for entry in CoreDatabase.savedPageCatalog(
+                siteID: registration.id)
+            where entryByKey[entry.normalizedURL] == nil {
+                entryByKey[entry.normalizedURL] = entry
             }
         }
+        var recordByKey: [String: NovelContentsRecord]
+            = [:]
+        for record in CoreDatabase
+            .loadNovelContentsRecords(
+                siteIDs: group.map(\.id))
+        where recordByKey[record.normalizedURL] == nil {
+            recordByKey[record.normalizedURL] = record
+        }
         var urlByEpisode: [Int: URL] = [:]
-        if let numbers = connectedEpisodeNumbers(for: item) {
-            for segment in chainSegments(for: item) {
-                for url in segment {
-                    if let episode = numbers[
-                        PageArchiveStore
-                            .normalizedURLKey(url)],
-                       urlByEpisode[episode] == nil {
-                        urlByEpisode[episode] = url
-                    }
+        let rawSegments = catalogueChainSegments(
+            group: group, entryByKey: entryByKey,
+            contentsKeys: contentsKeys)
+        if let numbers = connectedEpisodeNumbers(
+            for: item, rawSegments: rawSegments) {
+            for segment in rawSegments {
+                for urlString in segment {
+                    guard let url = URL(
+                        string: urlString),
+                          let episode = numbers[
+                            PageArchiveStore
+                                .normalizedURLKey(url)],
+                          urlByEpisode[episode] == nil
+                    else { continue }
+                    urlByEpisode[episode] = url
                 }
             }
             // A saved page's own URL wins over a
             // neighbour's recorded spelling of it.
-            for recorded in savedByKey.values {
+            for entry in entryByKey.values {
                 if let episode = numbers[
-                    PageArchiveStore.normalizedURLKey(
-                        recorded.pageURL)] {
-                    urlByEpisode[episode] = recorded.pageURL
+                    entry.normalizedURL],
+                   let url = URL(
+                       string: entry.urlString) {
+                    urlByEpisode[episode] = url
                 }
             }
         }
@@ -2412,54 +2493,16 @@ final class NovelStore: ObservableObject {
             urlByEpisode.keys.max() ?? 0
         ].max() ?? 0
         guard total > 0 else { return [] }
-        // Chapter headings and episode titles from
-        // the saved contents pages, read in contents
-        // order with the heading carried across a
-        // page boundary. Only pages already saved
-        // are read; nothing is fetched to build the
-        // contents. An episode page that shows its
-        // own heading (recorded at save time) is the
-        // other source, for sites whose heading
-        // stands on the chapter's first page.
-        let domainSettings = domainSettings(for: item)
-        var contentsPages: [(html: String, pageURL: URL)] =
-            []
-        var seenContentsKeys: Set<String> = []
-        for registration in sameURLRegistrations(for: item) {
-            for contentsURL in contentsURLs(
-                for: registration) {
-                let key = PageArchiveStore
-                    .normalizedURLKey(contentsURL)
-                guard seenContentsKeys.insert(key).inserted,
-                      let html = PageArchiveStore.savedHTML(
-                          itemID: registration.id,
-                          registeredURL: registration.url,
-                          pageURL: contentsURL)
-                else { continue }
-                contentsPages.append(
-                    (html: html, pageURL: contentsURL))
-            }
-        }
-        let knownEpisodeKeys = Set(
-            urlByEpisode.values.map(
-                PageArchiveStore.normalizedURLKey))
-            .union(savedByKey.keys)
-        let assignments = NovelContentsChapterParser
-            .parse(
-                pages: contentsPages,
-                settings: domainSettings,
-                knownEpisodeKeys: knownEpisodeKeys)
         var entries: [SavedContentsEntry] = []
+        entries.reserveCapacity(total)
         var currentHeading: String?
         var shownHeading: String?
         for episode in 1...total {
             let url = urlByEpisode[episode]
             let key = url.map(
                 PageArchiveStore.normalizedURLKey)
-            let saved = key.flatMap { savedByKey[$0] }
-            let assignment = key.flatMap {
-                assignments[$0]
-            }
+            let saved = key.flatMap { entryByKey[$0] }
+            let record = key.flatMap { recordByKey[$0] }
             func cleaned(_ text: String?) -> String? {
                 let trimmed = text?
                     .trimmingCharacters(
@@ -2468,8 +2511,8 @@ final class NovelStore: ObservableObject {
                     ? trimmed : nil
             }
             if let heading = cleaned(
-                assignment?.chapterHeading)
-                ?? cleaned(saved?.chapterHeading) {
+                record?.chapterHeading)
+                ?? cleaned(saved?.novelChapterHeading) {
                 currentHeading = heading
             }
             var headingToShow: String?
@@ -2478,8 +2521,8 @@ final class NovelStore: ObservableObject {
                 headingToShow = currentHeading
                 shownHeading = currentHeading
             }
-            var title = cleaned(saved?.title)
-                ?? cleaned(assignment?.title)
+            var title = cleaned(record?.title)
+                ?? cleaned(saved?.novelTitle)
             // A page whose recorded title is the
             // chapter heading itself (the heading
             // element doubling as the title element)
@@ -2493,7 +2536,10 @@ final class NovelStore: ObservableObject {
                 url: url,
                 title: title,
                 chapterHeading: headingToShow,
-                isSaved: saved != nil,
+                isSaved: saved.map {
+                    !contentsKeys.contains(
+                        $0.normalizedURL)
+                } ?? false,
                 hasNovelText: saved?.hasNovelText
                     ?? false))
         }
@@ -2557,6 +2603,9 @@ final class NovelStore: ObservableObject {
                         [String: [String]]? = nil,
                       episodeChainEnds backupChainEnds:
                         [String: [String]]? = nil,
+                      contentsRecords backupContentsRecords:
+                        [String: [NovelContentsRecord]]?
+                        = nil,
                       replace: Bool,
                       overwriteConflicts: Bool,
                       idMap: [String: String]) {
@@ -2638,6 +2687,23 @@ final class NovelStore: ObservableObject {
                         uniquingKeysWith: { _, last in last })
                 }
             }
+            // Contents records follow the chains: a
+            // file that carries them replaces them;
+            // an older file without them keeps the
+            // current records instead of wiping them.
+            if let backupContentsRecords {
+                CoreDatabase.clearNovelContentsRecords()
+                for (key, records)
+                    in backupContentsRecords {
+                    if let id = UUID(
+                        uuidString: mappedKey(key)) {
+                        CoreDatabase
+                            .mergeNovelContentsRecords(
+                                siteID: id,
+                                records: records)
+                    }
+                }
+            }
             clearAndRefreshEpisodeNumbersAfterImport()
             return
         }
@@ -2700,6 +2766,21 @@ final class NovelStore: ObservableObject {
                                     ?? []) + ends)).sorted()
                     }
                 }
+            }
+        }
+        if let backupContentsRecords {
+            for (key, records)
+                in backupContentsRecords {
+                guard let id = UUID(
+                    uuidString: mappedKey(key))
+                else { continue }
+                if overwriteConflicts {
+                    CoreDatabase
+                        .clearNovelContentsRecords(
+                            siteID: id)
+                }
+                CoreDatabase.mergeNovelContentsRecords(
+                    siteID: id, records: records)
             }
         }
         clearAndRefreshEpisodeNumbersAfterImport()
@@ -3958,30 +4039,12 @@ enum NovelLinkDetector {
             }
             return nil
         }
-        let patterns = settings.episodeRegexPatterns
-            .map { trimmedWording($0) }
-            .filter { !$0.isEmpty }
-            .compactMap { try? NSRegularExpression(pattern: $0) }
+        let patterns =
+            settings.compiledEpisodeRegexPatterns
         func matchesPatterns(_ url: URL) -> Bool {
             guard !patterns.isEmpty else { return true }
-            var target = url.path
-            if let query = url.query, !query.isEmpty {
-                target += "?" + query
-            }
-            // A pattern may also name the domain, so it
-            // is tried against the full URL as well as
-            // the path + query. Existing path patterns
-            // keep working unchanged.
-            let targets = [target, url.absoluteString]
-            return patterns.contains { pattern in
-                targets.contains { candidate in
-                    pattern.firstMatch(
-                        in: candidate,
-                        range: NSRange(
-                            candidate.startIndex...,
-                            in: candidate)) != nil
-                }
-            }
+            return settings
+                .matchesEpisodeRegexPatterns(url)
         }
         let contentsURLs = item.map {
             store.contentsURLs(for: $0)
@@ -8898,7 +8961,7 @@ struct NovelDomainSettingsView: View {
                     count: bodyWordingCount)
             }
         } footer: {
-            SettingsExplanationView("本文テキスト抽出：目印の範囲を本文として保存します。ページを保存するとき、話タイトル目印の要素を話タイトルとして別に記録し、本文開始目印の要素から本文終了目印の要素の終わりまでを本文テキストとして抽出します。章見出し目印は、保存済みの話の目次で章の見出しをリンクなしで出すための目印です。目次ページと、章の最初のページにある見出し要素から取り、出てきたときに目次へ追加して、同じ見出しが続く間は追加しません。作品名など本文の範囲の外にあるものは入りません。話タイトルがないページは本文だけになります。目印は要素のid・class・文言のどれかで指定でき、上から順に判定します。本文開始と本文終了の両方が登録されているときだけ抽出します。目印に合わないページは抽出せず、保存ページをそのまま表示します。「画像を残す」がオンのときは、本文範囲の画像URLを取得して画像データを抽出結果へ保存します（取得はサイトの取得条件に従います。取得できない画像はURLだけが残ります）。「抽出できたらページデータを破棄する」がオンでも、抽出できなかったページと、画像データが取れていない画像があるページのページデータは残ります。残した画像を表示するかは、表示切替（画像あり／画像なし）で決まります。「本文抽出までの待ち時間」は、ページの読み込みが終わってから保存・抽出する前に待つ秒数で、本文が後から読み込まれるサイト用です（初期値は0秒、アルファポリスだけ3秒）。")
+            SettingsExplanationView("本文テキスト抽出：目印の範囲を本文として保存します。ページを保存するとき、話タイトル目印の要素を話タイトルとして別に記録し、本文開始目印の要素から本文終了目印の要素の終わりまでを本文テキストとして抽出します。章見出し目印は、保存済みの話の目次で章の見出しをリンクなしで出すための目印です。目次ページを保存したときと、章の最初のページを保存・抽出したときに記録し、目次はその記録だけを見て作ります。見出しが変わったときだけ目次へ追加し、同じ見出しが続く間は追加しません。作品名など本文の範囲の外にあるものは入りません。話タイトルがないページは本文だけになります。目印は要素のid・class・文言のどれかで指定でき、上から順に判定します。本文開始と本文終了の両方が登録されているときだけ抽出します。目印に合わないページは抽出せず、保存ページをそのまま表示します。「画像を残す」がオンのときは、本文範囲の画像URLを取得して画像データを抽出結果へ保存します（取得はサイトの取得条件に従います。取得できない画像はURLだけが残ります）。「抽出できたらページデータを破棄する」がオンでも、抽出できなかったページと、画像データが取れていない画像があるページのページデータは残ります。残した画像を表示するかは、表示切替（画像あり／画像なし）で決まります。「本文抽出までの待ち時間」は、ページの読み込みが終わってから保存・抽出する前に待つ秒数で、本文が後から読み込まれるサイト用です（初期値は0秒、アルファポリスだけ3秒）。")
         }
     }
 

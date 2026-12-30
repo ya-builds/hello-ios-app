@@ -3243,6 +3243,8 @@ enum CombinedBackupBuilder {
                 novelStore.episodeChainStartsByItem,
             novelEpisodeChainEnds:
                 novelStore.episodeChainEndsByItem,
+            novelContentsRecords:
+                CoreDatabase.loadAllNovelContentsRecords(),
             appearance: AppearanceBackup(
                 bearName: AppSettings.string(.bearName),
                 themeColor: AppSettings.string(.themeColor),
