@@ -967,6 +967,10 @@ struct NovelSettings: Codable, Equatable {
     /// 取得する。自動の最新確認・先読み・
     /// 更新確認の取得条件は変えない。
     var confirmUnsavedEpisodeOnMobile: Bool = true
+    /// 本文の左右スワイプで前へ・次へ移動する。
+    /// 初期値はオン。未設定の既存設定もオンとして
+    /// 読む（変換はしない）。
+    var swipePageSwitchEnabled: Bool = true
 
     /// Brand-new / settings-reset value: the initial
     /// domains carry the initial previous/next wordings.
@@ -1037,7 +1041,7 @@ struct NovelSettings: Codable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case enabled, domains, domainSettings, barPosition, autoMode, autoSeconds, fontScale, background, confirmUnsavedEpisodeOnMobile
+        case enabled, domains, domainSettings, barPosition, autoMode, autoSeconds, fontScale, background, confirmUnsavedEpisodeOnMobile, swipePageSwitchEnabled
     }
 
     init(from decoder: Decoder) throws {
@@ -1097,6 +1101,13 @@ struct NovelSettings: Codable, Equatable {
             forKey: .confirmUnsavedEpisodeOnMobile,
             default: true,
             label: "未保存の話へ移る前の確認")
+        // Older data without the field reads as the
+        // initial value (on), with no conversion.
+        swipePageSwitchEnabled = container.tolerant(
+            Bool.self,
+            forKey: .swipePageSwitchEnabled,
+            default: true,
+            label: "スワイプでページ切替")
     }
 
     /// Normalises domain names and domain-settings keys the
@@ -2357,19 +2368,6 @@ final class NovelStore: ObservableObject {
             }
             let furthest = connectedSaved?.last
             var progress = progress(for: target)
-            // A furthest connected saved page is a page
-            // that was saved successfully, so the
-            // remembered total rises to it here, for
-            // every save entrance alike (only ever
-            // raised, and only for a registration that
-            // has a reading position, as before).
-            if let furthest, var held = progress,
-               furthest > (held.rememberedTotalEpisodes
-                   ?? 0) {
-                held.rememberedTotalEpisodes = furthest
-                progressByItem[target.id.uuidString] = held
-                progress = held
-            }
             let unopenedCurrent = progress == nil
                 ? connectedSaved?.first(where: {
                     $0 == baseEpisode(for: target)
@@ -2383,9 +2381,35 @@ final class NovelStore: ObservableObject {
                 }
                 ?? progress?.currentEpisode
                 ?? unopenedCurrent
+            // The remembered total rises here, for
+            // every entrance alike, to the furthest
+            // episode known to exist: a furthest
+            // connected saved page (saved successfully),
+            // or an episode the reader has actually
+            // reached. The reached side matters after
+            // saved pages are deleted: the position
+            // and total stay (e.g. "3/3(0)"), and
+            // reading on to episode 4 must correct the
+            // total to 4 even while that page is still
+            // unsaved in the contents, instead of
+            // leaving "4/3" behind. Only ever raised,
+            // and only for a registration that has a
+            // reading position, as before.
+            let knownReached = [
+                furthest,
+                progress == nil ? nil : current,
+                progress?.maxEpisode
+            ].compactMap { $0 }.max()
+            if let knownReached, var held = progress,
+               knownReached
+                   > (held.rememberedTotalEpisodes ?? 0) {
+                held.rememberedTotalEpisodes = knownReached
+                progressByItem[target.id.uuidString] = held
+                progress = held
+            }
             let remembered =
                 progress?.rememberedTotalEpisodes
-            let total = [remembered, furthest]
+            let total = [remembered, furthest, knownReached]
                 .compactMap { $0 }.max()
             let episodeNumbers = EpisodeNumbers(
                 current: current,
@@ -3870,10 +3894,12 @@ final class NovelStore: ObservableObject {
     /// Current / total / furthest-saved numbers for one
     /// registration, calculated in this one place.
     /// Total is the remembered count known from
-    /// successful saves (per registration, never shared,
-    /// never lowered by deletion); while nothing is
-    /// remembered yet, the furthest connected saved page
-    /// is the known total. The parenthesis value is the
+    /// successful saves and episodes actually reached
+    /// (per registration, never shared, never lowered
+    /// by deletion, and never below the current
+    /// episode); while nothing is remembered yet, the
+    /// furthest connected saved page is the known
+    /// total. The parenthesis value is the
     /// furthest page saved and connected to the base
     /// page (0 when none), shown only when it differs
     /// from the total: "10/60(40)", "10/60", "10/60(0)".
@@ -3939,14 +3965,14 @@ final class NovelStore: ObservableObject {
             .max() ?? 0
     }
 
-    /// Records, after a page save succeeded, that the
-    /// work is known to reach at least the furthest
-    /// connected saved page. Only ever raises this
-    /// registration's remembered total; a page merely
-    /// seen, waiting, or saved outside the connected
-    /// range does not raise it. Call after every
-    /// successful save (prefetch, pending-save retry,
-    /// opening a page).
+    /// Records that the work is known to reach at
+    /// least the furthest connected saved page or
+    /// the episode actually reached. Only ever
+    /// raises this registration's remembered total;
+    /// a page merely waiting, or saved outside the
+    /// connected range, does not raise it. Call
+    /// after every successful save (prefetch,
+    /// pending-save retry, opening a page).
     func noteRememberedTotal(for item: LinkItem) {
         // The refresh counts from the catalogue (no
         // folder scan) and raises the remembered total
@@ -4150,9 +4176,11 @@ final class NovelStore: ObservableObject {
     /// Records that an episode page was reached: current
     /// position moves, the reached maximum only grows.
     /// Scroll position is preserved when returning to
-    /// the same episode. The remembered total is not
-    /// raised here: only a successful save raises it
-    /// (`noteRememberedTotal`).
+    /// the same episode. The numbers refresh below
+    /// raises the remembered total to the reached
+    /// episode when it was behind, so reading on
+    /// after saved pages were deleted corrects the
+    /// total even before the page is saved again.
     func recordEpisode(itemID: UUID, url: URL, episode: Int?,
                        hasNext: Bool?) {
         let key = itemID.uuidString
@@ -5706,11 +5734,21 @@ struct NovelUnsavedMoveContext {
 enum NovelUnsavedMoveDecision: Equatable {
     /// Held already: show the saved page / text.
     case savedPage
-    /// Fetch now. The flag says the fetch must
+    /// Fetch now. The flag says the fetch may
     /// leave offline saved-page display through
-    /// loadUnsavedPage (cache-only / manual, or
-    /// an approved mobile fetch); otherwise the
-    /// page's normal online load is used.
+    /// loadUnsavedPage. Every fetch decision
+    /// carries it: the page being read may be a
+    /// retained saved-page display whose saved
+    /// copy was deleted underneath it, and an
+    /// explicit move the judgement approved must
+    /// not then be refused as an unsaved page
+    /// in offline display (that left the next
+    /// episode and the contents unfetchable, the
+    /// contents stuck at 未保存, and the total
+    /// uncorrected). loadUnsavedPage is also
+    /// the manual load that takes a domain slot
+    /// and saves on arrival, for every fetch
+    /// condition alike.
     case fetch(allowUnsavedFetch: Bool)
     /// Ask before using mobile data. Cancelling
     /// queues the page as saved-pending and
@@ -5722,6 +5760,96 @@ enum NovelUnsavedMoveDecision: Equatable {
     /// saved-pending flow instead of confirming
     /// mobile data that is not there.
     case queue
+}
+
+/// Left / right swipes on the novel body: left
+/// moves to the next episode, right to the
+/// previous one, through the same goNext /
+/// goPrevious as the bar buttons. Attached to
+/// the shown page's web view only while the
+/// novel controller runs, so page display and
+/// body-text display (the same web view) both
+/// carry it and plain sites never do.
+@MainActor
+final class NovelSwipeGestureHandler: NSObject,
+    UIGestureRecognizerDelegate {
+    var onSwipe:
+        ((UISwipeGestureRecognizer.Direction) -> Void)?
+    private weak var webView: WKWebView?
+    private var recognizers: [UISwipeGestureRecognizer] = []
+
+    func attach(to webView: WKWebView) {
+        detach()
+        self.webView = webView
+        for direction in [
+            UISwipeGestureRecognizer.Direction.left, .right
+        ] {
+            let recognizer = UISwipeGestureRecognizer(
+                target: self,
+                action: #selector(handleSwipe(_:)))
+            recognizer.direction = direction
+            recognizer.delegate = self
+            webView.addGestureRecognizer(recognizer)
+            recognizers.append(recognizer)
+        }
+    }
+
+    func detach() {
+        recognizers.forEach {
+            webView?.removeGestureRecognizer($0)
+        }
+        recognizers = []
+        webView = nil
+    }
+
+    @objc private func handleSwipe(
+        _ recognizer: UISwipeGestureRecognizer
+    ) {
+        onSwipe?(recognizer.direction)
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldReceive touch: UITouch
+    ) -> Bool {
+        guard NovelStore.shared.settings
+            .swipePageSwitchEnabled,
+            let webView
+        else { return false }
+        // The screen edges belong to the web
+        // view's back / forward gestures; a body
+        // swipe starts away from them, so one
+        // gesture never both goes back in history
+        // and moves an episode.
+        let point = touch.location(in: webView)
+        let edge: CGFloat = 24
+        guard point.x > edge,
+              point.x < webView.bounds.width - edge
+        else { return false }
+        // A page that scrolls sideways (wide
+        // content, or zoomed in) keeps its
+        // horizontal scrolling; the swipe does
+        // not move an episode there.
+        let scrollView = webView.scrollView
+        guard scrollView.contentSize.width
+            <= scrollView.bounds.width + 1
+        else { return false }
+        return true
+    }
+
+    /// Vertical scrolling, link taps and text
+    /// selection keep working beside the swipe:
+    /// only a quick, mostly horizontal flick
+    /// recognises, and recognising cancels the
+    /// touch in the page so a link under the
+    /// swipe is not also tapped.
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith
+            otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        true
+    }
 }
 
 @MainActor
@@ -5869,13 +5997,10 @@ final class NovelBrowserController: ObservableObject {
         let context = unsavedMoveContext(item)
         guard context.isOnline else { return .queue }
         if context.timing == .always {
-            return .fetch(allowUnsavedFetch: false)
+            return .fetch(allowUnsavedFetch: true)
         }
         if context.isWiFi {
-            return .fetch(
-                allowUnsavedFetch:
-                    context.timing == .cache
-                    || context.timing == .manual)
+            return .fetch(allowUnsavedFetch: true)
         }
         // Mobile data under a fetch condition that
         // does not use it as a matter of course.
@@ -6260,9 +6385,9 @@ final class NovelBrowserController: ObservableObject {
         wake()
     }
 
-    /// Total known from successful saves, per
-    /// registration (see NovelStore.episodeNumbers).
-    /// An unsaved page being read does not raise it.
+    /// Total known from successful saves and the
+    /// episode actually reached, per registration
+    /// (see NovelStore.episodeNumbers).
     var totalEpisodes: Int? {
         item.flatMap { NovelStore.shared.totalEpisode(for: $0) }
     }
@@ -6301,6 +6426,10 @@ final class NovelBrowserController: ObservableObject {
     private var pageObservations: [NSKeyValueObservation] = []
     private var pageCancellables: Set<AnyCancellable> = []
     private var scheduledWakeTask: Task<Void, Never>?
+    /// Body swipes for 前へ / 次へ, attached in
+    /// start and detached in stop.
+    private let swipeGestureHandler =
+        NovelSwipeGestureHandler()
 
     init() {
         var yield: AsyncStream<Void>.Continuation?
@@ -6308,6 +6437,9 @@ final class NovelBrowserController: ObservableObject {
             bufferingPolicy: .bufferingNewest(1)
         ) { yield = $0 }
         wakeYield = yield!
+        swipeGestureHandler.onSwipe = { [weak self] direction in
+            self?.handleBodySwipe(direction)
+        }
     }
 
     /// Yielding is thread-safe, so observations on
@@ -6552,6 +6684,7 @@ final class NovelBrowserController: ObservableObject {
         lastStyleSignature = ""
         lastStyledURL = nil
         observePage(page)
+        swipeGestureHandler.attach(to: page.webView)
         page.novelTextPriority = isTextDisplay
         displayCheckRequest(item)
         task = Task { [weak self] in
@@ -6590,6 +6723,7 @@ final class NovelBrowserController: ObservableObject {
         pageObservations.forEach { $0.invalidate() }
         pageObservations = []
         pageCancellables.removeAll()
+        swipeGestureHandler.detach()
         clearPendingUnsavedMove()
         isAutoRunning = false
         countdown = nil
@@ -6618,6 +6752,46 @@ final class NovelBrowserController: ObservableObject {
     func setAutoSeconds(_ seconds: Int) {
         NovelStore.shared.updateSettings { $0.autoSeconds = min(999, max(1, seconds)) }
         wake()
+    }
+
+    /// A body swipe: left is 次へ, right is 前へ,
+    /// through the same goNext / goPrevious as
+    /// the bar buttons, so contents paging, the
+    /// unsaved-episode mobile-data confirmation
+    /// and auto advance all behave exactly as
+    /// the buttons do. With no move that way
+    /// (the button would be disabled) nothing
+    /// happens. While text is selected the
+    /// swipe belongs to the selection, not to
+    /// episode moving.
+    private func handleBodySwipe(
+        _ direction: UISwipeGestureRecognizer.Direction
+    ) {
+        guard NovelStore.shared.settings
+            .swipePageSwitchEnabled,
+            !isConfirmingUnsavedMove,
+            let page
+        else { return }
+        let canMove = direction == .left
+            ? canGoNext : canGoPrevious
+        guard canMove else { return }
+        let url = page.webView.url
+        Task { [weak self] in
+            guard let self else { return }
+            let selected = (try? await page.webView
+                .evaluateJavaScript(
+                    "window.getSelection"
+                    + " ? String(window.getSelection())"
+                    + " : ''")) as? String
+            guard selected?.isEmpty ?? true,
+                  page.webView.url == url
+            else { return }
+            if direction == .left {
+                goNext()
+            } else {
+                goPrevious()
+            }
+        }
     }
 
     func goNext() {
@@ -6753,7 +6927,15 @@ final class NovelBrowserController: ObservableObject {
     /// viewed only. Disabled when none is registered.
     /// Coming from an episode page, remember that page
     /// and its scroll position so 本文 can return to
-    /// exactly where the user was reading.
+    /// exactly where the user was reading. The move
+    /// goes through the same unsaved-fetch judgement
+    /// as an episode move: a contents page whose
+    /// saved copy was deleted is fetched (and saved
+    /// again, chapter headings and episode titles
+    /// recorded with it) instead of being refused
+    /// as an unsaved page in offline saved-page
+    /// display, which left the contents unfetchable
+    /// after saved pages were deleted.
     func goTop() {
         let urls = contentsURLs
         guard !urls.isEmpty else { return }
@@ -6769,16 +6951,27 @@ final class NovelBrowserController: ObservableObject {
             (links.isEpisodePage && currentURL != nil && page != nil)
             ? (currentURL!, Double(page!.webView.scrollView.contentOffset.y))
             : returnTarget
-        if navigate(to: urls[index], force: true) {
-            contentsIndex = index
-            isBrowsingContents = true
-            returnTarget = target
+        _ = requestMove(to: urls[index]) {
+            [weak self] approved in
+            guard let self else { return false }
+            if self.navigate(
+                to: urls[index], force: true,
+                allowUnsavedFetch: approved) {
+                self.contentsIndex = index
+                self.isBrowsingContents = true
+                self.returnTarget = target
+                return true
+            }
+            return false
         }
     }
 
     /// Back to the body (本文): the page and scroll
     /// position left for the contents, or the reading
     /// position when the contents was opened directly.
+    /// The same unsaved-fetch judgement as goTop, so
+    /// an episode whose saved copy was deleted is
+    /// fetched and saved again on the way back.
     func goBackFromTop() {
         let store = NovelStore.shared
         let progress = item.flatMap {
@@ -6790,12 +6983,20 @@ final class NovelBrowserController: ObservableObject {
         guard let targetURL else { return }
         let restoreY = returnTarget?.scrollY
             ?? progress?.scrollY
-        if navigate(to: targetURL, force: true,
-                    restoreY: restoreY) {
-            returnTarget = nil
-            canReturnFromTop = false
-            isBrowsingContents = false
-            isAtTop = false
+        _ = requestMove(to: targetURL) {
+            [weak self] approved in
+            guard let self else { return false }
+            if self.navigate(
+                to: targetURL, force: true,
+                restoreY: restoreY,
+                allowUnsavedFetch: approved) {
+                self.returnTarget = nil
+                self.canReturnFromTop = false
+                self.isBrowsingContents = false
+                self.isAtTop = false
+                return true
+            }
+            return false
         }
     }
 
@@ -8886,8 +9087,12 @@ struct NovelSettingsSection: View {
                     "未保存の話へ移る前に確認する",
                     isOn: binding(
                         \.confirmUnsavedEpisodeOnMobile))
+                Toggle(
+                    "スワイプでページ切替",
+                    isOn: binding(
+                        \.swipePageSwitchEnabled))
             }
-            SettingsExplanationView("小説モード：前へ・目次・次へと続き位置が使えます。登録ドメインのサイトを開くと使えます。自動送りはバーのボタンを押したときだけ始まり、秒数はバーで変えます。次ページの判定はサイトによって当たらないことがあり、文字サイズと背景色を変えるとページの配置が崩れることがあります。未保存の話へ移る前の確認は、モバイル回線を使うかどうかを確認します。取得条件が常時のときとWi-Fiのときは確認しません。Wi-Fi時のみ・キャッシュ利用・手動でモバイル通信のときに、前へ・次へ、目次からの選択、自動送りで未保存の話を取りに行く前に確認します。確認をやめた場合は、取得条件によらず保存待ちへ登録して今の話のままにします。オフのときは確認せずに取得します。自動の最新確認・先読み・更新確認の取得条件は変わりません。")
+            SettingsExplanationView("小説モード：前へ・目次・次へと続き位置が使えます。登録ドメインのサイトを開くと使えます。自動送りはバーのボタンを押したときだけ始まり、秒数はバーで変えます。次ページの判定はサイトによって当たらないことがあり、文字サイズと背景色を変えるとページの配置が崩れることがあります。未保存の話へ移る前の確認は、モバイル回線を使うかどうかを確認します。取得条件が常時のときとWi-Fiのときは確認しません。Wi-Fi時のみ・キャッシュ利用・手動でモバイル通信のときに、前へ・次へ、目次からの選択、自動送りで未保存の話を取りに行く前に確認します。確認をやめた場合は、取得条件によらず保存待ちへ登録して今の話のままにします。オフのときは確認せずに取得します。自動の最新確認・先読み・更新確認の取得条件は変わりません。スワイプでページ切替がオンのときは、本文を左へスワイプすると次へ、右へスワイプすると前へ移動します（バーの前へ・次へと同じ動きです）。画面の端からのスワイプは戻る・進むのままで、横にスクロールできるページや文字を選択している間は移動しません。")
 
             if store.settings.enabled {
                 Text("小説モードにするドメイン")
