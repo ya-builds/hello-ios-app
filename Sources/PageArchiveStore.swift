@@ -391,18 +391,34 @@ enum PageArchiveStore {
     /// Every regular file under a folder, recursively,
     /// hidden files included (the same set an
     /// enumerator with `isRegularFile` yields).
-    static func regularFiles(under directory: URL) -> [URL] {
+    /// Directories in `skippingDirectories` are not
+    /// descended into, for callers that already count
+    /// those folders through another category.
+    static func regularFiles(
+        under directory: URL,
+        skippingDirectories: [URL] = []
+    ) -> [URL] {
         guard let enumerator = FileManager.default
             .enumerator(
                 at: directory,
                 includingPropertiesForKeys: [
-                    .isRegularFileKey])
+                    .isRegularFileKey, .isDirectoryKey])
         else { return [] }
+        let skippedPaths = Set(
+            skippingDirectories.map {
+                $0.standardizedFileURL.path
+            })
         var files: [URL] = []
         for case let file as URL in enumerator {
-            if (try? file.resourceValues(
-                forKeys: [.isRegularFileKey]))?
-                .isRegularFile == true {
+            let values = try? file.resourceValues(
+                forKeys: [.isRegularFileKey, .isDirectoryKey])
+            if values?.isDirectory == true,
+               skippedPaths.contains(
+                   file.standardizedFileURL.path) {
+                enumerator.skipDescendants()
+                continue
+            }
+            if values?.isRegularFile == true {
                 files.append(file)
             }
         }

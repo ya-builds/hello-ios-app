@@ -11,8 +11,12 @@ import UIKit
 /// The numbers reuse the existing calculations so they
 /// cannot drift from the settings screen: saved pages are
 /// `PageArchiveStore.totalBytes()`, サイトの記録と
-/// キャッシュ is the same Library/WebKit + Library/Caches
-/// file scan as the 「サイトの記録とログイン」 button,
+/// キャッシュ covers the same Library/WebKit +
+/// Library/Caches files as the 「サイトの記録とログイン」
+/// button (classified in the one Documents + Library
+/// pass that also splits out サイト記録の橋渡し,
+/// ポモドーロ環境音 and the remaining Library /
+/// Documents / その他 files, each file counted once),
 /// orphan judgement is the same referenced-name / site-ID
 /// judgement お掃除確認 uses, and byte formatting is the
 /// same ByteCountFormatter (.file) as the settings rows.
@@ -25,6 +29,10 @@ struct StorageCategory: Identifiable, Equatable {
         case backgroundPhotos
         case siteRecordsCache
         case shared
+        case siteRecordBridge
+        case ambientSounds
+        case libraryOther
+        case documentsOther
         case other
     }
 
@@ -92,6 +100,20 @@ struct StoragePhotoGroup: Identifiable, Equatable {
     var orphanBytes: Int64
 }
 
+/// Site-record bridge files of one origin (or the files
+/// whose origin could not be read, folded into one row).
+struct StorageBridgeRow: Identifiable, Equatable {
+    var origin: String?
+    var bytes: Int64
+    var count: Int
+    var latestUpdatedAt: Date?
+
+    var id: String { origin ?? "" }
+    var title: String {
+        origin ?? "オリジンを読み取れないファイル"
+    }
+}
+
 struct StorageTableCount: Identifiable, Equatable {
     var table: String
     var label: String
@@ -104,6 +126,7 @@ struct StorageSnapshot: Equatable {
     var categories: [StorageCategory] = []
     var siteGroups: [StorageSiteGroup] = []
     var photoGroups: [StoragePhotoGroup] = []
+    var bridgeRows: [StorageBridgeRow] = []
     var tableCounts: [StorageTableCount] = []
     var sharedAvailable = true
     var savedPageCategoryBytes: Int64 = 0
@@ -417,19 +440,6 @@ enum StorageBreakdownScanner {
                 count: $0.count)
         }
 
-        // MARK: Site records and cache (the same roots and
-        // scan as the settings button, so the numbers match)
-
-        var siteRecordBytes: Int64 = 0
-        var siteRecordCount = 0
-        for name in ["WebKit", "Caches"] {
-            let scanned = PageArchiveStore.recursiveFileStats(
-                under: library?.appendingPathComponent(
-                    name, isDirectory: true))
-            siteRecordBytes += scanned.bytes
-            siteRecordCount += scanned.count
-        }
-
         // MARK: Shared side (App Group)
 
         let sharedContainer = AppGroupResolver.containerURL(
@@ -437,19 +447,54 @@ enum StorageBreakdownScanner {
         let shared = PageArchiveStore.recursiveFileStats(
             under: sharedContainer)
 
-        // MARK: Other (everything else in the app container
-        // that the categories above do not already count)
+        // MARK: Everything else, classified in one pass
+        //
+        // The roots are Documents and Library only:
+        // Application Support lives inside Library, so
+        // scanning it as a third root counted every
+        // unaccounted file there twice (bytes and file
+        // count), inflating 「その他」 and the total.
+        // Each file met here lands in exactly one of
+        // サイトの記録とキャッシュ / サイト記録の橋渡し /
+        // ポモドーロ環境音 / Libraryのその他 /
+        // Documentsのその他 / その他, and the folders
+        // and files the categories above already count
+        // (保存ページ, 写真, 中心データ, 背景写真) are
+        // skipped, so the category rows add up to the
+        // total without overlap.
 
-        let accountedPrefixes: [String] = [
-            appSupport?.appendingPathComponent("PageArchives").path,
-            appSupport?.appendingPathComponent("TaskPhotos").path,
+        func standardizedPath(_ url: URL?) -> String? {
+            url?.standardizedFileURL.path
+        }
+        func isUnder(_ path: String, _ prefix: String?) -> Bool {
+            guard let prefix else { return false }
+            return path == prefix
+                || path.hasPrefix(prefix + "/")
+        }
+        let appSupportPath = standardizedPath(appSupport)
+        let documentsPath = standardizedPath(documents)
+        let libraryPath = standardizedPath(library)
+        let siteRecordPrefixes = ["WebKit", "Caches"].compactMap {
+            standardizedPath(
+                library?.appendingPathComponent(
+                    $0, isDirectory: true))
+        }
+        let bridgePrefix = standardizedPath(
             appSupport?.appendingPathComponent(
-                "DailyNotePhotos").path,
-            library?.appendingPathComponent("WebKit").path,
-            library?.appendingPathComponent("Caches").path
-        ].compactMap { $0 }
+                "SavedPageStorage", isDirectory: true))
+        let ambientPrefix = standardizedPath(
+            appSupport?.appendingPathComponent(
+                "PomodoroAmbientSounds", isDirectory: true))
+        let accountedDirectories: [URL] = [
+            "PageArchives", "TaskPhotos", "DailyNotePhotos"
+        ].compactMap {
+            appSupport?.appendingPathComponent(
+                $0, isDirectory: true)
+        }
         let accountedFiles: Set<String> = Set(
-            backgroundFiles.compactMap { $0.1?.path }
+            backgroundFiles.compactMap {
+                standardizedPath($0.1)
+            }
             + (CoreDatabase.directory.map { directory in
                 [
                     CoreDatabase.fileName,
@@ -460,27 +505,100 @@ enum StorageBreakdownScanner {
                     CoreDatabase.temporaryFileName + "-wal",
                     CoreDatabase.temporaryFileName + "-shm",
                     CoreDatabase.temporaryFileName + "-journal"
-                ].map {
-                    directory.appendingPathComponent($0).path
+                ].compactMap {
+                    standardizedPath(
+                        directory.appendingPathComponent($0))
                 }
             } ?? []))
-        var otherBytes: Int64 = 0
-        var otherCount = 0
-        for root in [appSupport, documents, library] {
-            guard let root else { continue }
-            for url in PageArchiveStore.regularFiles(
-                under: root) {
-                if accountedFiles.contains(url.path) {
-                    continue
-                }
-                if accountedPrefixes.contains(where: {
-                    url.path.hasPrefix($0 + "/")
-                }) {
-                    continue
-                }
-                otherBytes += PageArchiveStore.fileByteCount(url)
-                otherCount += 1
+
+        struct FileStats {
+            var bytes: Int64 = 0
+            var count = 0
+            mutating func add(_ size: Int64) {
+                bytes += size
+                count += 1
             }
+        }
+        var siteRecordStats = FileStats()
+        var bridgeStats = FileStats()
+        var ambientStats = FileStats()
+        var libraryOtherStats = FileStats()
+        var documentsOtherStats = FileStats()
+        var otherStats = FileStats()
+        var bridgeFiles: [(url: URL, bytes: Int64)] = []
+
+        // Library already contains Application Support;
+        // it is a root only when Library itself is
+        // unavailable, never in addition to it.
+        var roots: [URL] = []
+        var rootPaths: Set<String> = []
+        for root in [documents, library ?? appSupport] {
+            guard let root,
+                  let path = standardizedPath(root),
+                  rootPaths.insert(path).inserted
+            else { continue }
+            roots.append(root)
+        }
+        for root in roots {
+            for url in PageArchiveStore.regularFiles(
+                under: root,
+                skippingDirectories: accountedDirectories) {
+                let path = url.standardizedFileURL.path
+                if accountedFiles.contains(path) {
+                    continue
+                }
+                let size = PageArchiveStore.fileByteCount(url)
+                if siteRecordPrefixes.contains(where: {
+                    isUnder(path, $0)
+                }) {
+                    siteRecordStats.add(size)
+                } else if isUnder(path, bridgePrefix) {
+                    bridgeStats.add(size)
+                    bridgeFiles.append((url, size))
+                } else if isUnder(path, ambientPrefix) {
+                    ambientStats.add(size)
+                } else if isUnder(path, appSupportPath) {
+                    otherStats.add(size)
+                } else if isUnder(path, documentsPath) {
+                    documentsOtherStats.add(size)
+                } else if isUnder(path, libraryPath) {
+                    libraryOtherStats.add(size)
+                } else {
+                    otherStats.add(size)
+                }
+            }
+        }
+
+        // Bridge rows by origin, largest first. A file
+        // whose origin cannot be read still counts in
+        // the category total and lands in one folded
+        // row, so the rows add up to the category.
+        var bridgeRowsByOrigin: [String: StorageBridgeRow] = [:]
+        for file in bridgeFiles {
+            let summary = SavedPageStorageStore
+                .heldFileSummary(at: file.url)
+            let key = summary?.origin ?? ""
+            var row = bridgeRowsByOrigin[key]
+                ?? StorageBridgeRow(
+                    origin: summary?.origin,
+                    bytes: 0, count: 0,
+                    latestUpdatedAt: nil)
+            row.bytes += file.bytes
+            row.count += 1
+            let updatedAt = summary?.updatedAt
+                ?? (try? file.url.resourceValues(
+                    forKeys: [.contentModificationDateKey]))?
+                    .contentModificationDate
+            if let updatedAt,
+               row.latestUpdatedAt == nil
+                || updatedAt > row.latestUpdatedAt! {
+                row.latestUpdatedAt = updatedAt
+            }
+            bridgeRowsByOrigin[key] = row
+        }
+        let bridgeRows = bridgeRowsByOrigin.values.sorted {
+            if $0.bytes != $1.bytes { return $0.bytes > $1.bytes }
+            return $0.title < $1.title
         }
 
         let categories: [StorageCategory] = [
@@ -510,7 +628,8 @@ enum StorageBreakdownScanner {
                 kind: .siteRecordsCache,
                 title: "サイトの記録とキャッシュ",
                 systemImage: "internaldrive",
-                bytes: siteRecordBytes, count: siteRecordCount,
+                bytes: siteRecordStats.bytes,
+                count: siteRecordStats.count,
                 countUnit: "ファイル",
                 note: "概算です。キャッシュだけの容量は出せません"),
             StorageCategory(
@@ -521,17 +640,51 @@ enum StorageBreakdownScanner {
                 note: sharedContainer == nil
                     ? "共有不可" : nil),
             StorageCategory(
+                kind: .siteRecordBridge,
+                title: "サイト記録の橋渡し",
+                systemImage: "arrow.left.arrow.right",
+                bytes: bridgeStats.bytes,
+                count: bridgeStats.count,
+                countUnit: "ファイル",
+                note: "保存ページでサイト側の記録が見えるようにするコピーです。タップでオリジン別に見られます"),
+            StorageCategory(
+                kind: .ambientSounds,
+                title: "ポモドーロ環境音",
+                systemImage: "speaker.wave.2",
+                bytes: ambientStats.bytes,
+                count: ambientStats.count,
+                countUnit: "ファイル",
+                note: "ダウンロードした環境音です"),
+            StorageCategory(
+                kind: .libraryOther,
+                title: "Libraryのその他",
+                systemImage: "folder",
+                bytes: libraryOtherStats.bytes,
+                count: libraryOtherStats.count,
+                countUnit: "ファイル",
+                note: "設定・診断記録やiOS側のファイル等です"),
+            StorageCategory(
+                kind: .documentsOther,
+                title: "Documentsのその他",
+                systemImage: "folder",
+                bytes: documentsOtherStats.bytes,
+                count: documentsOtherStats.count,
+                countUnit: "ファイル",
+                note: "背景写真以外のファイルです"),
+            StorageCategory(
                 kind: .other, title: "その他",
                 systemImage: "folder",
-                bytes: otherBytes, count: otherCount,
+                bytes: otherStats.bytes,
+                count: otherStats.count,
                 countUnit: "ファイル",
-                note: "サイト記録の橋渡し等を含みます")
+                note: "起動確認の目印等、上記以外です")
         ]
 
         return StorageSnapshot(
             categories: categories,
             siteGroups: siteGroups,
             photoGroups: photoGroups,
+            bridgeRows: bridgeRows,
             tableCounts: tableCounts,
             sharedAvailable: sharedContainer != nil,
             savedPageCategoryBytes: savedPageBytes,
@@ -657,6 +810,13 @@ struct StorageBreakdownView: View {
             NavigationLink {
                 StoragePhotoListView(
                     groups: snapshot.photoGroups)
+            } label: {
+                content
+            }
+        case .siteRecordBridge:
+            NavigationLink {
+                StorageBridgeListView(
+                    rows: snapshot.bridgeRows)
             } label: {
                 content
             }
@@ -942,6 +1102,56 @@ struct StoragePhotoListView: View {
             }
         }
         .navigationTitle("写真")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// サイト記録の橋渡しのオリジン別一覧. Read-only like
+/// the rest of the breakdown: clearing the bridge stays
+/// on 設定→データ「サイトの記録とログイン」, which
+/// clears the WebKit-side records together with it.
+struct StorageBridgeListView: View {
+    var rows: [StorageBridgeRow]
+
+    var body: some View {
+        List {
+            Section {
+                if rows.isEmpty {
+                    Text("サイト記録の橋渡しはありません。")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(rows) { row in
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(
+                            alignment: .firstTextBaseline,
+                            spacing: 8
+                        ) {
+                            Text(row.title)
+                                .lineLimit(2)
+                            Spacer(minLength: 8)
+                            Text("約\(StorageBreakdownScanner.byteText(row.bytes))・\(row.count)ファイル")
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                                .multilineTextAlignment(.trailing)
+                        }
+                        if let updatedAt = row.latestUpdatedAt {
+                            Text("最終更新 "
+                                + updatedAt.formatted(
+                                    date: .abbreviated,
+                                    time: .shortened))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            } header: {
+                Text("オリジン別")
+            } footer: {
+                SettingsExplanationView("サイト記録の橋渡し：保存ページでサイト側の記録（履歴など）が見えるように、オリジンごとに持っているコピーです。容量の大きい順です。削除はこの画面では行わず、設定→データ「サイトの記録とログイン」から行ってください。そちらではサイトの記録とログイン状態も一緒に消えます。")
+            }
+        }
+        .navigationTitle("サイト記録の橋渡し")
         .navigationBarTitleDisplayMode(.inline)
     }
 }

@@ -194,6 +194,33 @@ enum SavedPageStorageStore {
         return allSnapshotsLocked().map(\.origin).sorted()
     }
 
+    /// Origin and last-update time of one held file, for
+    /// the storage breakdown. Decodes only those two
+    /// fields instead of the whole snapshot, and returns
+    /// nil for a file that is not a readable snapshot so
+    /// the caller can still count its bytes.
+    struct HeldFileSummary: Equatable {
+        var origin: String
+        var updatedAt: Date
+    }
+
+    static func heldFileSummary(
+        at fileURL: URL
+    ) -> HeldFileSummary? {
+        struct Fields: Decodable {
+            var origin: String
+            var updatedAt: Date
+        }
+        guard fileURL.pathExtension == "json",
+              let data = try? Data(contentsOf: fileURL),
+              let fields = try? JSONDecoder().decode(
+                  Fields.self, from: data)
+        else { return nil }
+        return HeldFileSummary(
+            origin: fields.origin,
+            updatedAt: fields.updatedAt)
+    }
+
     /// Records a capture from a page.
     ///
     /// When the page was seeded with the current version, its
@@ -754,18 +781,6 @@ enum SavedPageStorageStore {
         if let directory = Self.directory {
             try? FileManager.default.removeItem(at: directory)
         }
-    }
-
-    static func totalBytes() -> Int64 {
-        guard let directory = Self.directory,
-              let enumerator = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]) else { return 0 }
-        var total: Int64 = 0
-        for case let url as URL in enumerator {
-            if let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]), values.isRegularFile == true {
-                total += Int64(values.fileSize ?? 0)
-            }
-        }
-        return total
     }
 }
 
