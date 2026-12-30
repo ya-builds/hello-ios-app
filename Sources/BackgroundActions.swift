@@ -3627,10 +3627,13 @@ private struct SettingsActionRowLabelModifier: ViewModifier {
 
 /// Backup settings section for the data settings tab.
 struct BackupSettingsSection: View {
-    var onRestore: () -> Void = {}
-    /// Opens the same file picker; a generic task import file
-    /// is routed to its add-only preview by its format name.
-    var onImportTasks: () -> Void = {}
+    /// Opens the file picker for a backup restore.
+    /// Restore keeps its own entrance, unchanged.
+    var onRestoreFile: () -> Void = {}
+    /// Opens the file picker for a generic import
+    /// file (tasks / templates / sites), which goes
+    /// to the add-only import preview.
+    var onImportFile: () -> Void = {}
     /// Called when leaving the cleanup screen (which deletes
     /// unused frozen versions directly in the database) and
     /// when a backup run from this screen finishes (it works
@@ -3798,15 +3801,16 @@ struct BackupSettingsSection: View {
             }
             .disabled(store.isRunning || !store.isConfigured)
             SettingsExplanationView("バックアップの中身：ZIPで、保存ページは頻度設定に従います。「保存ページも含めてバックアップ」では頻度に関係なく、その時点の保存ページを全部含め、ファイル名の末尾が「-full」になります。新しいウィジェットの初期値は含みますが、長押しで個別に変えたウィジェット設定は、設定の初期化とバックアップの対象外です。")
-            Button { onRestore() } label: {
+            Button { onRestoreFile() } label: {
                 Label("リストア", systemImage: "arrow.counterclockwise")
                     .settingsActionRowLabel()
             }
-            Button { onImportTasks() } label: {
-                Label("タスクを取り込む", systemImage: "square.and.arrow.down")
+            SettingsExplanationView("リストア：このアプリのバックアップファイルを選んで戻します。内容と件数を確認してからでないと変わりません。")
+            Button { onImportFile() } label: {
+                Label("ファイルを取り込む", systemImage: "square.and.arrow.down")
                     .settingsActionRowLabel()
             }
-            SettingsExplanationView("タスク取り込み：追加だけで、今あるタスクは消えません。JSONファイルを選ぶと、内容を確認してから追加します。今あるタスクが置き換わることもありません。")
+            SettingsExplanationView("ファイルを取り込む：取り込みファイル（タスク・テンプレート・サイト）を選んで追加します。内容と件数を確認してからでないと変わりません。取り込みは追加だけで、今あるタスク・サイトは消えたり置き換わったりしません。")
             Toggle("Cookieを含める", isOn: $store.includeCookies)
             if store.includeCookies {
                 Text("サイトにログインした状態（Cookie）がバックアップファイルに入ります。ファイルが漏れると、ログインを乗っ取られる危険があります。")

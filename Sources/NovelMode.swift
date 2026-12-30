@@ -1192,8 +1192,24 @@ struct NovelProgress: Codable, Equatable {
     /// an update check or waiting to be saved does not
     /// raise it until its save succeeds.
     var rememberedTotalEpisodes: Int? = nil
+    /// 起点の記録: a page whose episode number is
+    /// known without following the previous/next
+    /// chain from the base page, recorded when a
+    /// reading position is imported from a site
+    /// import file. Episode numbering seeds from
+    /// the base page and from this anchor alike, so
+    /// moving to the next / previous episode from
+    /// an imported position numbers correctly even
+    /// though no chain connects it to the first
+    /// episode yet. It rides inside the progress
+    /// record, so the database payload, backup /
+    /// restore and the settings reset (which keeps
+    /// reading positions) all carry it with no
+    /// separate handling. Nil in older data.
+    var anchorURLString: String? = nil
+    var anchorEpisode: Int? = nil
 
-    init(urlString: String, scrollY: Double = 0, scrollRatio: Double = 0, hasNext: Bool? = nil, updatedAt: Date? = nil, currentEpisode: Int? = nil, maxEpisode: Int? = nil, rememberedTotalEpisodes: Int? = nil) {
+    init(urlString: String, scrollY: Double = 0, scrollRatio: Double = 0, hasNext: Bool? = nil, updatedAt: Date? = nil, currentEpisode: Int? = nil, maxEpisode: Int? = nil, rememberedTotalEpisodes: Int? = nil, anchorURLString: String? = nil, anchorEpisode: Int? = nil) {
         self.urlString = urlString
         self.scrollY = scrollY
         self.scrollRatio = scrollRatio
@@ -1202,10 +1218,12 @@ struct NovelProgress: Codable, Equatable {
         self.currentEpisode = currentEpisode
         self.maxEpisode = maxEpisode
         self.rememberedTotalEpisodes = rememberedTotalEpisodes
+        self.anchorURLString = anchorURLString
+        self.anchorEpisode = anchorEpisode
     }
 
     enum CodingKeys: String, CodingKey {
-        case urlString, scrollY, scrollRatio, hasNext, updatedAt, currentEpisode, maxEpisode, rememberedTotalEpisodes
+        case urlString, scrollY, scrollRatio, hasNext, updatedAt, currentEpisode, maxEpisode, rememberedTotalEpisodes, anchorURLString, anchorEpisode
     }
 
     init(from decoder: Decoder) throws {
@@ -1218,6 +1236,8 @@ struct NovelProgress: Codable, Equatable {
         currentEpisode = try container.decodeIfPresent(Int.self, forKey: .currentEpisode)
         maxEpisode = try container.decodeIfPresent(Int.self, forKey: .maxEpisode)
         rememberedTotalEpisodes = try container.decodeIfPresent(Int.self, forKey: .rememberedTotalEpisodes)
+        anchorURLString = try container.decodeIfPresent(String.self, forKey: .anchorURLString)
+        anchorEpisode = try container.decodeIfPresent(Int.self, forKey: .anchorEpisode)
     }
 }
 
@@ -1407,7 +1427,11 @@ final class NovelStore: ObservableObject {
                 || before.maxEpisode
                     != value.maxEpisode
                 || before.rememberedTotalEpisodes
-                    != value.rememberedTotalEpisodes {
+                    != value.rememberedTotalEpisodes
+                || before.anchorURLString
+                    != value.anchorURLString
+                || before.anchorEpisode
+                    != value.anchorEpisode {
                 return true
             }
         }
@@ -3130,18 +3154,27 @@ final class NovelStore: ObservableObject {
         }
     }
 
-    /// The pages connected to the base page by the
-    /// previous/next chain, with their episode numbers:
-    /// the base page is `baseEpisode`, each step along
-    /// next links adds one. Pages before the base page
-    /// and pages in segments that do not reach the base
-    /// page are not included (they are kept, just not
-    /// counted). Nil when the relations conflict (a page
-    /// with two different next or previous pages in the
-    /// connected range): the order is then undecided,
-    /// never guessed from the episode list or URL shape.
-    /// This is the one place episode numbers are derived
-    /// from the chain.
+    /// The pages whose episode numbers the chain
+    /// decides, with their numbers. Numbering seeds
+    /// from the base page (`baseEpisode`, forward
+    /// along next links, as before: pages before the
+    /// base page are not counted from it) and from
+    /// each same-URL registration's anchor record
+    /// (起点の記録: this URL is episode N, imported
+    /// with a reading position), which counts both
+    /// ways along its segment so the episodes around
+    /// an imported position number correctly before
+    /// any chain connects them to the first episode.
+    /// Segments reaching neither seed are not
+    /// included (they are kept, just not counted).
+    /// Nil when the relations conflict (a page with
+    /// two different next or previous pages in a
+    /// counted range, or the base page and an anchor
+    /// disagreeing where their segments meet): the
+    /// order is then undecided, never guessed from
+    /// the episode list or URL shape. This is the
+    /// one place episode numbers are derived from
+    /// the chain.
     func connectedEpisodeNumbers(
         for item: LinkItem
     ) -> [String: Int]? {
@@ -3186,27 +3219,155 @@ final class NovelStore: ObservableObject {
                     .insert(beforeKey)
             }
         }
-        var numbers: [String: Int] = [
-            baseKey: baseEpisode(for: item)
-        ]
-        var frontier = [baseKey]
+        // Seeds: the base page counts forward only
+        // (a previous link on it may name the top /
+        // contents page, which is not an episode);
+        // an anchor counts both ways along its
+        // segment, stopping before episode 1 for
+        // the same reason.
+        var numbers: [String: Int] = [:]
+        var countsBackward: Set<String> = []
+        var frontier: [String] = []
+        func seed(
+            _ key: String, _ episode: Int,
+            backward: Bool
+        ) -> Bool {
+            guard episode >= 1 else { return true }
+            if let existing = numbers[key] {
+                guard existing == episode else {
+                    return false
+                }
+            } else {
+                numbers[key] = episode
+            }
+            if backward,
+               !countsBackward.contains(key) {
+                countsBackward.insert(key)
+                frontier.append(key)
+            } else if !backward,
+                      numbers[key] == episode,
+                      !frontier.contains(key) {
+                frontier.append(key)
+            }
+            return true
+        }
+        guard seed(
+            baseKey, baseEpisode(for: item),
+            backward: false) else { return nil }
+        for registration in sameURLRegistrations(
+            for: item) {
+            guard let progress = progress(
+                for: registration),
+                  let anchorURLString =
+                    progress.anchorURLString,
+                  let anchorEpisode =
+                    progress.anchorEpisode,
+                  let anchorURL = URL(
+                    string: anchorURLString)
+            else { continue }
+            guard seed(
+                PageArchiveStore.normalizedURLKey(
+                    anchorURL),
+                anchorEpisode, backward: true)
+            else { return nil }
+        }
+        var visitedBackward: Set<String> = []
         while let key = frontier.popLast() {
+            guard let number = numbers[key] else {
+                continue
+            }
+            let backward = countsBackward.contains(key)
+            if backward {
+                if visitedBackward.contains(key) {
+                    continue
+                }
+                visitedBackward.insert(key)
+            }
             let nexts = nextByKey[key] ?? []
             if nexts.count > 1 { return nil }
             for next in nexts {
                 if (previousByKey[next] ?? []).count > 1 {
                     return nil
                 }
-                let number = (numbers[key] ?? baseEpisode(for: item)) + 1
                 if let existing = numbers[next] {
-                    if existing != number { return nil }
+                    if existing != number + 1 {
+                        return nil
+                    }
+                    if backward,
+                       !countsBackward.contains(next) {
+                        countsBackward.insert(next)
+                        frontier.append(next)
+                    }
                 } else {
-                    numbers[next] = number
+                    numbers[next] = number + 1
+                    if backward {
+                        countsBackward.insert(next)
+                    }
                     frontier.append(next)
+                }
+            }
+            guard backward, number > 1 else { continue }
+            let previouses = previousByKey[key] ?? []
+            if previouses.count > 1 { return nil }
+            for previous in previouses {
+                if (nextByKey[previous] ?? []).count > 1 {
+                    return nil
+                }
+                if let existing = numbers[previous] {
+                    if existing != number - 1 {
+                        return nil
+                    }
+                    if !countsBackward.contains(previous) {
+                        countsBackward.insert(previous)
+                        frontier.append(previous)
+                    }
+                } else {
+                    numbers[previous] = number - 1
+                    countsBackward.insert(previous)
+                    frontier.append(previous)
                 }
             }
         }
         return numbers
+    }
+
+    /// The page known to be a given episode, from
+    /// the counted chain, the base page or an anchor
+    /// record, or nil when no record names it. The
+    /// one lookup episode jumps and the
+    /// saved-episodes contents share, so an imported
+    /// position's own episode is reachable even
+    /// before its page is saved or chained.
+    func knownEpisodeURL(
+        for item: LinkItem, episode: Int
+    ) -> URL? {
+        guard episode >= 1 else { return nil }
+        if episode == baseEpisode(for: item),
+           let base = baseURL(for: item) {
+            return base
+        }
+        for registration in sameURLRegistrations(
+            for: item) {
+            guard let progress = progress(
+                for: registration),
+                  progress.anchorEpisode == episode,
+                  let anchorURLString =
+                    progress.anchorURLString,
+                  let anchorURL = URL(
+                    string: anchorURLString)
+            else { continue }
+            return anchorURL
+        }
+        guard let numbers = connectedEpisodeNumbers(
+            for: item) else { return nil }
+        for segment in chainSegments(for: item) {
+            for url in segment
+            where numbers[PageArchiveStore
+                .normalizedURLKey(url)] == episode {
+                return url
+            }
+        }
+        return nil
     }
 
     /// Saved pages connected to the base page, in
@@ -3344,6 +3505,28 @@ final class NovelStore: ObservableObject {
         for (index, url) in episodeList(for: item.id)
             .enumerated() where urlByEpisode[index + 1] == nil {
             urlByEpisode[index + 1] = url
+        }
+        // The base page and an imported position's
+        // anchor name their episodes even before
+        // either page is saved or chained, so those
+        // rows are openable frames, not dead ones.
+        if let base = baseURL(for: item),
+           urlByEpisode[baseEpisode(for: item)] == nil {
+            urlByEpisode[baseEpisode(for: item)] = base
+        }
+        for registration in group {
+            guard let progress = progress(
+                for: registration),
+                  let anchorEpisode =
+                    progress.anchorEpisode,
+                  anchorEpisode >= 1,
+                  urlByEpisode[anchorEpisode] == nil,
+                  let anchorURLString =
+                    progress.anchorURLString,
+                  let anchorURL = URL(
+                    string: anchorURLString)
+            else { continue }
+            urlByEpisode[anchorEpisode] = anchorURL
         }
         let total = [
             episodeNumbers(for: item).total ?? 0,
@@ -4297,7 +4480,9 @@ final class NovelStore: ObservableObject {
             updatedAt: Date(),
             currentEpisode: current,
             maxEpisode: [old?.maxEpisode, current].compactMap { $0 }.max(),
-            rememberedTotalEpisodes: old?.rememberedTotalEpisodes
+            rememberedTotalEpisodes: old?.rememberedTotalEpisodes,
+            anchorURLString: old?.anchorURLString,
+            anchorEpisode: old?.anchorEpisode
         )
         if old?.urlString == next.urlString,
            old?.hasNext == next.hasNext,
@@ -4357,6 +4542,67 @@ final class NovelStore: ObservableObject {
                     != progress.currentEpisode,
                let item = registration(for: itemID) {
                 refreshEpisodeNumbers(for: item)
+            }
+        }
+    }
+
+    /// One reading position an import brings in:
+    /// the page being read, its episode number and
+    /// the total known at import time.
+    struct ImportedReadingPosition {
+        var itemID: UUID
+        var url: URL
+        var episode: Int
+        var totalEpisodes: Int?
+    }
+
+    /// Applies imported reading positions in one
+    /// save. The caller has already decided each
+    /// one may move the position forward (a new
+    /// registration, or an import ahead of the
+    /// current position); this only records them:
+    /// position at the episode's first character
+    /// (scroll 0, the import carries no scroll),
+    /// reached maximum and remembered total only
+    /// ever raised, and the anchor record set to
+    /// the imported page so numbering around it
+    /// works before any chain exists. The held
+    /// numbers are the caller's to refresh once,
+    /// after the sites themselves are registered.
+    func applyImportedReadingPositions(
+        _ positions: [ImportedReadingPosition]
+    ) {
+        guard !positions.isEmpty else { return }
+        updateNovelData {
+            for position in positions
+            where position.episode >= 1 {
+                let key = position.itemID.uuidString
+                var progress = progressByItem[key]
+                    ?? NovelProgress(
+                        urlString: position.url
+                            .absoluteString)
+                progress.urlString =
+                    position.url.absoluteString
+                progress.scrollY = 0
+                progress.scrollRatio = 0
+                progress.currentEpisode = position.episode
+                progress.maxEpisode = max(
+                    progress.maxEpisode ?? position.episode,
+                    position.episode)
+                if let total = position.totalEpisodes,
+                   total >= position.episode {
+                    progress.rememberedTotalEpisodes = max(
+                        progress.rememberedTotalEpisodes
+                            ?? total, total)
+                    progress.hasNext =
+                        total > position.episode
+                        ? true : progress.hasNext
+                }
+                progress.anchorURLString =
+                    position.url.absoluteString
+                progress.anchorEpisode = position.episode
+                progress.updatedAt = Date()
+                progressByItem[key] = progress
             }
         }
     }
@@ -7228,6 +7474,28 @@ final class NovelBrowserController: ObservableObject {
                 return false
             }
             // nil: confirmation waiting in the bar.
+            if result != false { return nil }
+            return "その話は保存されていないため、保存ページでは移動できません。"
+        }
+        // A page the chain, the base page or an
+        // imported position's anchor names, even
+        // when it is not saved yet.
+        if let item,
+           let target = NovelStore.shared
+               .knownEpisodeURL(
+                   for: item, episode: number) {
+            let result = requestMove(to: target) {
+                [weak self] approved in
+                guard let self else { return false }
+                if self.navigate(
+                    to: target, force: true,
+                    allowUnsavedFetch: approved) {
+                    self.returnTarget = nil
+                    self.canReturnFromTop = false
+                    return true
+                }
+                return false
+            }
             if result != false { return nil }
             return "その話は保存されていないため、保存ページでは移動できません。"
         }

@@ -2207,6 +2207,26 @@ final class LinkStore: ObservableObject {
             }
         }
     }
+
+    /// Adds the new sites chosen in an import
+    /// preview, in one batch and one save. Append
+    /// only: existing registrations are never
+    /// replaced, and their reading positions are
+    /// the novel store's to move. Held episode
+    /// numbers are refreshed by the caller once
+    /// positions are recorded, not per site here.
+    func addImportedSites(_ newSites: [LinkItem]) {
+        guard !newSites.isEmpty else { return }
+        performBatch {
+            newSites.flatMap(\.tagNames)
+                .forEach(addCategory)
+            for site in newSites {
+                var site = site
+                site.deletionPendingAt = nil
+                items.append(site)
+            }
+        }
+    }
 }
 
 enum DisplayMode: String, CaseIterable {
@@ -8701,27 +8721,89 @@ struct ContentView: View {
     private func taskImportSheetView(
         _ preview: TaskImportPreviewData
     ) -> some View {
-        TaskImportPreviewView(preview: preview) { items in
-            finishTaskImport(items)
+        TaskImportPreviewView(preview: preview) {
+            items, siteItems in
+            finishImport(items, siteItems: siteItems)
         }
         .preferredColorScheme(appearanceColorScheme)
     }
 
-    /// Adds the entries chosen in the task import preview.
-    /// Append only, through the same tag registration and
-    /// refresh steps as saving one task by hand.
-    private func finishTaskImport(_ items: [TaskImportItem]) {
-        guard !items.isEmpty else { return }
-        for tag in Set(items.map(\.tag)) where !tag.isEmpty {
-            store.addCategory(tag)
-            taskStore.setKind(.task, for: tag)
+    /// Adds the entries chosen in the import preview.
+    /// Append only, through the same tag registration
+    /// and refresh steps as saving by hand. New sites
+    /// are registered in one batch; an existing site
+    /// is never re-registered, only its reading
+    /// position is recorded when the preview judged
+    /// the import ahead (or the user turned such an
+    /// entry back on). Positions, anchor records and
+    /// held episode numbers are written once for the
+    /// whole import, not per site.
+    private func finishImport(
+        _ items: [TaskImportItem],
+        siteItems: [SiteImportItem]
+    ) {
+        guard !items.isEmpty || !siteItems.isEmpty
+        else { return }
+        var resultParts: [String] = []
+        if !items.isEmpty {
+            for tag in Set(items.map(\.tag))
+            where !tag.isEmpty {
+                store.addCategory(tag)
+                taskStore.setKind(.task, for: tag)
+            }
+            taskStore.addImportedItems(items)
+            resultParts.append(
+                "タスクを\(items.count)件追加しました")
         }
-        taskStore.addImportedItems(items)
+        if !siteItems.isEmpty {
+            let newSites = siteItems.filter {
+                $0.action == .add
+            }.map(\.linkItem)
+            store.addImportedSites(newSites)
+            var positions:
+                [NovelStore.ImportedReadingPosition] = []
+            var advancedCount = 0
+            for item in siteItems {
+                guard let readingURL = item.readingURL,
+                      let episode = item.readingEpisode
+                else { continue }
+                let itemID: UUID
+                switch item.action {
+                case .add:
+                    itemID = item.linkItem.id
+                case .advanceExisting(let existingID),
+                     .existingNotBehind(let existingID):
+                    itemID = existingID
+                    advancedCount += 1
+                }
+                positions.append(.init(
+                    itemID: itemID, url: readingURL,
+                    episode: episode,
+                    totalEpisodes: item.totalEpisodes))
+            }
+            novelStore.applyImportedReadingPositions(
+                positions)
+            if !positions.isEmpty {
+                novelStore.handleSavedPagesChanged(
+                    Set(positions.map(\.itemID)),
+                    recordsPageIncrease: false)
+            }
+            if !newSites.isEmpty {
+                resultParts.append(
+                    "サイトを\(newSites.count)件追加しました")
+            }
+            if advancedCount > 0 {
+                resultParts.append(
+                    "既にあるサイトの続き位置を\(advancedCount)件進めました")
+            }
+        }
         stripTaskTagsFromSites()
         updateBadge()
         saveTodayRecord()
         refreshNotifications(requestPermission: true)
-        message = "タスクを\(items.count)件追加しました。"
+        message = resultParts.isEmpty
+            ? "追加するものがありませんでした。"
+            : resultParts.joined(separator: "。") + "。"
     }
 
     /// A site must not carry a task tag. Removes only task tags
@@ -9984,8 +10066,8 @@ struct ContentView: View {
             }
         }
         BackupSettingsSection(
-            onRestore: { showingImporter = true },
-            onImportTasks: { showingImporter = true },
+            onRestoreFile: { showingImporter = true },
+            onImportFile: { showingImporter = true },
             onCleanupFinished: {
                 // Cleanup deletes unused frozen versions (and
                 // orphan files) directly in the database.
@@ -15943,6 +16025,12 @@ struct ContentView: View {
         }
     }
 
+    /// The one file entrance: the chosen file's
+    /// contents decide whether it is this app's
+    /// backup (restore) or a generic import file
+    /// (tasks / templates / sites), never its name. Every
+    /// kind is checked whole and confirmed in a
+    /// preview before anything changes.
     private func importFile(_ result: Result<URL, Error>) {
         // Temporary copy of a chosen ZIP that includes
         // saved pages, kept for the restore; removed here
@@ -15995,7 +16083,7 @@ struct ContentView: View {
                 }
             } else {
                 data = try Data(contentsOf: url)
-                // A generic task import file declares its format
+                // A generic import file declares its format
                 // name; route it to the add-only preview instead of
                 // the backup restore. The whole file is checked
                 // before anything is shown or added.
@@ -16108,7 +16196,7 @@ struct ContentView: View {
                 try? FileManager.default.removeItem(
                     at: keptArchiveURL)
             }
-            message = "リストアできませんでした。バックアップのZIP／JSONファイルを選んでください。"
+            message = "取り込めませんでした。このアプリのバックアップ、または取り込みファイルを選んでください。"
         }
     }
 }
@@ -16618,6 +16706,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.114", ["ファイルを取り込む入口から、サイトと小説サイトも取り込めるようにしました。確認画面ではドメインごとの件数とスイッチで選べます。", "小説のページデータを破棄する設定で、本文テキストが保存できない問題を直しました。"]),
         ("7.113", ["バックアップ欄の表示とタップ範囲を直しました。", "診断画面の表示を見直しました。", "予定一覧の時刻が更新されない問題を直しました。", "小説の大きい文字で折り返し表示を直しました。", "サイトを追加の名前と初期値を見直しました。", "新しいタスクの既定値を見直しました。", "タスクの写真の位置を見直しました。", "目次ページだけの登録から更新を始められるようにしました。", "繰り返し設定の削除の表示を見直しました。", "サイトの長押しメニューを見直しました。", "目次から1話目を設定できるようにしました。", "小説サイトも再生の対象にしました。", "再生中のボタンの表示を見直しました。", "小説のページデータ破棄の既定値を見直しました。", "予定一覧に更新日時とページ数を表示しました。", "保存ページ削除後の話数と目次の取得を直しました。", "小説画面のスワイプでページ切替できるようにしました。", "小説のテキスト表示でHTMLが見える問題を直しました。", "直近順（更新日時）を追加しました。", "保存容量の内訳表示を見直しました。"]),
         ("7.112", ["予定一覧でタグ絞り込みが効くようにし、行のタグ表示を消しました。", "編集画面で実績の開始・終了時刻を直せるようにしました。", "完了した時刻と実績時間の登録を見直しました。", "テーマに合わせて行の背景色が変わるようにし、色見本を直しました。", "水色などの単色テーマと、イベントテーマを追加しました。"]),
         ("7.111", ["予定一覧を追加しました。", "完了した時刻を表示するようにしました。", "お掃除で抽出済みHTMLを消せるようにしました。", "同期コピー先の登録と、設定画面の説明文の開閉を見直しました。", "関係ないファイルの読み込みをエラーにするようにしました。"]),

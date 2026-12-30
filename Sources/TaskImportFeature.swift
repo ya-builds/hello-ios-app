@@ -1,25 +1,35 @@
 import SwiftUI
 
-// MARK: - Generic task import file
+// MARK: - Generic import file
 //
-// A human-readable JSON file that adds tasks, repeat definitions
-// and templates. The app only carries the import processing; the
-// data itself always comes from a file the user picks, never from
-// anything bundled with the app.
+// A human-readable JSON file that adds tasks, repeat
+// definitions, templates and sites (ordinary and
+// novel; see SiteImportFeature for the `sites`
+// entries). The app only carries the import
+// processing; the data itself always comes from a
+// file the user picks, never from anything bundled
+// with the app.
 //
 // {
 //   "format": "mainichi-chotto-task-import",
 //   "version": 1,
 //   "tasks": [ { ... } ],
-//   "templates": [ { ... } ]
+//   "templates": [ { ... } ],
+//   "sites": [ { ... } ]
 // }
 //
-// Each entry uses the fields of TaskImportEntry below. Unknown
-// fields are ignored. Entries with invalid values are reported
-// in the preview and left out; the valid entries are added only
-// after the whole file has been checked, so an import never
-// stops halfway. Adding never replaces or deletes anything that
-// already exists.
+// Each entry uses the fields of TaskImportEntry /
+// SiteImportEntry. Unknown fields are ignored, so a
+// file written before `sites` existed (tasks and
+// templates only) reads exactly as before. Entries
+// with invalid values are reported in the preview
+// and left out; the valid entries are added only
+// after the whole file has been checked, so an
+// import never stops halfway. Adding never replaces
+// or deletes anything that already exists; a site
+// whose URL is already registered only has its
+// reading position moved forward, and only when the
+// imported position is ahead.
 
 enum TaskImportFormat {
     static let name = "mainichi-chotto-task-import"
@@ -80,6 +90,7 @@ struct TaskImportFile: Decodable {
     var version: Int?
     var tasks: [TaskImportEntry]?
     var templates: [TaskImportEntry]?
+    var sites: [SiteImportEntry]?
 }
 
 /// A checked import entry ready for the preview. Exactly one of
@@ -102,8 +113,22 @@ struct TaskImportItem: Identifiable {
 struct TaskImportPreviewData: Identifiable {
     let id = UUID()
     var items: [TaskImportItem]
+    /// Site entries of the same file (empty for a
+    /// task-only file).
+    var siteItems: [SiteImportItem] = []
     /// Human-readable problems, one per rejected entry or field.
     var problems: [String]
+    /// Counts and exclusions stated at the top of
+    /// the preview, before anything is added.
+    var summaryLines: [String] = []
+
+    var title: String {
+        if items.isEmpty { return "サイトの取り込み" }
+        if siteItems.isEmpty {
+            return "タスクの取り込み"
+        }
+        return "タスクとサイトの取り込み"
+    }
 }
 
 enum TaskImportParser {
@@ -130,15 +155,18 @@ enum TaskImportParser {
             return (nil, "取り込みファイルを読み取れませんでした。JSONの書き方を確認してください。")
         }
         guard file.format == TaskImportFormat.name else {
-            return (nil, "タスク取り込みファイルではありません。")
+            return (nil, "取り込みファイルではありません。")
         }
         guard file.version == TaskImportFormat.version else {
             return (nil, "対応していない取り込みファイルの版です（version: \(file.version.map(String.init) ?? "なし")）。")
         }
         let taskEntries = file.tasks ?? []
         let templateEntries = file.templates ?? []
-        guard !taskEntries.isEmpty || !templateEntries.isEmpty else {
-            return (nil, "取り込むタスクが入っていません。")
+        let siteEntries = file.sites ?? []
+        guard !taskEntries.isEmpty
+                || !templateEntries.isEmpty
+                || !siteEntries.isEmpty else {
+            return (nil, "取り込むものが入っていません。")
         }
 
         var items: [TaskImportItem] = []
@@ -159,11 +187,33 @@ enum TaskImportParser {
                 problems.append("テンプレート\(index + 1)件目: \(message)")
             }
         }
-        guard !items.isEmpty else {
+        var siteItems: [SiteImportItem] = []
+        for (index, entry) in siteEntries.enumerated() {
+            switch SiteImportParser.convert(entry) {
+            case .success(let item):
+                siteItems.append(item)
+            case .failure(let message):
+                problems.append("サイト\(index + 1)件目: \(message)")
+            }
+        }
+        guard !items.isEmpty || !siteItems.isEmpty else {
             return (nil, "取り込めるものがありませんでした。\n"
                 + problems.joined(separator: "\n"))
         }
-        return (TaskImportPreviewData(items: items, problems: problems), nil)
+        var preview = TaskImportPreviewData(
+            items: items, siteItems: siteItems,
+            problems: problems)
+        var counts: [String] = []
+        if !items.isEmpty {
+            counts.append("タスク・テンプレート\(items.count)件")
+        }
+        if !siteItems.isEmpty {
+            counts.append("サイト\(siteItems.count)件")
+        }
+        preview.summaryLines = [
+            "取り込みファイルです。" + counts.joined(separator: "、") + "が対象です。"
+        ]
+        return (preview, nil)
     }
 
     private enum ConvertResult {
@@ -513,17 +563,26 @@ enum TaskImportParser {
 
 // MARK: - Preview
 
-/// Preview of a checked import file: every entry can be turned
-/// off individually, problems are shown, and adding asks for a
-/// backup confirmation first. Nothing is added until the user
-/// confirms, and adding only appends.
+/// Preview of a checked import file: the kind and
+/// counts are stated first, task entries can be
+/// turned off individually, sites are shown only
+/// as per-domain counts with one switch per
+/// domain, problems and exclusions are shown, and
+/// adding asks for a backup confirmation first.
+/// Nothing is added until the user confirms, and
+/// adding only appends (an already-registered
+/// site only has its reading position moved
+/// forward).
 struct TaskImportPreviewView: View {
     @Environment(\.dismiss) private var dismiss
     let preview: TaskImportPreviewData
-    let onAdd: ([TaskImportItem]) -> Void
+    let onAdd: ([TaskImportItem], [SiteImportItem]) -> Void
     /// Preview items with duplicates marked against the
     /// current tasks/templates and within the file.
     private let items: [TaskImportItem]
+    /// Site entries with their action judged against
+    /// the current registrations and positions.
+    private let siteItems: [SiteImportItem]
     /// Import tags that already exist as a normal (site)
     /// tag. Adding tasks under that name would turn the
     /// tag into a task tag and strip it from sites, so
@@ -533,13 +592,19 @@ struct TaskImportPreviewView: View {
     private let existingCategories: [String]
     private let existingTagKinds: [String: TagKind]
     @State private var selectedIDs: Set<UUID>
+    /// Domains whose sites are imported. Every
+    /// domain starts on; turning one off excludes
+    /// both its new registrations and its reading
+    /// position advances.
+    @State private var enabledSiteDomains: Set<String>
     @State private var renamedTags: [String: String] = [:]
     @State private var showingBackupConfirm = false
     @State private var expandedGroups: Set<String> = [
         "繰り返しの定義", "タスク定義", "テンプレート"]
 
     init(preview: TaskImportPreviewData,
-         onAdd: @escaping ([TaskImportItem]) -> Void) {
+         onAdd: @escaping ([TaskImportItem],
+                            [SiteImportItem]) -> Void) {
         self.preview = preview
         self.onAdd = onAdd
         let taskData = CoreDatabase.loadTaskData()
@@ -558,9 +623,22 @@ struct TaskImportPreviewView: View {
             existingDefinitions: taskData.definitions,
             existingTemplates: taskData.templates)
         items = annotated
+        let annotatedSites = Self.annotatingSites(
+            preview.siteItems,
+            existingSites: linkData.items
+                + linkData.deletionPendingItems,
+            taskTagNames: Set(
+                taskData.tagKinds.filter {
+                    $0.value == .task
+                }.map(\.key))
+                .union(preview.items.map(\.tag))
+                .subtracting([""]))
+        siteItems = annotatedSites
         _selectedIDs = State(initialValue: Set(
             annotated.filter { $0.duplicateReason == nil }
                 .map(\.id)))
+        _enabledSiteDomains = State(initialValue: Set(
+            annotatedSites.map(\.host)))
         let importTags = Set(preview.items.map(\.tag))
             .subtracting([""])
         collidingTags = importTags.filter { tag in
@@ -571,6 +649,118 @@ struct TaskImportPreviewView: View {
 
     private var duplicateCount: Int {
         items.filter { $0.duplicateReason != nil }.count
+    }
+
+    /// Sites excluded before the domain switches:
+    /// duplicates within the file and existing
+    /// registrations already at or past the
+    /// imported position. A domain switch being on
+    /// does not bring these back.
+    private var excludedSiteCount: Int {
+        siteItems.filter { $0.offReason != nil }.count
+    }
+
+    private var selectedSiteItems: [SiteImportItem] {
+        siteItems.filter {
+            $0.offReason == nil
+                && enabledSiteDomains.contains($0.host)
+        }
+    }
+
+    private var selectedCount: Int {
+        selectedItems.count + selectedSiteItems.count
+    }
+
+    /// Judges each site entry against the current
+    /// registrations: a new URL is added; an
+    /// existing URL is never re-registered, and its
+    /// reading position moves only when the import
+    /// is ahead (no position yet counts as behind).
+    /// An existing site already at or past the
+    /// imported position, or one whose position
+    /// cannot be compared, starts turned off so a
+    /// position never moves backwards by accident.
+    /// A domain outside the novel domain settings
+    /// is noted as entering as an ordinary site,
+    /// and a tag that is (or is becoming, through
+    /// this file's tasks) a task tag is dropped
+    /// with a note, since a site must not carry one.
+    private static func annotatingSites(
+        _ siteItems: [SiteImportItem],
+        existingSites: [LinkItem],
+        taskTagNames: Set<String>
+    ) -> [SiteImportItem] {
+        var existingByKey: [String: LinkItem] = [:]
+        for site in existingSites {
+            guard let key = SameURLSiteGroup.key(
+                for: site),
+                  existingByKey[key] == nil else {
+                continue
+            }
+            existingByKey[key] = site
+        }
+        var seenKeys: Set<String> = []
+        return siteItems.map { item in
+            var copy = item
+            let droppedTags = copy.linkItem.tagNames
+                .filter { taskTagNames.contains($0) }
+            if !droppedTags.isEmpty {
+                let kept = copy.linkItem.tagNames
+                    .filter { !taskTagNames.contains($0) }
+                copy.linkItem.tags = kept
+                copy.linkItem.category = kept.first
+                for tag in droppedTags {
+                    copy.notes.append(
+                        "タグ「\(tag)」はタスク用のため付けません。")
+                }
+            }
+            if !NovelStore.shared.isNovelURLString(
+                copy.linkItem.urlString) {
+                copy.notes.append(
+                    "小説ドメイン設定にないため、普通のサイトとして入ります。")
+            }
+            guard let key = SameURLSiteGroup.key(
+                for: copy.linkItem) else {
+                return copy
+            }
+            if !seenKeys.insert(key).inserted {
+                copy.offReason = "ファイル内で重複"
+                return copy
+            }
+            guard let existing = existingByKey[key]
+            else { return copy }
+            guard let readingEpisode =
+                    copy.readingEpisode,
+                  copy.readingURL != nil else {
+                copy.action = .existingNotBehind(
+                    existing.id)
+                copy.offReason =
+                    "既に登録されています"
+                return copy
+            }
+            let progress = NovelStore.shared.progress(
+                for: existing)
+            let current = progress?.currentEpisode
+                ?? NovelStore.shared
+                    .heldEpisodeNumbers(for: existing)?
+                    .currentEpisode
+            if progress == nil
+                || (current.map {
+                    readingEpisode > $0
+                } ?? false) {
+                copy.action = .advanceExisting(
+                    existing.id)
+                copy.notes.append(
+                    "既に登録されているため、登録し直さず続き位置だけ進めます。")
+            } else {
+                copy.action = .existingNotBehind(
+                    existing.id)
+                copy.offReason = current == nil
+                    ? "既に登録されています（続き位置を比べられません）"
+                    : "既に同じか先まで読んでいます"
+            }
+            return copy
+        }
     }
 
     /// Selected items with any tag rename applied, ready
@@ -742,15 +932,143 @@ struct TaskImportPreviewView: View {
         ].filter { !$0.items.isEmpty }
     }
 
+    /// One domain's site counts for the preview.
+    /// Sites are confirmed by domain only; the
+    /// individual rows are not shown.
+    private struct SiteDomainGroup: Identifiable {
+        var host: String
+        var total: Int
+        var newCount: Int
+        var advancingCount: Int
+        var excludedCount: Int
+        var ordinaryCount: Int
+        var droppedTagCount: Int
+        var id: String { host }
+
+        var detail: String {
+            var parts = [
+                "新規\(newCount)件",
+                "続き位置を進める\(advancingCount)件",
+                "既に登録済みなどで外す\(excludedCount)件",
+            ]
+            if ordinaryCount > 0 {
+                parts.append(
+                    "普通のサイトとして入る\(ordinaryCount)件")
+            }
+            if droppedTagCount > 0 {
+                parts.append(
+                    "タスク用タグを付けない\(droppedTagCount)件")
+            }
+            return parts.joined(separator: "・")
+        }
+    }
+
+    private var siteDomainGroups: [SiteDomainGroup] {
+        Dictionary(grouping: siteItems, by: \.host)
+            .map { host, items in
+                SiteDomainGroup(
+                    host: host,
+                    total: items.count,
+                    newCount: items.filter {
+                        $0.action == .add
+                            && $0.offReason == nil
+                    }.count,
+                    advancingCount: items.filter {
+                        if case .advanceExisting =
+                            $0.action {
+                            return $0.offReason == nil
+                        }
+                        return false
+                    }.count,
+                    excludedCount: items.filter {
+                        $0.offReason != nil
+                    }.count,
+                    ordinaryCount: items.filter { item in
+                        item.notes.contains {
+                            $0.hasPrefix(
+                                "小説ドメイン設定にないため")
+                        }
+                    }.count,
+                    droppedTagCount: items.filter { item in
+                        item.notes.contains {
+                            $0.hasSuffix(
+                                "はタスク用のため付けません。")
+                        }
+                    }.count)
+            }
+            .sorted {
+                $0.total != $1.total
+                    ? $0.total > $1.total
+                    : $0.host < $1.host
+            }
+    }
+
+    private func siteDomainBinding(
+        _ host: String
+    ) -> Binding<Bool> {
+        Binding(
+            get: { enabledSiteDomains.contains(host) },
+            set: { isOn in
+                if isOn {
+                    enabledSiteDomains.insert(host)
+                } else {
+                    enabledSiteDomains.remove(host)
+                }
+            })
+    }
+
+    private func groupHeader(
+        title: String, selected: Int, total: Int
+    ) -> some View {
+        Button {
+            if expandedGroups.contains(title) {
+                expandedGroups.remove(title)
+            } else {
+                expandedGroups.insert(title)
+            }
+        } label: {
+            HStack {
+                Text("\(title)（\(selected)/\(total)件）")
+                Spacer()
+                Image(systemName: expandedGroups.contains(title)
+                      ? "chevron.up" : "chevron.down")
+            }
+        }
+    }
+
+    private func selectionBinding(
+        _ id: UUID
+    ) -> Binding<Bool> {
+        Binding(
+            get: { selectedIDs.contains(id) },
+            set: { isOn in
+                if isOn {
+                    selectedIDs.insert(id)
+                } else {
+                    selectedIDs.remove(id)
+                }
+            })
+    }
+
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    Text("選んだものだけを追加します。今あるタスク・繰り返し・テンプレートは消えたり置き換わったりしません。")
+                    ForEach(preview.summaryLines, id: \.self) { line in
+                        Text(line)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    Text("選んだものだけを追加します。今あるタスク・サイトは消えたり置き換わったりしません。既にあるサイトは登録し直さず、続き位置が先のときだけ進めます。同じサイトが複数登録されている場合、続き位置を進めるのは最初に見つかった1件だけです。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                     if duplicateCount > 0 {
-                        Text("重複が\(duplicateCount)件あります。重複分は最初から外しています。二重に登録したいものだけオンにしてください。")
+                        Text("最初から外しているタスクが\(duplicateCount)件あります（重複しているもの）。必要なものだけオンにしてください。")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    }
+                    if excludedSiteCount > 0 {
+                        Text("既に登録済みなどで外すサイトが\(excludedSiteCount)件あります。ドメインのスイッチがオンでも、この分は取り込みません。")
                             .font(.footnote)
                             .foregroundStyle(.orange)
                     }
@@ -786,16 +1104,7 @@ struct TaskImportPreviewView: View {
                     Section {
                         if expandedGroups.contains(group.title) {
                             ForEach(group.items) { item in
-                                Toggle(isOn: Binding(
-                                    get: { selectedIDs.contains(item.id) },
-                                    set: { isOn in
-                                        if isOn {
-                                            selectedIDs.insert(item.id)
-                                        } else {
-                                            selectedIDs.remove(item.id)
-                                        }
-                                    }
-                                )) {
+                                Toggle(isOn: selectionBinding(item.id)) {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(item.title)
                                             .lineLimit(1)
@@ -816,18 +1125,34 @@ struct TaskImportPreviewView: View {
                             }
                         }
                     } header: {
-                        Button {
-                            if expandedGroups.contains(group.title) {
-                                expandedGroups.remove(group.title)
-                            } else {
-                                expandedGroups.insert(group.title)
-                            }
-                        } label: {
-                            HStack {
-                                Text("\(group.title)（\(group.items.filter { selectedIDs.contains($0.id) }.count)/\(group.items.count)件）")
-                                Spacer()
-                                Image(systemName: expandedGroups.contains(group.title)
-                                      ? "chevron.up" : "chevron.down")
+                        groupHeader(
+                            title: group.title,
+                            selected: group.items.filter {
+                                selectedIDs.contains($0.id)
+                            }.count,
+                            total: group.items.count)
+                    }
+                }
+                if !siteDomainGroups.isEmpty {
+                    Section("サイト（ドメインごと）") {
+                        ForEach(siteDomainGroups) { group in
+                            Toggle(
+                                isOn: siteDomainBinding(
+                                    group.host)
+                            ) {
+                                VStack(
+                                    alignment: .leading,
+                                    spacing: 2
+                                ) {
+                                    Text(
+                                        "\(group.host)（\(group.total)件）")
+                                        .lineLimit(1)
+                                    Text(group.detail)
+                                        .font(.caption)
+                                        .foregroundStyle(
+                                            .secondary)
+                                        .lineLimit(2)
+                                }
                             }
                         }
                     }
@@ -842,7 +1167,7 @@ struct TaskImportPreviewView: View {
                     }
                 }
             }
-            .navigationTitle("タスクの取り込み")
+            .navigationTitle(preview.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -850,7 +1175,7 @@ struct TaskImportPreviewView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("追加") { showingBackupConfirm = true }
-                        .disabled(selectedItems.isEmpty
+                        .disabled(selectedCount == 0
                             || !unresolvedCollidingTags.isEmpty)
                 }
             }
@@ -859,8 +1184,8 @@ struct TaskImportPreviewView: View {
                 isPresented: $showingBackupConfirm,
                 titleVisibility: .visible
             ) {
-                Button("\(selectedItems.count)件を追加する") {
-                    onAdd(selectedItems)
+                Button("\(selectedCount)件を追加する") {
+                    onAdd(selectedItems, selectedSiteItems)
                     dismiss()
                 }
                 Button("やめる", role: .cancel) {}

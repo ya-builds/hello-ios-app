@@ -495,8 +495,14 @@ enum PageArchiveStore {
         for directory in directories {
             for page in pagesInDirectoryLocked(directory)
             where normalizedURLKey(page.pageURL) == key {
+                // A page's identity is its metadata
+                // file, which always exists; its page
+                // data may have been discarded after
+                // extraction, so the archive path
+                // cannot identify it.
                 completeKeys.insert(
-                    standardizedPath(page.archiveURL))
+                    page.metadataURL
+                        .resolvingSymlinksInPath().path)
             }
         }
         state.completeCount = completeKeys.count
@@ -2457,21 +2463,42 @@ enum PageArchiveStore {
         // Success means the complete pair is still there
         // after every deletion above. The catalogue is only
         // written after that check, never as a substitute.
+        // The installed page is identified by its
+        // metadata file, the same judgement as the
+        // post-install check and the duplicate
+        // protection above: when the page data was
+        // discarded after extraction the archive file
+        // does not exist, and its path alone can differ
+        // in form for one and the same page folder,
+        // which failed every such save after the text
+        // and metadata had in fact been installed.
         let installed = pagesInDirectoryLocked(directory)
             .first { normalizedURLKey($0.pageURL) == key }
-        guard let installed,
-              standardizedPath(installed.archiveURL)
-                == standardizedPath(archiveURL),
-              discarding
-                ? !installed.hasArchive
-                    && installed.hasNovelText
+        let sameInstalledPage = installed.map {
+            isSameFile(
+                $0.metadataURL, protected: metadataURL,
+                base: base)
+        } ?? false
+        let bodyMatches = installed.map {
+            discarding
+                ? !$0.hasArchive && $0.hasNovelText
                 : fileBytes(archiveURL)
-                    == Int64(data.count),
-              novelExtraction == nil
-                || installed.hasNovelText,
-              fileManagerFileExists(metadataURL)
+                    == Int64(data.count)
+        } ?? false
+        let textMatches = novelExtraction == nil
+            || (installed?.hasNovelText ?? false)
+        let metadataExists =
+            fileManagerFileExists(metadataURL)
+        guard let installed, sameInstalledPage,
+              bodyMatches, textMatches, metadataExists
         else {
-            return fail("保存後確認")
+            return fail(
+                "保存後確認 判定[置いたページ=\(installed != nil)"
+                    + " 記録の場所同一ファイル=\(sameInstalledPage)"
+                    + " 本文=\(bodyMatches)"
+                    + " 本文テキスト=\(textMatches)"
+                    + " 記録あり=\(metadataExists)"
+                    + " 破棄=\(discarding)]")
         }
         // Neighbours point back at this page: an
         // inserted page rewrites the previous page's
@@ -4247,7 +4274,11 @@ enum PageArchiveStore {
             for directory in directories {
                 for page in pagesInDirectoryLocked(directory)
                 where normalizedURLKey(page.pageURL) == key {
-                    let identity = standardizedPath(page.archiveURL)
+                    // Identity by the metadata file,
+                    // as everywhere else: the page
+                    // data may have been discarded.
+                    let identity = page.metadataURL
+                        .resolvingSymlinksInPath().path
                     guard seen.insert(identity).inserted else { continue }
                     let fileCount = directoryFileCount(
                         page.pageDirectoryURL)
