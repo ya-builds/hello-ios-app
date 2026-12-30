@@ -371,6 +371,27 @@ enum PageArchiveStore {
         return state
     }
 
+    /// A write failure carrying what was judged, for
+    /// the save diagnostic: the stage, and for the
+    /// post-install check the values each judgement
+    /// saw (found or not, present or not, matched or
+    /// not). Never a path, URL or title, so the
+    /// diagnostic stays safe to paste.
+    private struct SaveWriteFailure: Error {
+        var diagnosticText: String
+    }
+
+    private static func writeFailureText(
+        stage: String, error: Error
+    ) -> String {
+        if let failure = error as? SaveWriteFailure {
+            return failure.diagnosticText
+        }
+        let nsError = error as NSError
+        return "段階=\(stage)"
+            + " エラー=\(nsError.domain)/\(nsError.code)"
+    }
+
     /// Installs a staged page: metadata, the page
     /// data when there is any, and the extracted
     /// novel text-data folder when the save carries
@@ -427,65 +448,113 @@ enum PageArchiveStore {
                     at: entry.backup, to: entry.original)
             }
         }
+        var stage = "保存データフォルダ作成"
         do {
             try fileManager.createDirectory(
                 at: layout.savedDataDirectory,
                 withIntermediateDirectories: true)
+            stage = "旧本文の退避"
             try setAside(destinationArchive, "webarchive")
+            stage = "旧記録の退避"
             try setAside(destinationMetadata, "json")
             if !(preserveNovelText
                 && stagedTextDirectory == nil) {
+                stage = "旧本文テキストの退避"
                 try setAside(
                     destinationTextDirectory, "text-data")
             }
             if let stagedArchive {
+                stage = "本文の配置"
                 try fileManager.moveItem(
                     at: stagedArchive,
                     to: destinationArchive)
             }
             if let stagedTextDirectory {
+                stage = "本文テキストの配置"
                 try fileManager.moveItem(
                     at: stagedTextDirectory,
                     to: destinationTextDirectory)
             }
+            stage = "記録の配置"
             try fileManager.moveItem(
                 at: stagedMetadata,
                 to: destinationMetadata)
+            stage = "保存後確認"
             let installed = pagesInDirectoryLocked(
                 siteDirectory).first {
                     normalizedURLKey($0.pageURL)
                         == expectedKey
                 }
-            guard let installed,
-                  installed.metadataURL
-                    == destinationMetadata
-            else {
-                throw CocoaError(.fileWriteUnknown)
+            guard let installed else {
+                throw SaveWriteFailure(
+                    diagnosticText: "段階=保存後確認"
+                        + " 判定[置いたページ=見つからない]")
+            }
+            // The same file, judged by standardised
+            // path like every other save check: the
+            // raw URL strings can differ in form for
+            // one and the same file, and judging by
+            // them alone failed every save and deleted
+            // the page just installed.
+            let rawURLEqual = installed.metadataURL
+                == destinationMetadata
+            let standardPathEqual =
+                standardizedPath(installed.metadataURL)
+                == standardizedPath(destinationMetadata)
+            let sameFile = isSameFile(
+                installed.metadataURL,
+                protected: destinationMetadata,
+                base: base)
+            guard sameFile else {
+                throw SaveWriteFailure(
+                    diagnosticText: "段階=保存後確認"
+                        + " 判定[置いたページ=見つかった"
+                        + " 記録の場所URL文字列一致=\(rawURLEqual)"
+                        + " 記録の場所標準パス一致=\(standardPathEqual)"
+                        + " 記録の場所同一ファイル=\(sameFile)]")
             }
             if stagedArchive != nil {
-                guard installed.hasArchive,
-                      expectedArchiveBytes == nil
-                        || fileBytes(destinationArchive)
-                            == expectedArchiveBytes
+                let actualBytes =
+                    fileBytes(destinationArchive)
+                let bytesMatch =
+                    expectedArchiveBytes == nil
+                    || actualBytes == expectedArchiveBytes
+                guard installed.hasArchive, bytesMatch
                 else {
-                    throw CocoaError(.fileWriteUnknown)
+                    throw SaveWriteFailure(
+                        diagnosticText: "段階=保存後確認"
+                            + " 判定[本文あり=\(installed.hasArchive)"
+                            + " 本文バイト=\(actualBytes)"
+                            + " 期待バイト="
+                            + "\(expectedArchiveBytes.map(String.init) ?? "なし")"
+                            + " バイト一致=\(bytesMatch)]")
                 }
             } else {
                 guard !installed.hasArchive,
                       installed.hasNovelText
                 else {
-                    throw CocoaError(.fileWriteUnknown)
+                    throw SaveWriteFailure(
+                        diagnosticText: "段階=保存後確認"
+                            + " 判定[本文破棄のはず"
+                            + " 本文あり=\(installed.hasArchive)"
+                            + " 本文テキストあり=\(installed.hasNovelText)]")
                 }
             }
             if stagedTextDirectory != nil {
                 guard installed.hasNovelText
                 else {
-                    throw CocoaError(.fileWriteUnknown)
+                    throw SaveWriteFailure(
+                        diagnosticText: "段階=保存後確認"
+                            + " 判定[本文テキスト配置のはず"
+                            + " 本文テキストあり=\(installed.hasNovelText)]")
                 }
             } else if removeNovelText {
                 guard !installed.hasNovelText
                 else {
-                    throw CocoaError(.fileWriteUnknown)
+                    throw SaveWriteFailure(
+                        diagnosticText: "段階=保存後確認"
+                            + " 判定[本文テキスト削除のはず"
+                            + " 本文テキストあり=\(installed.hasNovelText)]")
                 }
             }
             for entry in backups {
@@ -503,7 +572,9 @@ enum PageArchiveStore {
                     at: destinationTextDirectory)
             }
             restoreBackups()
-            throw error
+            throw SaveWriteFailure(
+                diagnosticText: writeFailureText(
+                    stage: stage, error: error))
         }
     }
 
@@ -2033,27 +2104,32 @@ enum PageArchiveStore {
                     at: stagedTextDirectory)
             }
         }
+        var stage = "保存先フォルダ作成"
         do {
             try FileManager.default.createDirectory(
                 at: directory, withIntermediateDirectories: true)
             if !discarding {
+                stage = "本文の一時書き込み"
                 try data.write(
                     to: stagedArchive, options: .atomic)
             }
+            stage = "記録の一時書き込み"
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
             try encoder.encode(metadata).write(
                 to: stagedMetadata, options: .atomic)
             if let novelExtraction {
+                stage = "本文テキストの一時作成"
                 stagedTextDirectory =
                     try stagedTextDirectoryLocked(
                         record: novelExtraction,
                         base: base, in: directory)
             }
+            stage = "配置"
             if preserveNovelText, novelExtraction == nil,
                let existing, existing.hasNovelText,
-               existing.pageDirectoryURL
-                != layout.pageDirectory {
+               standardizedPath(existing.pageDirectoryURL)
+                != standardizedPath(layout.pageDirectory) {
                 // Putting the same page back under a
                 // different page folder: carry its
                 // extraction along, whole text-data
@@ -2093,7 +2169,10 @@ enum PageArchiveStore {
                         ? nil : Int64(data.count))
             }
         } catch {
-            return fail("書込み")
+            return fail(
+                "書込み "
+                    + writeFailureText(
+                        stage: stage, error: error))
         }
 
         // Remove older duplicates of the same page (for

@@ -14700,6 +14700,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.101", ["保存ページが保存できない問題を直しました。"]),
         ("7.100", ["あとで知らせる通知と、診断の記録を見直しました。"]),
         ("7.99", ["過ごし方を増やせるようにしました。"]),
         ("7.98", ["過ごし方ごとに、未完了通知を始める時刻を設定できるようにしました。サイト更新が時間切れになる問題を直しました。"]),
