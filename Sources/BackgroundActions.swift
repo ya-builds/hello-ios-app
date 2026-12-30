@@ -287,6 +287,7 @@ enum BackgroundSiteChecker {
                 .withValue(diagnostic) {
                     await NovelPrefetchCoordinator.shared.run(
                         items: prefetchItems, mode: .batch,
+                        context: .batch,
                         deadline: deadline,
                         diagnostic: diagnostic)
                 }
@@ -3095,6 +3096,8 @@ enum CombinedBackupBuilder {
                                         image.byteCount)
                         },
                     novelTitle: entry.canonical.novelTitle,
+                    novelChapterHeading:
+                        entry.canonical.novelChapterHeading,
                     novelPreviousURLString:
                         entry.canonical.novelPreviousURL,
                     novelNextURLString:

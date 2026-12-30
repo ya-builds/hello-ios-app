@@ -96,6 +96,10 @@ enum PageArchiveStore {
         /// Absent in pages saved before extraction, and
         /// in ordinary sites' pages.
         var novelTitle: String? = nil
+        /// Chapter heading shown on this page, beside
+        /// the episode title above. Absent in pages
+        /// saved before chapter headings existed.
+        var novelChapterHeading: String? = nil
         var novelPreviousURL: String? = nil
         var novelNextURL: String? = nil
         /// Folder names of the previous / next page in
@@ -179,6 +183,7 @@ enum PageArchiveStore {
     struct RecordedNovelLinks: Equatable {
         var pageURL: URL
         var title: String?
+        var chapterHeading: String? = nil
         var previousURL: URL?
         var nextURL: URL?
         var hasNovelText: Bool
@@ -1076,6 +1081,7 @@ enum PageArchiveStore {
             etag: page.etag,
             lastModified: page.lastModified,
             novelTitle: page.novelTitle,
+            novelChapterHeading: page.novelChapterHeading,
             novelPreviousURL: page.novelPreviousURL,
             novelNextURL: page.novelNextURL,
             previousPageFolder: page.previousPageFolder,
@@ -1317,6 +1323,7 @@ enum PageArchiveStore {
         var etag: String?
         var lastModified: String?
         var novelTitle: String? = nil
+        var novelChapterHeading: String? = nil
         var novelPreviousURL: String? = nil
         var novelNextURL: String? = nil
         var previousPageFolder: String? = nil
@@ -1696,6 +1703,8 @@ enum PageArchiveStore {
                 etag: metadata.etag,
                 lastModified: metadata.lastModified,
                 novelTitle: metadata.novelTitle,
+                novelChapterHeading:
+                    metadata.novelChapterHeading,
                 novelPreviousURL: metadata.novelPreviousURL,
                 novelNextURL: metadata.novelNextURL,
                 previousPageFolder:
@@ -1873,6 +1882,9 @@ enum PageArchiveStore {
                     metadata.novelTitle =
                         page.novelTitle
                         ?? sharedPage?.novelTitle
+                    metadata.novelChapterHeading =
+                        page.novelChapterHeading
+                        ?? sharedPage?.novelChapterHeading
                     metadata.novelPreviousURL =
                         page.novelPreviousURL
                         ?? sharedPage?.novelPreviousURL
@@ -2109,6 +2121,12 @@ enum PageArchiveStore {
                 ?? novelLinkRecord?.title
                 ?? (preserveNovelText
                     ? existing?.novelTitle : nil),
+            novelChapterHeading:
+                novelExtraction?.chapterHeading
+                ?? novelLinkRecord?.chapterHeading
+                ?? (preserveNovelText
+                    ? existing?.novelChapterHeading
+                    : nil),
             novelPreviousURL: previousURLString,
             novelNextURL: nextURLString,
             previousPageFolder: neighbourFolder(
@@ -2445,6 +2463,7 @@ enum PageArchiveStore {
             fileName: String, url: URL, byteCount: Int64
         )] = []
         var novelTitle: String?
+        var novelChapterHeading: String?
         var novelPreviousURL: String?
         var novelNextURL: String?
         var fileName: String
@@ -2514,6 +2533,8 @@ enum PageArchiveStore {
                         ? fileBytes(page.novelTextURL) : 0,
                     novelImages: imageFiles,
                     novelTitle: page.novelTitle,
+                    novelChapterHeading:
+                        page.novelChapterHeading,
                     novelPreviousURL: page.novelPreviousURL,
                     novelNextURL: page.novelNextURL,
                     fileName: page.archiveURL.lastPathComponent,
@@ -2609,6 +2630,7 @@ enum PageArchiveStore {
             fileName: String, url: URL
         )] = []
         var novelTitle: String? = nil
+        var novelChapterHeading: String? = nil
         var novelPreviousURL: String? = nil
         var novelNextURL: String? = nil
         var savedAt: Date
@@ -2756,6 +2778,8 @@ enum PageArchiveStore {
                     etag: page.etag,
                     lastModified: page.lastModified,
                     novelTitle: page.novelTitle,
+                    novelChapterHeading:
+                        page.novelChapterHeading,
                     novelPreviousURL: page.novelPreviousURL,
                     novelNextURL: page.novelNextURL)
                 try JSONEncoder().encode(metadata).write(
@@ -2918,6 +2942,8 @@ enum PageArchiveStore {
                 etag: page.etag,
                 lastModified: page.lastModified,
                 novelTitle: page.novelTitle,
+                novelChapterHeading:
+                    page.novelChapterHeading,
                 novelPreviousURL: page.novelPreviousURL,
                 novelNextURL: page.novelNextURL)
             let installed: SavedPage
@@ -3411,6 +3437,10 @@ enum PageArchiveStore {
         var metadata = metadata(of: page)
         metadata.novelTitle = record.title
             ?? linkRecord?.title ?? page.novelTitle
+        metadata.novelChapterHeading =
+            record.chapterHeading
+            ?? linkRecord?.chapterHeading
+            ?? page.novelChapterHeading
         metadata.novelPreviousURL =
             record.previousURLString
             ?? linkRecord?.previousURL?.absoluteString
@@ -3522,6 +3552,7 @@ enum PageArchiveStore {
                 normalizedURLKey($0.pageURL) == key
             }),
             page.novelTitle != nil
+                || page.novelChapterHeading != nil
                 || page.novelPreviousURL != nil
                 || page.novelNextURL != nil
                 || page.hasNovelText
@@ -3529,6 +3560,7 @@ enum PageArchiveStore {
         return RecordedNovelLinks(
             pageURL: page.pageURL,
             title: page.novelTitle,
+            chapterHeading: page.novelChapterHeading,
             previousURL: page.novelPreviousURL.flatMap {
                 URL(string: $0)
             },
@@ -3556,6 +3588,7 @@ enum PageArchiveStore {
             RecordedNovelLinks(
                 pageURL: page.pageURL,
                 title: page.novelTitle,
+                chapterHeading: page.novelChapterHeading,
                 previousURL: page.novelPreviousURL.flatMap {
                     URL(string: $0)
                 },
@@ -3788,6 +3821,10 @@ enum PageArchiveStore {
                     ?? destinationByKey[key]?.lastModified
                 metadata.novelTitle = page.novelTitle
                     ?? destinationByKey[key]?.novelTitle
+                metadata.novelChapterHeading =
+                    page.novelChapterHeading
+                    ?? destinationByKey[key]?
+                        .novelChapterHeading
                 metadata.novelPreviousURL =
                     page.novelPreviousURL
                     ?? destinationByKey[key]?

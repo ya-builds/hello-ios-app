@@ -136,6 +136,7 @@ struct SavedPageBackupManifest: Codable {
         /// Title and previous/next URLs recorded at
         /// save time, restored with the page.
         var novelTitle: String? = nil
+        var novelChapterHeading: String? = nil
         var novelPreviousURLString: String? = nil
         var novelNextURLString: String? = nil
         /// The address this page was fetched from on

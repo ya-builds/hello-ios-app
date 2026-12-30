@@ -3500,6 +3500,9 @@ extension PendingBackup {
                 "小説ドメインの同時アクセス数",
                 "小説ドメインの待ち時間",
                 "小説ドメインの先取り件数",
+                "小説ドメイン別設定（先取り件数）",
+                "小説ドメイン別設定（一括更新の先取り件数）",
+                "小説ドメイン別設定（個別更新の先取り件数）",
                 "小説ドメインの先取り基準",
                 "小説ドメインの自動更新間隔"
             ]
@@ -11647,9 +11650,14 @@ struct ContentView: View {
         }
     }
 
-    private func prefetchEligible(_ item: LinkItem) -> Bool {
+    private func prefetchEligible(
+        _ item: LinkItem,
+        context: NovelPrefetchContext
+    ) -> Bool {
         guard novelStore.isNovel(item),
-              novelStore.domainSettings(for: item).prefetchCount > 0 else { return false }
+              novelStore.domainSettings(for: item)
+                .prefetchCount(for: context) > 0
+        else { return false }
         let timing = store.effectiveTiming(for: item, global: globalCheckTiming)
         switch timing {
         case .always: return true
@@ -11732,11 +11740,14 @@ struct ContentView: View {
     }
 
     private func expectedPrefetchEpisodes(
-        _ items: [LinkItem]
+        _ items: [LinkItem],
+        context: NovelPrefetchContext
     ) -> Int {
-        items.filter { prefetchEligible($0) }.reduce(0) {
+        items.filter {
+            prefetchEligible($0, context: context)
+        }.reduce(0) {
             $0 + max(0, novelStore.domainSettings(for: $1)
-                .prefetchCount)
+                .prefetchCount(for: context))
         }
     }
 
@@ -11797,7 +11808,8 @@ struct ContentView: View {
         checkBatchCacheIDs = []
         successfulCheckIDs.subtract(checkAllIDs)
         checkBatchExpectedEpisodes =
-            expectedPrefetchEpisodes(targets)
+            expectedPrefetchEpisodes(
+                targets, context: .bulk)
         checkBatchEpisodeDone = [:]
         checkBatchSiteDonePeak = 0
         checkBatchProgressID = targets.isEmpty ? nil
@@ -13546,6 +13558,8 @@ struct ContentView: View {
                     stagedNovelImages:
                         staged.staged.novelImageURLs,
                     novelTitle: page.novelTitle,
+                    novelChapterHeading:
+                        page.novelChapterHeading,
                     novelPreviousURL:
                         page.novelPreviousURLString,
                     novelNextURL: page.novelNextURLString,
@@ -13725,7 +13739,8 @@ struct ContentView: View {
             individualCheckKinds[item.id] = nil
             successfulCheckIDs.remove(item.id)
             prefetchBodyFailureIDs.remove(item.id)
-            let expected = expectedPrefetchEpisodes([item])
+            let expected = expectedPrefetchEpisodes(
+                [item], context: .individual)
             individualExpectedEpisodes[item.id] = expected
             individualEpisodeDone[item.id] = 0
             individualProgressIDs[item.id] =
@@ -13754,9 +13769,11 @@ struct ContentView: View {
                 // site's update is settled. Batch updates prefetch
                 // only after every update check has settled.
                 if individual, !stoppedCheckIDs.contains(item.id),
-                   prefetchEligible(item) {
+                   prefetchEligible(
+                       item, context: .individual) {
                     let failed = await novelPrefetch.run(
-                        items: [item], mode: .screen
+                        items: [item], mode: .screen,
+                        context: .individual
                     ) { itemID, done, _ in
                         individualEpisodeDone[itemID] = done
                         refreshIndividualProgress(itemID)
@@ -13859,7 +13876,7 @@ struct ContentView: View {
             // what refills cleared saved pages.
             let prefetchItems = checkBatchItems.filter {
                 !stoppedCheckIDs.contains($0.id)
-                    && prefetchEligible($0)
+                    && prefetchEligible($0, context: .bulk)
             }
             if !checkBatchPrefetchStarted, !prefetchItems.isEmpty {
                 checkBatchPrefetchStarted = true
@@ -13890,6 +13907,7 @@ struct ContentView: View {
                     }
                     let failed = await novelPrefetch.run(
                         items: prefetchItems, mode: .screen,
+                        context: .bulk,
                         deadline: deadline,
                         onItemFinished: releaseHeld,
                         onProgress: { itemID, done, _ in
@@ -15166,6 +15184,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.109", ["小説の目次と表示切替を見直しました。", "先取り件数を更新の種類ごとに決められるようにしました。", "開いているページを登録できるようにしました。"]),
         ("7.108", ["設定画面の説明を見直しました。"]),
         ("7.107", ["過ごし方の期間変更と編集を見直しました。", "過ごし方の全体確認カレンダーを追加しました。"]),
         ("7.106", ["同期コピー先を複数登録できるようにしました。", "小説画面の表示切替と、ちらちらする問題を見直しました。", "設定画面の説明を見直しました。"]),
@@ -17129,10 +17148,12 @@ final class LinkEditDraft: ObservableObject {
     /// recorded choice the reading menu switches.
     @Published var novelDisplayChoice: String
 
-    init(item: LinkItem?, categories: [String]) {
-        title = item?.title ?? ""
+    init(item: LinkItem?, categories: [String],
+         initialTitle: String = "",
+         initialURLString: String = "") {
+        title = item?.title ?? initialTitle
         memo = item?.memo ?? ""
-        urlString = item?.urlString ?? ""
+        urlString = item?.urlString ?? initialURLString
         contentsURLStrings =
             item?.registeredContentsURLStrings ?? []
         baseEpisodeText = item?.baseEpisode.map(String.init) ?? ""
@@ -17177,7 +17198,7 @@ struct LinkEditView: View {
     @State private var showingURLChangeConfirmation = false
     @State private var showingSavedPageDeleteConfirmation = false
     @State private var savedPageDeleteResult: String?
-    init(item: LinkItem?, categories: [String], onSave: @escaping (LinkItem) -> Void, onCardChanged: @escaping () -> Void = {}, otherRegistrationsDeleteScope: String = "all", groupRegistrationIDs: [UUID] = []) {
+    init(item: LinkItem?, categories: [String], initialTitle: String = "", initialURLString: String = "", onSave: @escaping (LinkItem) -> Void, onCardChanged: @escaping () -> Void = {}, otherRegistrationsDeleteScope: String = "all", groupRegistrationIDs: [UUID] = []) {
         original = item
         self.categories = categories
         self.onSave = onSave
@@ -17185,7 +17206,7 @@ struct LinkEditView: View {
         self.otherRegistrationsDeleteScope =
             otherRegistrationsDeleteScope
         self.groupRegistrationIDs = groupRegistrationIDs
-        _draft = StateObject(wrappedValue: LinkEditDraft(item: item, categories: categories))
+        _draft = StateObject(wrappedValue: LinkEditDraft(item: item, categories: categories, initialTitle: initialTitle, initialURLString: initialURLString))
     }
 
     private var effectiveDeleteScope: String {
@@ -19697,10 +19718,20 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 && (offline || item.skipsRefetchIfSaved)
             var savedPage = showsSavedOnOpen
                 ? groupSavedPage(expectedURL: loadURL) : nil
-            var savedNovelText = (showsSavedOnOpen
-                && savedPage == nil)
+            // Opening display is body text and a
+            // record is held: show the text from
+            // the start instead of showing the
+            // saved page first and switching after
+            // judgement. Without a record the page
+            // shows as before, setting untouched.
+            let openingIsText = NovelStore.shared
+                .openingDisplay(for: item).isText
+            var savedNovelText = showsSavedOnOpen
                 ? groupSavedNovelText(expectedURL: loadURL)
                 : nil
+            if openingIsText, savedNovelText != nil {
+                savedPage = nil
+            }
             var effectiveLoadURL = loadURL
             var unsavedResumeURL: URL?
             // The resume page is not saved and opening
@@ -19730,9 +19761,11 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 unsavedResumeURL = loadURL
                 savedPage = groupSavedPage(
                     expectedURL: registeredURL)
-                if savedPage == nil {
-                    savedNovelText = groupSavedNovelText(
-                        expectedURL: registeredURL)
+                savedNovelText = groupSavedNovelText(
+                    expectedURL: registeredURL)
+                if openingIsText,
+                   savedNovelText != nil {
+                    savedPage = nil
                 }
                 effectiveLoadURL = registeredURL
             }
@@ -20442,13 +20475,16 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// before. False when nothing is held, and
     /// the caller decides whether to fetch.
     @discardableResult
-    func showSavedPageIfHeld(url: URL) -> Bool {
+    func showSavedPageIfHeld(
+        url: URL, preferNovelText: Bool = false
+    ) -> Bool {
         guard savedPageOwnerID(for: url) != nil
         else { return false }
         return loadSavedPage(
             url: url,
             restoreOnlineAfterDisplay:
-                !offlineArchiveMode)
+                !offlineArchiveMode,
+            preferNovelText: preferNovelText)
     }
 
     /// Fetches an unsaved page an explicit move
@@ -20487,9 +20523,26 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     @discardableResult
     func loadSavedPage(
         url: URL, ownerID: UUID? = nil,
-        restoreOnlineAfterDisplay: Bool = false
+        restoreOnlineAfterDisplay: Bool = false,
+        preferNovelText: Bool = false
     ) -> Bool {
         endNetworkActivity()
+        // Body-text display carries across episode
+        // moves: when the caller is in text
+        // display and a record is held, show the
+        // text from the start instead of showing
+        // the saved page first and switching
+        // after judgement. No record: the page
+        // shows below, setting untouched.
+        if preferNovelText,
+           let record = PageArchiveStore.loadNovelText(
+               itemID: ownerID ?? itemID,
+               registeredURL: self.url, pageURL: url) {
+            return showSavedNovelText(
+                record, url: url,
+                restoreOnlineAfterDisplay:
+                    restoreOnlineAfterDisplay)
+        }
         guard let saved = PageArchiveStore.load(
             itemID: ownerID ?? itemID, registeredURL: self.url,
             expectedURL: url)
@@ -20499,43 +20552,57 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 itemID: ownerID ?? itemID,
                 registeredURL: self.url, pageURL: url)
             else { return false }
-            displayLoadGeneration += 1
-            let generation = displayLoadGeneration
-            restoreOnlineAfterArchiveDisplay =
-                restoreOnlineAfterDisplay
-            pageOrigin = .archive
-            loadedFromArchive = true
-            offlineArchiveMode = true
-            archiveFallback = nil
-            archivePageURL = url
-            archiveFallbackAttempted = false
-            allowNextLocalArchiveNavigation = true
-            pendingNetworkCheck = false
-            needsAccessPrompt = false
-            loadFailed = false
-            isLoading = true
-            showingNovelText = true
-            let showImages = NovelStore.shared
-                .registration(for: itemID).map {
-                    NovelStore.shared
-                        .openingTextShowsImages(for: $0)
-                } ?? true
-            captureCurrentStorage { [weak self] in
-                guard let self,
-                      self.displayLoadGeneration
-                        == generation else { return }
-                self.installStorageBridge(for: url)
-                self.webView.loadHTMLString(
-                    record.displayHTML(
-                        showImages: showImages),
-                    baseURL: url)
-            }
-            return true
+            return showSavedNovelText(
+                record, url: url,
+                restoreOnlineAfterDisplay:
+                    restoreOnlineAfterDisplay)
         }
         return showSavedArchive(
             saved,
             restoreOnlineAfterDisplay:
                 restoreOnlineAfterDisplay)
+    }
+
+    /// Shows a held body-text record as the saved
+    /// page, fetching nothing. One path for a
+    /// text-only page and for a move made while
+    /// in body-text display.
+    private func showSavedNovelText(
+        _ record: NovelExtractedPage, url: URL,
+        restoreOnlineAfterDisplay: Bool
+    ) -> Bool {
+        displayLoadGeneration += 1
+        let generation = displayLoadGeneration
+        restoreOnlineAfterArchiveDisplay =
+            restoreOnlineAfterDisplay
+        pageOrigin = .archive
+        loadedFromArchive = true
+        offlineArchiveMode = true
+        archiveFallback = nil
+        archivePageURL = url
+        archiveFallbackAttempted = false
+        allowNextLocalArchiveNavigation = true
+        pendingNetworkCheck = false
+        needsAccessPrompt = false
+        loadFailed = false
+        isLoading = true
+        showingNovelText = true
+        let showImages = NovelStore.shared
+            .registration(for: itemID).map {
+                NovelStore.shared
+                    .openingTextShowsImages(for: $0)
+            } ?? true
+        captureCurrentStorage { [weak self] in
+            guard let self,
+                  self.displayLoadGeneration
+                    == generation else { return }
+            self.installStorageBridge(for: url)
+            self.webView.loadHTMLString(
+                record.displayHTML(
+                    showImages: showImages),
+                baseURL: url)
+        }
+        return true
     }
 
     /// Shows a held saved archive under
@@ -21007,6 +21074,10 @@ struct BrowserView: View {
     @State private var editingItem: LinkItem?
     @State private var showingReloadAccessPrompt = false
     @State private var showingSiteTitle = false
+    /// A linked page handed over from the title
+    /// tap to the new-registration screen.
+    @State private var registeringPage:
+        RegisteringPage?
 
     private var currentItem: LinkItem {
         items.first(where: { $0.id == session.currentID }) ?? item
@@ -21150,25 +21221,16 @@ struct BrowserView: View {
                         .accessibilityLabel("前のサイト")
                         .fixedSize()
                         .layoutPriority(1)
-                        Button {
-                            showingSiteTitle = true
-                        } label: {
-                            Text(currentItem.title)
-                                .font(.headline)
-                                .lineLimit(1)
-                                .surfaceTitleClipped()
-                                .foregroundStyle(.primary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("\(currentItem.title)。タップで全文を表示")
-                        .popover(isPresented: $showingSiteTitle) {
-                            BrowserSiteTitleView(
-                                item: currentItem,
-                                isNovel: isNovel,
-                                controller: novelController,
-                                isPresented: $showingSiteTitle,
-                                onUpdateItem: onUpdateItem)
-                        }
+                        BrowserTitleButton(
+                            item: currentItem,
+                            isNovel: isNovel,
+                            controller: novelController,
+                            showingSiteTitle:
+                                $showingSiteTitle,
+                            onUpdateItem: onUpdateItem,
+                            onRegisterPage: {
+                                registeringPage = $0
+                            })
                         Button {
                             session.move(by: 1)
                         } label: {
@@ -21235,6 +21297,75 @@ struct BrowserView: View {
                     groupRegistrationIDs: groupInfo.1)
                     .id(item.id)
             }
+            .sheet(item: $registeringPage) { page in
+                LinkEditView(
+                    item: nil,
+                    categories: editCategories,
+                    initialTitle: page.title,
+                    initialURLString:
+                        page.url.absoluteString,
+                    onSave: { onUpdateItem($0) },
+                    onCardChanged: onCardChanged)
+                    .id(page.id)
+            }
+        }
+    }
+}
+
+/// A linked page to register as a new site,
+/// handed over from the title tap.
+struct RegisteringPage: Identifiable {
+    let url: URL
+    let title: String
+    var id: String { url.absoluteString }
+}
+
+/// The title in the toolbar. This small view
+/// observes the novel controller so the tap can
+/// tell another linked page from this novel's
+/// own page; BrowserView itself does not
+/// observe it. On another page the tap hands
+/// the page to the new-registration screen;
+/// otherwise it opens the title popup as
+/// before.
+private struct BrowserTitleButton: View {
+    let item: LinkItem
+    let isNovel: Bool
+    @ObservedObject var controller:
+        NovelBrowserController
+    @Binding var showingSiteTitle: Bool
+    let onUpdateItem: (LinkItem) -> Void
+    let onRegisterPage: (RegisteringPage) -> Void
+
+    var body: some View {
+        Button {
+            if isNovel,
+               controller.isShowingAnotherPage,
+               let url = controller.currentPageURL {
+                onRegisterPage(RegisteringPage(
+                    url: url,
+                    title: controller
+                        .currentPageTitle))
+            } else {
+                showingSiteTitle = true
+            }
+        } label: {
+            Text(item.title)
+                .font(.headline)
+                .lineLimit(1)
+                .surfaceTitleClipped()
+                .foregroundStyle(.primary)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(
+            "\(item.title)。タップで全文を表示")
+        .popover(isPresented: $showingSiteTitle) {
+            BrowserSiteTitleView(
+                item: item,
+                isNovel: isNovel,
+                controller: controller,
+                isPresented: $showingSiteTitle,
+                onUpdateItem: onUpdateItem)
         }
     }
 }

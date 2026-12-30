@@ -21,6 +21,14 @@ struct NovelExtractedPage: Codable, Equatable {
     var pageURLString: String
     /// The chapter title, apart from the body blocks.
     var title: String? = nil
+    /// The chapter heading this page stands under,
+    /// when the page itself shows one (a chapter's
+    /// first page on some sites). Apart from the
+    /// body blocks and from `title`: the contents
+    /// shows it once, without a link, when it first
+    /// appears. Absent in records written before
+    /// chapter headings existed.
+    var chapterHeading: String? = nil
     var previousURLString: String? = nil
     var nextURLString: String? = nil
     var blocks: [Block] = []
@@ -358,19 +366,38 @@ enum NovelTextExtractor {
                 wordings: settings
                     .effectiveChapterTitleWording,
                 isEnd: false)
-        let chapterTitle = chapterElement.flatMap {
-            element -> String? in
-            let text = element.textContent(
-                keepFurigana: settings.keepsFurigana)
-                .split(whereSeparator: {
-                    $0.isWhitespace
-                })
-                .joined(separator: " ")
-            return text.isEmpty ? nil : text
+        func markerText(
+            _ element: HTMLNode?
+        ) -> String? {
+            element.flatMap { element -> String? in
+                let text = element.textContent(
+                    keepFurigana: settings.keepsFurigana)
+                    .split(whereSeparator: {
+                        $0.isWhitespace
+                    })
+                    .joined(separator: " ")
+                return text.isEmpty ? nil : text
+            }
         }
+        let chapterTitle = markerText(chapterElement)
+        // The chapter heading, from its own marker,
+        // kept apart from the episode title above.
+        // A page that shows none (most pages of a
+        // chapter) records none; the contents
+        // carries the last heading seen until the
+        // next one appears.
+        let headingElement = settings
+            .effectiveChapterHeadingWording.isEmpty
+            ? nil
+            : document.markerElement(
+                wordings: settings
+                    .effectiveChapterHeadingWording,
+                isEnd: false)
+        let chapterHeading = markerText(headingElement)
         let blocks = document.blocks(
             from: start, to: end,
-            excluding: chapterElement,
+            excluding: [chapterElement, headingElement]
+                .compactMap { $0 },
             keepFurigana: settings.keepsFurigana,
             keepImages: settings.keepsBodyImages,
             pageURL: pageURL,
@@ -385,6 +412,7 @@ enum NovelTextExtractor {
         return NovelExtractedPage(
             pageURLString: pageURL.absoluteString,
             title: chapterTitle,
+            chapterHeading: chapterHeading,
             previousURLString: links.previous?.absoluteString,
             nextURLString: links.next?.absoluteString,
             blocks: blocks)
@@ -836,7 +864,7 @@ private struct HTMLDocument {
     /// nothing, unless it contains the range itself.
     func blocks(
         from start: HTMLNode, to end: HTMLNode,
-        excluding excluded: HTMLNode? = nil,
+        excluding excluded: [HTMLNode] = [],
         keepFurigana: Bool, keepImages: Bool,
         pageURL: URL,
         imageResources: [String: (data: Data, mimeType: String?)]
@@ -941,18 +969,18 @@ private struct HTMLDocument {
         // range is excluded; one wrapping the range
         // (a marker that matched a container) must
         // not take the body with it.
-        let excludedElement = excluded.flatMap {
-            element -> HTMLNode? in
-            guard element !== start, element !== end,
-                  !isAncestor(element, of: start),
-                  !isAncestor(element, of: end)
-            else { return nil }
-            return element
+        let excludedElements = excluded.filter {
+            element in
+            element !== start && element !== end
+                && !isAncestor(element, of: start)
+                && !isAncestor(element, of: end)
         }
 
         func walk(_ node: HTMLNode, inside: Bool) {
             guard !finished else { return }
-            if node === excludedElement {
+            if excludedElements.contains(where: {
+                $0 === node
+            }) {
                 flush()
                 return
             }
@@ -1016,6 +1044,159 @@ private struct HTMLDocument {
     }
 }
 
+
+
+/// Chapter headings and episode titles read from a
+/// saved contents page, in the page's own order:
+/// an element matching the domain's chapter-heading
+/// markers (by id, class or tag name) starts a
+/// chapter, and every known episode link after it
+/// belongs to that chapter until the next heading.
+/// The judgement is generic — the markers are the
+/// domain's registered wordings, and an episode is
+/// a link whose address is already known as one of
+/// this work's episodes (chain, remembered list or
+/// saved pages), so links to other works on the
+/// same page never enter. Nothing is fetched: the
+/// caller passes the saved contents pages' HTML in
+/// contents order, and the heading carries across
+/// a contents page boundary (a chapter that starts
+/// on an earlier contents page does not repeat its
+/// heading at the top of the next one).
+enum NovelContentsChapterParser {
+    struct Assignment: Equatable {
+        var chapterHeading: String?
+        var title: String?
+    }
+
+    static func parse(
+        pages: [(html: String, pageURL: URL)],
+        settings: NovelDomainSettings,
+        knownEpisodeKeys: Set<String>
+    ) -> [String: Assignment] {
+        let headingWordings =
+            settings.effectiveChapterHeadingWording
+        // Episode titles are read even when no
+        // heading marker is registered yet, so a
+        // work without chapters (or a domain whose
+        // heading marker is still unregistered)
+        // still gets its episode titles.
+        guard !knownEpisodeKeys.isEmpty
+        else { return [:] }
+        var result: [String: Assignment] = [:]
+        var currentHeading: String?
+        for page in pages {
+            let document = HTMLDocument.parse(page.html)
+            // Heading elements, outermost only: a
+            // marker matching both a container and
+            // the element inside it is one heading.
+            var headingOrders: [Int: String] = [:]
+            var headingElements: [HTMLNode] = []
+            for element in document.elements {
+                guard element.tag != "script",
+                      element.tag != "style",
+                      element.tag != "head",
+                      headingWordings.contains(where: {
+                          $0.matches(
+                              element.attributes["id"]
+                                  ?? "")
+                              || $0.matches(
+                                  element.attributes[
+                                      "class"] ?? "")
+                              || $0.matches(element.tag)
+                      }),
+                      !headingElements.contains(where: {
+                          isAncestor($0, of: element)
+                      })
+                else { continue }
+                let text = element.textContent(
+                    keepFurigana: settings.keepsFurigana)
+                    .split(whereSeparator: {
+                        $0.isWhitespace
+                    })
+                    .joined(separator: " ")
+                guard !text.isEmpty else { continue }
+                headingElements.append(element)
+                headingOrders[element.order] = text
+            }
+            for element in document.elements {
+                if let heading =
+                    headingOrders[element.order] {
+                    currentHeading = heading
+                    continue
+                }
+                guard element.tag == "a",
+                      let href = element.attributes["href"],
+                      let resolved = URL(
+                          string: href,
+                          relativeTo: page.pageURL)?
+                          .absoluteURL
+                else { continue }
+                let key = PageArchiveStore
+                    .normalizedURLKey(resolved)
+                guard knownEpisodeKeys.contains(key),
+                      result[key] == nil
+                else { continue }
+                result[key] = Assignment(
+                    chapterHeading: currentHeading,
+                    title: episodeTitle(
+                        of: element,
+                        keepFurigana:
+                            settings.keepsFurigana))
+            }
+        }
+        return result
+    }
+
+    private static func isAncestor(
+        _ ancestor: HTMLNode, of node: HTMLNode
+    ) -> Bool {
+        var current = node.parent
+        while let parent = current {
+            if parent === ancestor { return true }
+            current = parent.parent
+        }
+        return false
+    }
+
+    /// The episode title inside a contents link:
+    /// a descendant whose id or class names a title
+    /// (the title element sites put inside the
+    /// link, apart from dates and counts), else
+    /// the link's own text.
+    private static func episodeTitle(
+        of link: HTMLNode, keepFurigana: Bool
+    ) -> String? {
+        func cleaned(_ node: HTMLNode) -> String? {
+            let text = node.textContent(
+                keepFurigana: keepFurigana)
+                .split(whereSeparator: {
+                    $0.isWhitespace
+                })
+                .joined(separator: " ")
+            return text.isEmpty ? nil : text
+        }
+        var stack = link.elementChildren
+        var index = 0
+        while index < stack.count {
+            let node = stack[index]
+            index += 1
+            let id = (node.attributes["id"] ?? "")
+                .lowercased()
+            let className =
+                (node.attributes["class"] ?? "")
+                .lowercased()
+            if id.contains("title")
+                || className.contains("title"),
+               let text = cleaned(node) {
+                return text
+            }
+            stack.append(
+                contentsOf: node.elementChildren)
+        }
+        return cleaned(link)
+    }
+}
 
 /// The one place a save decides whether body-text
 /// extraction applies, so every save entrance
@@ -1124,11 +1305,14 @@ enum NovelBodyExtractionService {
             record = extracted
         }
         let title = record?.title
+        let chapterHeading = record?.chapterHeading
         let linkRecord: PageArchiveStore.RecordedNovelLinks? =
-            (title != nil || links.previous != nil
+            (title != nil || chapterHeading != nil
+                || links.previous != nil
                 || links.next != nil)
             ? PageArchiveStore.RecordedNovelLinks(
                 pageURL: pageURL, title: title,
+                chapterHeading: chapterHeading,
                 previousURL: links.previous,
                 nextURL: links.next,
                 hasNovelText: record != nil)

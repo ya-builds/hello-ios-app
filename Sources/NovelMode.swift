@@ -181,10 +181,32 @@ enum NovelOpeningDisplay: String, Codable,
     }
 }
 
+/// Which update occasion a prefetch count applies
+/// to: the background batch, a bulk update on
+/// screen, or an individual update on screen.
+enum NovelPrefetchContext {
+    case batch
+    case bulk
+    case individual
+}
+
 struct NovelDomainSettings: Codable, Equatable {
     var maxConcurrent: Int = 1
     var waitSeconds: Int = 1
+    /// Prefetch count for the background batch. This
+    /// is the original single count, kept under its
+    /// original key so existing settings carry over
+    /// unchanged as the batch count.
     var prefetchCount: Int = 1
+    /// Prefetch count for a bulk update on screen.
+    /// Nil (older data, never chosen) means the
+    /// initial 5; nothing writes it back into
+    /// existing domains.
+    var bulkPrefetchCount: Int? = nil
+    /// Prefetch count for an individual update on
+    /// screen. Nil (older data, never chosen) means
+    /// the initial 10.
+    var individualPrefetchCount: Int? = nil
     var prefetchBasis: String = "current" // current / loaded
     /// Foreground auto-update interval in minutes; 0 = never
     /// auto-update (manual update still works).
@@ -246,6 +268,21 @@ struct NovelDomainSettings: Codable, Equatable {
     /// optional: a page without one extracts its body
     /// alone.
     var chapterTitleWording: [NovelWording]? = nil
+    /// Chapter-heading markers for the saved-episodes
+    /// contents: elements on the contents page (and,
+    /// where a site shows it there, on an episode
+    /// page) that name the chapter the following
+    /// episodes belong to. Kept apart from
+    /// `chapterTitleWording`, which names one
+    /// episode's title element: a heading is shown
+    /// once, without a link, when it first appears
+    /// and is not repeated while it stays the same.
+    /// Optional like the body markers: older data
+    /// decodes as unrecorded, existing domains are
+    /// never filled in automatically, and the
+    /// initial set enters only through the explicit
+    /// registration button or a reset.
+    var chapterHeadingWording: [NovelWording]? = nil
     var bodyStartWording: [NovelWording]? = nil
     var bodyEndWording: [NovelWording]? = nil
     /// Keep furigana (ruby readings) in the extracted
@@ -278,6 +315,9 @@ struct NovelDomainSettings: Codable, Equatable {
     var effectiveChapterTitleWording: [NovelWording] {
         (chapterTitleWording ?? []).filter { !$0.isEmpty }
     }
+    var effectiveChapterHeadingWording: [NovelWording] {
+        (chapterHeadingWording ?? []).filter { !$0.isEmpty }
+    }
     var effectiveBodyStartWording: [NovelWording] {
         (bodyStartWording ?? []).filter { !$0.isEmpty }
     }
@@ -299,6 +339,20 @@ struct NovelDomainSettings: Codable, Equatable {
         openingDisplay
             .flatMap(NovelOpeningDisplay.init(rawValue:))
             ?? .page
+    }
+    /// The prefetch count for one update occasion:
+    /// the batch keeps the original count as
+    /// recorded, a bulk update starts at 5 and an
+    /// individual update at 10 until chosen.
+    func prefetchCount(
+        for context: NovelPrefetchContext
+    ) -> Int {
+        switch context {
+        case .batch: return prefetchCount
+        case .bulk: return bulkPrefetchCount ?? 5
+        case .individual:
+            return individualPrefetchCount ?? 10
+        }
     }
     /// Whether extraction can run at all for this
     /// domain: both markers must be registered.
@@ -349,6 +403,7 @@ struct NovelDomainSettings: Codable, Equatable {
             initialPreviousWording
         settings.contentsNextWording = initialNextWording
         settings.chapterTitleWording = []
+        settings.chapterHeadingWording = []
         settings.bodyStartWording = []
         settings.bodyEndWording = []
         settings.bodyExtractionWaitSeconds = 0
@@ -367,6 +422,11 @@ struct NovelDomainSettings: Codable, Equatable {
                 text: "widget-episodeTitle",
                 matchKind: .contains),
         ]
+        settings.chapterHeadingWording = [
+            NovelWording(
+                text: "widget-toc-chapter",
+                matchKind: .contains),
+        ]
         settings.bodyStartWording = [
             NovelWording(
                 text: "widget-episodeBody",
@@ -381,15 +441,30 @@ struct NovelDomainSettings: Codable, Equatable {
     }
 
     /// 小説家になろう initial value: the initial
-    /// wordings plus a chapter-title marker for the
-    /// episode title element and body markers around
-    /// the body container, which holds the preface,
-    /// the body and the afterword.
+    /// wordings plus episode-title markers and
+    /// body markers around the body container,
+    /// which holds the preface, the body and the
+    /// afterword. The episode title element takes
+    /// two forms: `p-novel__title--rensai` (the
+    /// serial episode page's heading; plain
+    /// `p-novel__title` is the work title on the
+    /// contents page, so it must not match) and
+    /// `p-novel__subtitle-episode`. Both are
+    /// registered, in that order, so either form
+    /// is recorded.
     static func narouInitial() -> NovelDomainSettings {
         var settings = initial()
         settings.chapterTitleWording = [
             NovelWording(
-                text: "p-novel__title",
+                text: "p-novel__title--rensai",
+                matchKind: .contains),
+            NovelWording(
+                text: "p-novel__subtitle-episode",
+                matchKind: .contains),
+        ]
+        settings.chapterHeadingWording = [
+            NovelWording(
+                text: "p-eplist__chapter-title",
                 matchKind: .contains),
         ]
         settings.bodyStartWording = [
@@ -432,6 +507,14 @@ struct NovelDomainSettings: Codable, Equatable {
             NovelWording(
                 text: "p-novel-episode__episode-title",
                 matchKind: .contains),
+        ]
+        // The contents list (`div.episodes`) puts
+        // each chapter heading in an `h3` with no
+        // class of its own, between the episode
+        // rows; the marker names that tag.
+        settings.chapterHeadingWording = [
+            NovelWording(
+                text: "h3", matchKind: .exact),
         ]
         settings.bodyStartWording = [
             NovelWording(
@@ -480,6 +563,15 @@ struct NovelDomainSettings: Codable, Equatable {
             NovelWording(
                 text: "chapterTit", matchKind: .contains),
         ]
+        // The same element is the chapter heading:
+        // it stands on the chapter's first page and
+        // is absent from the pages after it, so the
+        // heading is recorded there and carried
+        // until the next chapter's first page.
+        settings.chapterHeadingWording = [
+            NovelWording(
+                text: "chapterTit", matchKind: .contains),
+        ]
         settings.bodyStartWording = [
             NovelWording(
                 text: "bookBody", matchKind: .contains),
@@ -502,7 +594,7 @@ struct NovelDomainSettings: Codable, Equatable {
         }
     }
 
-    enum CodingKeys: String, CodingKey { case maxConcurrent, waitSeconds, prefetchCount, prefetchBasis, autoUpdateIntervalMinutes, previousWording, nextWording, contentsPreviousWording, contentsNextWording, episodeRegexPatterns, chapterTitleWording, bodyStartWording, bodyEndWording, bodyKeepFurigana, bodyKeepImages, bodyDiscardPageData, bodyExtractionWaitSeconds, openingDisplay }
+    enum CodingKeys: String, CodingKey { case maxConcurrent, waitSeconds, prefetchCount, bulkPrefetchCount, individualPrefetchCount, prefetchBasis, autoUpdateIntervalMinutes, previousWording, nextWording, contentsPreviousWording, contentsNextWording, episodeRegexPatterns, chapterTitleWording, chapterHeadingWording, bodyStartWording, bodyEndWording, bodyKeepFurigana, bodyKeepImages, bodyDiscardPageData, bodyExtractionWaitSeconds, openingDisplay }
     init(from decoder: Decoder) throws {
         _ = decoder.decodeIssues
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -520,11 +612,35 @@ struct NovelDomainSettings: Codable, Equatable {
         prefetchCount = c.tolerantInt(
             forKey: .prefetchCount, default: 1,
             label: "小説ドメイン別設定（先取り件数）",
-            range: 0...20)
-        if ![0, 1, 5, 10, 20].contains(prefetchCount) {
+            range: 0...30)
+        if ![0, 1, 5, 10, 20, 30].contains(prefetchCount) {
             decoder.decodeIssues?.recordUnreadable(
                 "小説ドメイン別設定（先取り件数）")
             prefetchCount = 1
+        }
+        // Bulk / individual counts absent in older
+        // data stay unrecorded (nil): their initial
+        // values apply without changing the recorded
+        // batch count.
+        bulkPrefetchCount = c.tolerantOptionalInt(
+            forKey: .bulkPrefetchCount,
+            label: "小説ドメイン別設定（一括更新の先取り件数）",
+            range: 0...30)
+        if let bulkPrefetchCount,
+           ![0, 1, 5, 10, 20, 30].contains(bulkPrefetchCount) {
+            decoder.decodeIssues?.recordUnreadable(
+                "小説ドメイン別設定（一括更新の先取り件数）")
+            self.bulkPrefetchCount = nil
+        }
+        individualPrefetchCount = c.tolerantOptionalInt(
+            forKey: .individualPrefetchCount,
+            label: "小説ドメイン別設定（個別更新の先取り件数）",
+            range: 0...30)
+        if let individualPrefetchCount,
+           ![0, 1, 5, 10, 20, 30].contains(individualPrefetchCount) {
+            decoder.decodeIssues?.recordUnreadable(
+                "小説ドメイン別設定（個別更新の先取り件数）")
+            self.individualPrefetchCount = nil
         }
         let basis = c.tolerantOptional(
             String.self, forKey: .prefetchBasis,
@@ -575,6 +691,9 @@ struct NovelDomainSettings: Codable, Equatable {
         chapterTitleWording = c.tolerantOptionalArray(
             NovelWording.self, forKey: .chapterTitleWording,
             label: "小説ドメイン別設定（本文テキストのチャプタータイトル目印）")
+        chapterHeadingWording = c.tolerantOptionalArray(
+            NovelWording.self, forKey: .chapterHeadingWording,
+            label: "小説ドメイン別設定（本文テキストの章見出し目印）")
         bodyStartWording = c.tolerantOptionalArray(
             NovelWording.self, forKey: .bodyStartWording,
             label: "小説ドメイン別設定（本文テキストの本文開始目印）")
@@ -609,7 +728,15 @@ struct NovelDomainSettings: Codable, Equatable {
     mutating func normalized() {
         maxConcurrent = min(3, max(1, maxConcurrent))
         waitSeconds = min(10, max(1, waitSeconds))
-        if ![0, 1, 5, 10, 20].contains(prefetchCount) { prefetchCount = 1 }
+        if ![0, 1, 5, 10, 20, 30].contains(prefetchCount) { prefetchCount = 1 }
+        if let bulkPrefetchCount,
+           ![0, 1, 5, 10, 20, 30].contains(bulkPrefetchCount) {
+            self.bulkPrefetchCount = nil
+        }
+        if let individualPrefetchCount,
+           ![0, 1, 5, 10, 20, 30].contains(individualPrefetchCount) {
+            self.individualPrefetchCount = nil
+        }
         if prefetchBasis != "loaded" { prefetchBasis = "current" }
         if ![0, 30, 60, 120, 360, 720].contains(autoUpdateIntervalMinutes) {
             autoUpdateIntervalMinutes = 360
@@ -652,6 +779,10 @@ struct NovelDomainSettings: Codable, Equatable {
             self.chapterTitleWording =
                 uniqueIdentities(chapterTitleWording)
         }
+        if let chapterHeadingWording {
+            self.chapterHeadingWording =
+                uniqueIdentities(chapterHeadingWording)
+        }
         if let bodyStartWording {
             self.bodyStartWording =
                 uniqueIdentities(bodyStartWording)
@@ -672,6 +803,10 @@ struct NovelDomainSettings: Codable, Equatable {
         if chapterTitleWording == nil {
             chapterTitleWording =
                 current.chapterTitleWording
+        }
+        if chapterHeadingWording == nil {
+            chapterHeadingWording =
+                current.chapterHeadingWording
         }
         if bodyStartWording == nil {
             bodyStartWording = current.bodyStartWording
@@ -2191,6 +2326,13 @@ final class NovelStore: ObservableObject {
         var episode: Int
         var url: URL?
         var title: String?
+        /// Chapter heading to show, without a link,
+        /// directly above this episode: set only on
+        /// the first episode where the heading
+        /// appears, and left nil while the same
+        /// heading continues, so it is never repeated
+        /// for the episodes after it.
+        var chapterHeading: String? = nil
         var isSaved: Bool
         var hasNovelText: Bool
         var id: Int { episode }
@@ -2270,23 +2412,92 @@ final class NovelStore: ObservableObject {
             urlByEpisode.keys.max() ?? 0
         ].max() ?? 0
         guard total > 0 else { return [] }
-        return (1...total).map { episode in
-            let url = urlByEpisode[episode]
-            let saved = url.flatMap {
-                savedByKey[
-                    PageArchiveStore.normalizedURLKey($0)]
+        // Chapter headings and episode titles from
+        // the saved contents pages, read in contents
+        // order with the heading carried across a
+        // page boundary. Only pages already saved
+        // are read; nothing is fetched to build the
+        // contents. An episode page that shows its
+        // own heading (recorded at save time) is the
+        // other source, for sites whose heading
+        // stands on the chapter's first page.
+        let domainSettings = domainSettings(for: item)
+        var contentsPages: [(html: String, pageURL: URL)] =
+            []
+        var seenContentsKeys: Set<String> = []
+        for registration in sameURLRegistrations(for: item) {
+            for contentsURL in contentsURLs(
+                for: registration) {
+                let key = PageArchiveStore
+                    .normalizedURLKey(contentsURL)
+                guard seenContentsKeys.insert(key).inserted,
+                      let html = PageArchiveStore.savedHTML(
+                          itemID: registration.id,
+                          registeredURL: registration.url,
+                          pageURL: contentsURL)
+                else { continue }
+                contentsPages.append(
+                    (html: html, pageURL: contentsURL))
             }
-            let title = saved?.title?
-                .trimmingCharacters(
-                    in: .whitespacesAndNewlines)
-            return SavedContentsEntry(
+        }
+        let knownEpisodeKeys = Set(
+            urlByEpisode.values.map(
+                PageArchiveStore.normalizedURLKey))
+            .union(savedByKey.keys)
+        let assignments = NovelContentsChapterParser
+            .parse(
+                pages: contentsPages,
+                settings: domainSettings,
+                knownEpisodeKeys: knownEpisodeKeys)
+        var entries: [SavedContentsEntry] = []
+        var currentHeading: String?
+        var shownHeading: String?
+        for episode in 1...total {
+            let url = urlByEpisode[episode]
+            let key = url.map(
+                PageArchiveStore.normalizedURLKey)
+            let saved = key.flatMap { savedByKey[$0] }
+            let assignment = key.flatMap {
+                assignments[$0]
+            }
+            func cleaned(_ text: String?) -> String? {
+                let trimmed = text?
+                    .trimmingCharacters(
+                        in: .whitespacesAndNewlines)
+                return (trimmed?.isEmpty == false)
+                    ? trimmed : nil
+            }
+            if let heading = cleaned(
+                assignment?.chapterHeading)
+                ?? cleaned(saved?.chapterHeading) {
+                currentHeading = heading
+            }
+            var headingToShow: String?
+            if let currentHeading,
+               currentHeading != shownHeading {
+                headingToShow = currentHeading
+                shownHeading = currentHeading
+            }
+            var title = cleaned(saved?.title)
+                ?? cleaned(assignment?.title)
+            // A page whose recorded title is the
+            // chapter heading itself (the heading
+            // element doubling as the title element)
+            // would print the same words twice in a
+            // row; the heading row already says them.
+            if title != nil, title == currentHeading {
+                title = nil
+            }
+            entries.append(SavedContentsEntry(
                 episode: episode,
                 url: url,
-                title: (title?.isEmpty == false)
-                    ? title : nil,
+                title: title,
+                chapterHeading: headingToShow,
                 isSaved: saved != nil,
-                hasNovelText: saved?.hasNovelText ?? false)
+                hasNovelText: saved?.hasNovelText
+                    ?? false))
         }
+        return entries
     }
 
     /// Actual episode number of a page, from the base
@@ -2633,6 +2844,7 @@ final class NovelStore: ObservableObject {
     func initialBodyWording(
         forDomain domain: String
     ) -> (chapterTitle: [NovelWording],
+          chapterHeading: [NovelWording],
           start: [NovelWording],
           end: [NovelWording],
           waitSeconds: Int)? {
@@ -2641,12 +2853,15 @@ final class NovelStore: ObservableObject {
                 $0.domain == domain
             })?.settings,
             !initial.effectiveChapterTitleWording.isEmpty
+                || !initial.effectiveChapterHeadingWording
+                    .isEmpty
                 || !initial.effectiveBodyStartWording
                     .isEmpty
                 || !initial.effectiveBodyEndWording
                     .isEmpty
         else { return nil }
         return (initial.effectiveChapterTitleWording,
+                initial.effectiveChapterHeadingWording,
                 initial.effectiveBodyStartWording,
                 initial.effectiveBodyEndWording,
                 initial.effectiveBodyExtractionWaitSeconds)
@@ -4689,6 +4904,28 @@ final class NovelBrowserController: ObservableObject {
         return currentURL
     }
 
+    /// Title of the page being shown, for
+    /// handing a linked page over to the
+    /// new-registration screen.
+    var currentPageTitle: String {
+        (page?.webView.title ?? "")
+            .trimmingCharacters(
+                in: .whitespacesAndNewlines)
+    }
+
+    /// The page being shown is another page
+    /// reached through a link, not this novel's
+    /// episode or contents: the link judgement
+    /// has run and counted it as neither. While
+    /// browsing the contents, contents paging
+    /// stays this novel's own page.
+    var isShowingAnotherPage: Bool {
+        isDetermined && !isBrowsingContents
+            && !links.isEpisodePage
+            && !links.isContentsPage
+            && currentPageURL != nil
+    }
+
     /// The owner applied a base-page move (or edited the
     /// registration): adopt the fresh registration.
     func refreshItem(_ newItem: LinkItem) {
@@ -5475,6 +5712,16 @@ final class NovelBrowserController: ObservableObject {
         } ?? []
     }
 
+    /// The work's title, shown at the top of the
+    /// saved-episodes contents list and scrolling
+    /// with it (the sheet's own 「目次」 title stays
+    /// fixed above the list).
+    var savedContentsTitle: String? {
+        let title = item?.title.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        return (title?.isEmpty == false) ? title : nil
+    }
+
     /// Opens one episode chosen from the
     /// saved-episodes contents, through the same
     /// navigation as episode moves and jumps. The
@@ -5611,7 +5858,9 @@ final class NovelBrowserController: ObservableObject {
             // a re-fetch. Only an unsaved page is
             // fetched here, through the page's own
             // navigation policy and fetch condition.
-            if !page.showSavedPageIfHeld(url: url) {
+            if !page.showSavedPageIfHeld(
+                    url: url,
+                    preferNovelText: self.isTextDisplay) {
                 if allowUnsavedFetch {
                     page.loadUnsavedPage(url: url)
                 } else {
@@ -6220,7 +6469,7 @@ struct NovelBarView: View {
             }
             barButton(
                 title: autoOn ? "自動オン" : "自動オフ",
-                systemImage: autoOn ? "play.circle.fill" : "play.circle",
+                systemImage: autoOn ? "stop.circle.fill" : "play.circle",
                 enabled: true
             ) {
                 controller.toggleAuto()
@@ -6467,9 +6716,40 @@ struct NovelBarView: View {
                         systemImage: "list.bullet")
                 } else {
                     ScrollViewReader { proxy in
-                        List(entries) { entry in
-                            savedContentsRow(entry)
-                                .id(entry.episode)
+                        List {
+                            // The work's title heads
+                            // the list itself and
+                            // scrolls away with it;
+                            // only the sheet's 「目次」
+                            // title above stays fixed.
+                            if let title =
+                                controller
+                                    .savedContentsTitle {
+                                Text(title)
+                                    .font(.headline)
+                                    .accessibilityLabel(
+                                        "小説タイトル \(title)")
+                            }
+                            ForEach(entries) { entry in
+                                if let heading =
+                                    entry.chapterHeading {
+                                    // Chapter heading:
+                                    // no link, shown
+                                    // once where it
+                                    // first appears.
+                                    Text(heading)
+                                        .font(
+                                            .subheadline
+                                                .weight(
+                                                    .semibold))
+                                        .foregroundStyle(
+                                            .secondary)
+                                        .accessibilityLabel(
+                                            "章 \(heading)")
+                                }
+                                savedContentsRow(entry)
+                                    .id(entry.episode)
+                            }
                         }
                         .onAppear {
                             if let current =
@@ -6819,6 +7099,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
     @discardableResult
     func run(
         items: [LinkItem], mode: UpdateMode = .screen,
+        context: NovelPrefetchContext,
         deadline: Date? = nil,
         diagnostic: BackgroundDiagnosticRun? = nil,
         onItemFinished: ((UUID) -> Void)? = nil,
@@ -6841,7 +7122,8 @@ final class NovelPrefetchCoordinator: ObservableObject {
         // prefetch), this run owns a progress session.
         let plannedTotal = novels.reduce(0) {
             $0 + max(0, NovelStore.shared
-                .domainSettings(for: $1).prefetchCount)
+                .domainSettings(for: $1)
+                .prefetchCount(for: context))
         }
         let ownSessionID: UUID? = onProgress == nil
             ? UpdateProgressCenter.shared.begin(total: plannedTotal)
@@ -6863,7 +7145,8 @@ final class NovelPrefetchCoordinator: ObservableObject {
             finishedProgressDone[item.id] = 0
             plannedProgressTotal[item.id] = max(
                 0, NovelStore.shared
-                    .domainSettings(for: item).prefetchCount)
+                    .domainSettings(for: item)
+                    .prefetchCount(for: context))
         }
         PageDiagnostic.record(
             "一括開始 種別=先取り 機会=\(mode == .batch ? "裏処理" : "画面")"
@@ -6893,7 +7176,9 @@ final class NovelPrefetchCoordinator: ObservableObject {
                     group.addTask { @MainActor in
                         for item in works {
                             await self.prefetchOne(
-                                item, mode: mode, deadline: deadline)
+                                item, mode: mode,
+                                context: context,
+                                deadline: deadline)
                             // This site's prefetch is
                             // over however it ended
                             // (done, failed, no next
@@ -6948,13 +7233,15 @@ final class NovelPrefetchCoordinator: ObservableObject {
     }
 
     private func prefetchOne(_ item: LinkItem, mode: UpdateMode,
+                             context: NovelPrefetchContext,
                              deadline: Date) async {
         let store = NovelStore.shared
         let settings = store.domainSettings(for: item)
-        guard settings.prefetchCount > 0, let host = item.url?.host else { return }
+        let count = settings.prefetchCount(for: context)
+        guard count > 0, let host = item.url?.host else { return }
         cancelledIDs.remove(item.id)
         runningIDs.insert(item.id)
-        progress[item.id] = NovelPrefetchProgress(done: 0, total: settings.prefetchCount)
+        progress[item.id] = NovelPrefetchProgress(done: 0, total: count)
         reportEpisodeProgress(item.id)
         // The reading position is held aside for the
         // whole run: fetching advances its own cursor
@@ -7036,7 +7323,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
                refilled.statusCode != 304 {
                 done += 1
                 progress[item.id] = NovelPrefetchProgress(
-                    done: done, total: settings.prefetchCount)
+                    done: done, total: count)
                 reportEpisodeProgress(item.id)
             }
         }
@@ -7046,7 +7333,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
         // now that already-saved pages do not consume
         // the prefetch count.
         var visitedKeys: Set<String> = []
-        while done < settings.prefetchCount {
+        while done < count {
             if cancelledIDs.contains(item.id) || Task.isCancelled { return }
             if Date() >= deadline { return }
             while manualPauseCount > 0 {
@@ -7102,7 +7389,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
             // it does not consume the count either.
             if loaded.statusCode == 304 { continue }
             done += 1
-            progress[item.id] = NovelPrefetchProgress(done: done, total: settings.prefetchCount)
+            progress[item.id] = NovelPrefetchProgress(done: done, total: count)
             reportEpisodeProgress(item.id)
         }
     }
@@ -7645,6 +7932,8 @@ struct NovelDomainSettingsView: View {
     @State private var regexText = ""
     @State private var chapterTitleWordings:
         [NovelWording] = []
+    @State private var chapterHeadingWordings:
+        [NovelWording] = []
     @State private var bodyStartWordings: [NovelWording] = []
     @State private var bodyEndWordings: [NovelWording] = []
     @State private var wordingLoaded = false
@@ -7696,12 +7985,15 @@ struct NovelDomainSettingsView: View {
         if wordingLoaded {
             return chapterTitleWordings
                 .filter { !$0.isEmpty }.count
+                + chapterHeadingWordings
+                    .filter { !$0.isEmpty }.count
                 + bodyStartWordings
                     .filter { !$0.isEmpty }.count
                 + bodyEndWordings
                     .filter { !$0.isEmpty }.count
         }
         return settings.effectiveChapterTitleWording.count
+            + settings.effectiveChapterHeadingWording.count
             + settings.effectiveBodyStartWording.count
             + settings.effectiveBodyEndWording.count
     }
@@ -7718,9 +8010,11 @@ struct NovelDomainSettingsView: View {
 
     private var anyBodyWordingListEmpty: Bool {
         let lists = wordingLoaded
-            ? [chapterTitleWordings, bodyStartWordings,
+            ? [chapterTitleWordings,
+               chapterHeadingWordings, bodyStartWordings,
                bodyEndWordings]
             : [settings.effectiveChapterTitleWording,
+               settings.effectiveChapterHeadingWording,
                settings.effectiveBodyStartWording,
                settings.effectiveBodyEndWording]
         return lists.contains {
@@ -7935,6 +8229,10 @@ struct NovelDomainSettingsView: View {
             result.chapterTitleWording =
                 initial.effectiveChapterTitleWording
         }
+        if result.effectiveChapterHeadingWording.isEmpty {
+            result.chapterHeadingWording =
+                initial.effectiveChapterHeadingWording
+        }
         if result.effectiveBodyStartWording.isEmpty {
             result.bodyStartWording =
                 initial.effectiveBodyStartWording
@@ -7977,6 +8275,10 @@ struct NovelDomainSettingsView: View {
                         .effectiveChapterTitleWording,
                     to: chapterTitleWordings).count
                 + addableWordings(
+                    from: source
+                        .effectiveChapterHeadingWording,
+                    to: chapterHeadingWordings).count
+                + addableWordings(
                     from: source.effectiveBodyStartWording,
                     to: bodyStartWordings).count
                 + addableWordings(
@@ -8017,6 +8319,10 @@ struct NovelDomainSettingsView: View {
                 chapterTitleWordings,
                 adding: source
                     .effectiveChapterTitleWording)
+            chapterHeadingWordings = mergedWordings(
+                chapterHeadingWordings,
+                adding: source
+                    .effectiveChapterHeadingWording)
             bodyStartWordings = mergedWordings(
                 bodyStartWordings,
                 adding: source.effectiveBodyStartWording)
@@ -8073,6 +8379,9 @@ struct NovelDomainSettingsView: View {
             chapterTitleWordings = filled(
                 chapterTitleWordings,
                 initial.effectiveChapterTitleWording)
+            chapterHeadingWordings = filled(
+                chapterHeadingWordings,
+                initial.effectiveChapterHeadingWording)
             bodyStartWordings = filled(
                 bodyStartWordings,
                 initial.effectiveBodyStartWording)
@@ -8111,6 +8420,7 @@ struct NovelDomainSettingsView: View {
             contentsNextWordings = []
         case .bodyText:
             chapterTitleWordings = []
+            chapterHeadingWordings = []
             bodyStartWordings = []
             bodyEndWordings = []
         case .regex:
@@ -8204,7 +8514,7 @@ struct NovelDomainSettingsView: View {
         case .contentsWording:
             return "空になっている目次前へ文言・目次次へ文言に、このドメインの初期文言を登録します。すでに登録されている文言はそのまま残ります。登録したあとは自由に編集できます。"
         case .bodyText:
-            return "空になっているチャプタータイトル目印・本文開始目印・本文終了目印に、このドメインの初期目印を部分一致で登録します。本文抽出までの待ち時間が未設定なら、初期値も登録します。すでに登録されている目印と待ち時間はそのまま残ります。登録したあとは自由に編集できます。"
+            return "空になっている話タイトル目印・章見出し目印・本文開始目印・本文終了目印に、このドメインの初期目印を登録します。本文抽出までの待ち時間が未設定なら、初期値も登録します。すでに登録されている目印と待ち時間はそのまま残ります。登録したあとは自由に編集できます。"
         case .regex:
             return "小説ページ正規表現に、このドメインの初期の正規表現を登録します。登録したあとは自由に編集できます。"
         }
@@ -8219,7 +8529,7 @@ struct NovelDomainSettingsView: View {
         case .contentsWording:
             return "このドメインの目次前へ文言と目次次へ文言を全部空にします。前へ・次へ文言、本文目印、小説ページ正規表現は消えません。クリアしたあと、初期を登録したり他のドメインから追加したりできます。"
         case .bodyText:
-            return "このドメインのチャプタータイトル目印と本文開始目印・本文終了目印を全部空にします。抽出済みの本文テキストと保存ページは消えません。前へ・次へ文言、目次前へ・次へ文言、小説ページ正規表現、ふりがな・画像・待ち時間などの本文テキスト設定も消えません。"
+            return "このドメインの話タイトル目印・章見出し目印・本文開始目印・本文終了目印を全部空にします。抽出済みの本文テキストと保存ページは消えません。前へ・次へ文言、目次前へ・次へ文言、小説ページ正規表現、ふりがな・画像・待ち時間などの本文テキスト設定も消えません。"
         case .regex:
             return "このドメインの小説ページ正規表現を全部空にします。前へ・次へ文言、目次前へ・次へ文言、本文目印は消えません。クリアしたあと、初期を登録したり他のドメインから追加したりできます。"
         }
@@ -8441,22 +8751,40 @@ struct NovelDomainSettingsView: View {
     }
 
     @ViewBuilder
+    private func prefetchCountPicker(
+        _ title: String,
+        context: NovelPrefetchContext
+    ) -> some View {
+        Picker(
+            title,
+            selection: prefetchCountBinding(context)
+        ) {
+            Text("0件").tag(0)
+            Text("1件").tag(1)
+            Text("5件").tag(5)
+            Text("10件").tag(10)
+            Text("20件").tag(20)
+            Text("30件").tag(30)
+        }
+        .tint(.primary)
+    }
+
+    @ViewBuilder
     private var prefetchSection: some View {
         Section("先取り") {
-            Picker("先取り件数", selection: binding(\.prefetchCount)) {
-                Text("0件").tag(0)
-                Text("1件").tag(1)
-                Text("5件").tag(5)
-                Text("10件").tag(10)
-                Text("20件").tag(20)
-            }
-            .tint(.primary)
+            prefetchCountPicker(
+                "バッチの先取り件数", context: .batch)
+            prefetchCountPicker(
+                "一括更新の先取り件数", context: .bulk)
+            prefetchCountPicker(
+                "個別更新の先取り件数",
+                context: .individual)
             Picker("先取りの基準", selection: binding(\.prefetchBasis)) {
                 Text("現在のページ").tag("current")
                 Text("保存済みのページ").tag("loaded")
             }
             .tint(.primary)
-            SettingsExplanationView("先取り：更新時に次のページを裏で保存します。現在のページが基準なら現在から先の分だけを保ち、保存済みのページが基準なら更新のたびに増えていきます。")
+            SettingsExplanationView("先取り：更新時に次のページを裏で保存します。件数はバッチ・一括更新・個別更新で別々に決められます。現在のページが基準なら現在から先の分だけを保ち、保存済みのページが基準なら更新のたびに増えていきます。")
         }
     }
 
@@ -8516,8 +8844,11 @@ struct NovelDomainSettingsView: View {
                 isExpanded: $bodyExpanded
             ) {
                 wordingList(
-                    title: "チャプタータイトル目印",
+                    title: "話タイトル目印",
                     entries: $chapterTitleWordings)
+                wordingList(
+                    title: "章見出し目印",
+                    entries: $chapterHeadingWordings)
                 wordingList(
                     title: "本文開始目印",
                     entries: $bodyStartWordings)
@@ -8567,7 +8898,7 @@ struct NovelDomainSettingsView: View {
                     count: bodyWordingCount)
             }
         } footer: {
-            SettingsExplanationView("本文テキスト抽出：目印の範囲を本文として保存します。ページを保存するとき、チャプタータイトル目印の要素をチャプタータイトルとして別に記録し、本文開始目印の要素から本文終了目印の要素の終わりまでを本文テキストとして抽出します。作品名など本文の範囲の外にあるものは入りません。チャプタータイトルがないページは本文だけになります。目印は要素のid・class・文言のどれかで指定でき、上から順に判定します。本文開始と本文終了の両方が登録されているときだけ抽出します。目印に合わないページは抽出せず、保存ページをそのまま表示します。「画像を残す」がオンのときは、本文範囲の画像URLを取得して画像データを抽出結果へ保存します（取得はサイトの取得条件に従います。取得できない画像はURLだけが残ります）。「抽出できたらページデータを破棄する」がオンでも、抽出できなかったページと、画像データが取れていない画像があるページのページデータは残ります。残した画像を表示するかは、表示切替（画像あり／画像なし）で決まります。「本文抽出までの待ち時間」は、ページの読み込みが終わってから保存・抽出する前に待つ秒数で、本文が後から読み込まれるサイト用です（初期値は0秒、アルファポリスだけ3秒）。")
+            SettingsExplanationView("本文テキスト抽出：目印の範囲を本文として保存します。ページを保存するとき、話タイトル目印の要素を話タイトルとして別に記録し、本文開始目印の要素から本文終了目印の要素の終わりまでを本文テキストとして抽出します。章見出し目印は、保存済みの話の目次で章の見出しをリンクなしで出すための目印です。目次ページと、章の最初のページにある見出し要素から取り、出てきたときに目次へ追加して、同じ見出しが続く間は追加しません。作品名など本文の範囲の外にあるものは入りません。話タイトルがないページは本文だけになります。目印は要素のid・class・文言のどれかで指定でき、上から順に判定します。本文開始と本文終了の両方が登録されているときだけ抽出します。目印に合わないページは抽出せず、保存ページをそのまま表示します。「画像を残す」がオンのときは、本文範囲の画像URLを取得して画像データを抽出結果へ保存します（取得はサイトの取得条件に従います。取得できない画像はURLだけが残ります）。「抽出できたらページデータを破棄する」がオンでも、抽出できなかったページと、画像データが取れていない画像があるページのページデータは残ります。残した画像を表示するかは、表示切替（画像あり／画像なし）で決まります。「本文抽出までの待ち時間」は、ページの読み込みが終わってから保存・抽出する前に待つ秒数で、本文が後から読み込まれるサイト用です（初期値は0秒、アルファポリスだけ3秒）。")
         }
     }
 
@@ -8626,6 +8957,8 @@ struct NovelDomainSettingsView: View {
                     .joined(separator: "\n")
                 chapterTitleWordings =
                     settings.effectiveChapterTitleWording
+                chapterHeadingWordings =
+                    settings.effectiveChapterHeadingWording
                 bodyStartWordings =
                     settings.effectiveBodyStartWording
                 bodyEndWordings =
@@ -8739,6 +9072,8 @@ struct NovelDomainSettingsView: View {
         let contentsNext = cleaned(contentsNextWordings)
         let patterns = lines(regexText)
         let chapterTitle = cleaned(chapterTitleWordings)
+        let chapterHeading =
+            cleaned(chapterHeadingWordings)
         let bodyStart = cleaned(bodyStartWordings)
         let bodyEnd = cleaned(bodyEndWordings)
         guard previous != settings.previousWording
@@ -8750,6 +9085,9 @@ struct NovelDomainSettingsView: View {
                 || patterns != settings.episodeRegexPatterns
                 || chapterTitle
                     != settings.effectiveChapterTitleWording
+                || chapterHeading
+                    != settings
+                        .effectiveChapterHeadingWording
                 || bodyStart
                     != settings.effectiveBodyStartWording
                 || bodyEnd
@@ -8765,6 +9103,7 @@ struct NovelDomainSettingsView: View {
             updated.contentsNextWording = contentsNext
             updated.episodeRegexPatterns = patterns
             updated.chapterTitleWording = chapterTitle
+            updated.chapterHeadingWording = chapterHeading
             updated.bodyStartWording = bodyStart
             updated.bodyEndWording = bodyEnd
             all.domainSettings[domain] = updated
@@ -8823,6 +9162,33 @@ struct NovelDomainSettingsView: View {
                     var next = all.domainSettings[domain]
                         ?? NovelDomainSettings()
                     next.openingDisplay = value
+                    all.domainSettings[domain] = next
+                }
+            })
+    }
+
+    /// Picker over one occasion's prefetch count:
+    /// reading shows its effective value (bulk and
+    /// individual unrecorded = their initials),
+    /// writing records the choice for this domain.
+    /// The batch count keeps its original key.
+    private func prefetchCountBinding(
+        _ context: NovelPrefetchContext
+    ) -> Binding<Int> {
+        Binding(
+            get: { settings.prefetchCount(for: context) },
+            set: { value in
+                store.updateSettings { all in
+                    var next = all.domainSettings[domain]
+                        ?? NovelDomainSettings()
+                    switch context {
+                    case .batch:
+                        next.prefetchCount = value
+                    case .bulk:
+                        next.bulkPrefetchCount = value
+                    case .individual:
+                        next.individualPrefetchCount = value
+                    }
                     all.domainSettings[domain] = next
                 }
             })
