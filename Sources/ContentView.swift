@@ -12174,33 +12174,30 @@ struct ContentView: View {
         }
     }
 
-    private static func formatByteCount(_ bytes: Int64) -> String {
-        if bytes <= 0 { return "0 KB" }
-        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-    }
-
+    /// Refreshes the two size labels in 設定→データ→
+    /// その他. The 「サイトの記録とログイン」 size is
+    /// what `clearWebsiteData()` deletes (WebKit-side
+    /// records and cache plus the site-record bridge),
+    /// counted through the storage breakdown's shared
+    /// calculation so the button, the breakdown
+    /// categories and the deletion cannot drift apart;
+    /// the saved-page size is the breakdown's
+    /// `PageArchiveStore.totalBytes()`. Byte formatting
+    /// is the breakdown's `byteText` too. Runs detached
+    /// at utility priority, only when the settings
+    /// screen appears, the app returns to the
+    /// foreground, or a deletion / update finished,
+    /// never per render.
     private func updateWebsiteDataSize() async {
-        let bytes = await Task.detached(priority: .utility) { () -> Int64 in
-            let fileManager = FileManager.default
-            var total: Int64 = 0
-            var roots: [URL] = []
-            if let library = fileManager.urls(for: .libraryDirectory, in: .userDomainMask).first {
-                roots.append(library.appendingPathComponent("WebKit", isDirectory: true))
-                roots.append(library.appendingPathComponent("Caches", isDirectory: true))
-            }
-            for root in roots {
-                guard let enumerator = fileManager.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]) else { continue }
-                for case let url as URL in enumerator {
-                    if let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]), values.isRegularFile == true {
-                        total += Int64(values.fileSize ?? 0)
-                    }
-                }
-            }
-            return total
+        let bytes = await Task.detached(priority: .utility) {
+            StorageBreakdownScanner
+                .websiteDataClearableBytes()
         }.value
-        websiteDataSizeText = Self.formatByteCount(bytes)
+        websiteDataSizeText =
+            StorageBreakdownScanner.byteText(bytes)
         let savedBytes = await Task.detached(priority: .utility) { PageArchiveStore.totalBytes() }.value
-        savedPageSizeText = Self.formatByteCount(savedBytes)
+        savedPageSizeText =
+            StorageBreakdownScanner.byteText(savedBytes)
     }
 
     /// Deletes only the pages saved by the app. Website records

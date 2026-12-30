@@ -11,15 +11,20 @@ import UIKit
 /// The numbers reuse the existing calculations so they
 /// cannot drift from the settings screen: saved pages are
 /// `PageArchiveStore.totalBytes()`, サイトの記録と
-/// キャッシュ covers the same Library/WebKit +
-/// Library/Caches files as the 「サイトの記録とログイン」
-/// button (classified in the one Documents + Library
-/// pass that also splits out サイト記録の橋渡し,
-/// ポモドーロ環境音 and the remaining Library /
-/// Documents / その他 files, each file counted once),
-/// orphan judgement is the same referenced-name / site-ID
-/// judgement お掃除確認 uses, and byte formatting is the
-/// same ByteCountFormatter (.file) as the settings rows.
+/// キャッシュ covers the Library/WebKit + Library/Caches
+/// files and サイト記録の橋渡し the bridge folder
+/// (classified in the one Documents + Library pass that
+/// also splits out ポモドーロ環境音 and the remaining
+/// Library / Documents / その他 files, each file
+/// counted once). The 「サイトの記録とログイン」 button
+/// deletes those two together, so its size is the sum
+/// of the two categories through
+/// `websiteDataClearableBytes()`, which shares the
+/// folder definitions below. Orphan judgement is the
+/// same referenced-name / site-ID judgement お掃除確認
+/// uses, and byte formatting is the one
+/// ByteCountFormatter (.file) in `byteText`, which the
+/// settings rows use too.
 
 struct StorageCategory: Identifiable, Equatable {
     enum Kind: String {
@@ -147,6 +152,43 @@ enum StorageBreakdownScanner {
         if bytes <= 0 { return "0 KB" }
         return ByteCountFormatter.string(
             fromByteCount: bytes, countStyle: .file)
+    }
+
+    /// Library/WebKit + Library/Caches: the folders
+    /// behind the サイトの記録とキャッシュ category.
+    /// The one definition of those folders, shared by
+    /// the breakdown pass and the settings button size.
+    static func siteRecordDirectories() -> [URL] {
+        guard let library = FileManager.default.urls(
+            for: .libraryDirectory,
+            in: .userDomainMask).first
+        else { return [] }
+        return ["WebKit", "Caches"].map {
+            library.appendingPathComponent(
+                $0, isDirectory: true)
+        }
+    }
+
+    /// What 設定→データ「サイトの記録とログイン」
+    /// deletes, in bytes: the WebKit-side records and
+    /// cache above plus the site-record bridge folder
+    /// (`SavedPageStorageStore.removeAll()`), so the
+    /// size on the button matches what pressing it
+    /// clears. That is the breakdown's サイトの記録と
+    /// キャッシュ + サイト記録の橋渡し categories,
+    /// counted with the same recursive counting,
+    /// without the breakdown's full inventory pass.
+    /// Still an approximation (約): WebKit may keep
+    /// some of its own files after removeData.
+    static func websiteDataClearableBytes() -> Int64 {
+        var total: Int64 = 0
+        for directory in siteRecordDirectories()
+            + [SavedPageStorageStore.directory]
+                .compactMap({ $0 }) {
+            total += PageArchiveStore
+                .recursiveFileStats(under: directory).bytes
+        }
+        return total
     }
 
     static func scan() -> StorageSnapshot {
@@ -474,14 +516,12 @@ enum StorageBreakdownScanner {
         let appSupportPath = standardizedPath(appSupport)
         let documentsPath = standardizedPath(documents)
         let libraryPath = standardizedPath(library)
-        let siteRecordPrefixes = ["WebKit", "Caches"].compactMap {
-            standardizedPath(
-                library?.appendingPathComponent(
-                    $0, isDirectory: true))
-        }
+        let siteRecordPrefixes =
+            siteRecordDirectories().compactMap {
+                standardizedPath($0)
+            }
         let bridgePrefix = standardizedPath(
-            appSupport?.appendingPathComponent(
-                "SavedPageStorage", isDirectory: true))
+            SavedPageStorageStore.directory)
         let ambientPrefix = standardizedPath(
             appSupport?.appendingPathComponent(
                 "PomodoroAmbientSounds", isDirectory: true))

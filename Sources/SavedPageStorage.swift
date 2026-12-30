@@ -137,7 +137,13 @@ enum SavedPageStorageStore {
         return "\(scheme)://\(host)"
     }
 
-    private static var directory: URL? {
+    /// Where the held copies live. Not private: the
+    /// storage breakdown and the 「サイトの記録と
+    /// ログイン」 size count the bridge through this
+    /// one definition, so the counted folder can
+    /// never drift from the folder `removeAll()`
+    /// deletes.
+    static var directory: URL? {
         guard let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
         return base.appendingPathComponent("SavedPageStorage", isDirectory: true)
     }
