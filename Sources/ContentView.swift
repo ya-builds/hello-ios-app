@@ -16550,7 +16550,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
-        ("7.113", ["バックアップ欄の表示とタップ範囲を直しました。", "診断画面の表示を見直しました。", "予定一覧の時刻が更新されない問題を直しました。", "小説の大きい文字で折り返し表示を直しました。", "サイトを追加の名前と初期値を見直しました。", "新しいタスクの既定値を見直しました。", "タスクの写真の位置を見直しました。", "目次ページだけの登録から更新を始められるようにしました。", "繰り返し設定の削除の表示を見直しました。", "サイトの長押しメニューを見直しました。", "目次から1話目を設定できるようにしました。", "小説サイトも再生の対象にしました。"]),
+        ("7.113", ["バックアップ欄の表示とタップ範囲を直しました。", "診断画面の表示を見直しました。", "予定一覧の時刻が更新されない問題を直しました。", "小説の大きい文字で折り返し表示を直しました。", "サイトを追加の名前と初期値を見直しました。", "新しいタスクの既定値を見直しました。", "タスクの写真の位置を見直しました。", "目次ページだけの登録から更新を始められるようにしました。", "繰り返し設定の削除の表示を見直しました。", "サイトの長押しメニューを見直しました。", "目次から1話目を設定できるようにしました。", "小説サイトも再生の対象にしました。", "再生中のボタンの表示を見直しました。"]),
         ("7.112", ["予定一覧でタグ絞り込みが効くようにし、行のタグ表示を消しました。", "編集画面で実績の開始・終了時刻を直せるようにしました。", "完了した時刻と実績時間の登録を見直しました。", "テーマに合わせて行の背景色が変わるようにし、色見本を直しました。", "水色などの単色テーマと、イベントテーマを追加しました。"]),
         ("7.111", ["予定一覧を追加しました。", "完了した時刻を表示するようにしました。", "お掃除で抽出済みHTMLを消せるようにしました。", "同期コピー先の登録と、設定画面の説明文の開閉を見直しました。", "関係ないファイルの読み込みをエラーにするようにしました。"]),
         ("7.110", ["小説画面からサイトを更新できるようにしました。", "小説の更新確認と表示を見直しました。", "一覧の一括更新で、順番待ちのサイトも分かるようにしました。", "小説画面のメニューから、開いているページを登録できるようにしました。"]),
@@ -23653,22 +23653,30 @@ struct SequenceTaskView: View {
                             onStart()
                         } label: {
                             Label("開始", systemImage: "play.fill")
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.bordered)
+                        .tint(.primary)
                     } else {
                         Button {
                             onAction(.paused)
                         } label: {
                             Label("一時停止", systemImage: "pause.fill")
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.bordered)
+                        .tint(.primary)
                     }
                     Button {
                         onAction(.done)
                     } label: {
                         Label("完了", systemImage: "checkmark.circle.fill")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
@@ -23678,25 +23686,34 @@ struct SequenceTaskView: View {
                         onAction(.skipped)
                     } label: {
                         Label("今日はやらない", systemImage: "moon.fill")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
+                        .tint(.primary)
                     Button {
                         onAction(.later)
                     } label: {
                         Label("あとで", systemImage: "clock.arrow.circlepath")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
+                        .tint(.primary)
                     .disabled(remaining <= 1)
                 }
                 Button(role: .destructive) {
                     onAction(.end)
                 } label: {
                     Label("終了", systemImage: "stop.circle")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
+                .tint(.primary)
             }
             .padding(20)
             .navigationTitle("タスク")
@@ -23822,6 +23839,64 @@ struct BrowserView: View {
         }
     }
 
+    private var sequenceRemainingLabel: some View {
+        Text("あと\(sequenceRemaining)件")
+            .font(.subheadline.weight(.semibold))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+    }
+
+    @ViewBuilder
+    private func sequenceButtons(
+        _ action: @escaping (SequenceAction) -> Void,
+        expands: Bool = false
+    ) -> some View {
+        sequenceButton("済み", prominent: true,
+                       expands: expands) {
+            action(.done)
+        }
+        sequenceButton("やらない", expands: expands) {
+            action(.skipped)
+        }
+        sequenceButton("あとで", expands: expands) {
+            action(.later)
+        }
+        .disabled(sequenceRemaining <= 1)
+        sequenceButton("終了", expands: expands) {
+            action(.end)
+        }
+    }
+
+    @ViewBuilder
+    private func sequenceButton(
+        _ title: String,
+        prominent: Bool = false,
+        expands: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        let label = Text(title)
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .fixedSize(horizontal: !expands,
+                       vertical: false)
+            .frame(maxWidth: expands ? .infinity : nil)
+        if prominent {
+            Button(action: action) { label }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+        } else {
+            // Bordered buttons tint both text and
+            // background with the accent colour, which
+            // reads as disabled on a dark bar. Primary
+            // keeps enabled buttons clearly readable;
+            // the disabled 「あとで」 still greys out.
+            Button(action: action) { label }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .tint(.primary)
+        }
+    }
+
     var body: some View {
         let page = session.page(for: currentItem, timing: effectiveTiming(currentItem), globalPageZoom: globalPageZoom, onChecked: onChecked)
         let isNovel = novelStore.isNovel(currentItem)
@@ -23919,25 +23994,28 @@ struct BrowserView: View {
             .navigationBarTitleDisplayMode(.inline)
             .safeAreaInset(edge: .top) {
                 if sequenceRemaining > 0, let onSequenceAction {
-                    HStack(spacing: 10) {
-                        Text("あと\(sequenceRemaining)件")
-                            .font(.subheadline.weight(.semibold))
-                        Spacer()
-                        Button("済み") { onSequenceAction(.done) }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                        Button("やらない") { onSequenceAction(.skipped) }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        Button("あとで") { onSequenceAction(.later) }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(sequenceRemaining <= 1)
-                        Button("終了") { onSequenceAction(.end) }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+                    // Keep every label on one line. When a
+                    // large text size leaves too little
+                    // width for one row, use two rows
+                    // instead of letting SwiftUI compress
+                    // 「やらない」 into 「やらな／い」.
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 6) {
+                            sequenceRemainingLabel
+                            Spacer(minLength: 4)
+                            sequenceButtons(onSequenceAction)
+                        }
+                        VStack(alignment: .leading,
+                               spacing: 6) {
+                            sequenceRemainingLabel
+                            HStack(spacing: 6) {
+                                sequenceButtons(
+                                    onSequenceAction,
+                                    expands: true)
+                            }
+                        }
                     }
-                    .padding(.horizontal)
+                    .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .background(.bar)
                 }
