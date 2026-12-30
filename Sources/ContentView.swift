@@ -489,12 +489,12 @@ enum CheckValidatorStore {
     }
 
     /// The conditional request itself is the shared
-    /// one (`NovelUnchangedCheck.conditionalResponse`):
+    /// one (`ConditionalPageRequest.conditionalResponse`):
     /// HEAD first, GET when HEAD is refused. Only the
     /// stored-validator bookkeeping above and below is
     /// this store's own.
     private static func conditionalCheck(url: URL, validator: Record?, includeETag: Bool, timeout: TimeInterval) async -> HTTPURLResponse? {
-        await NovelUnchangedCheck.conditionalResponse(
+        await ConditionalPageRequest.conditionalResponse(
             url: url, etag: validator?.etag,
             lastModified: validator?.lastModified,
             includeETag: includeETag, timeout: timeout)
@@ -3923,6 +3923,12 @@ struct ContentView: View {
     @Environment(\.dynamicTypeSize) private var systemDynamicTypeSize
     @Environment(\.scenePhase) private var scenePhase
     @State private var pendingIndividualCheckIDs: Set<UUID> = []
+    /// Running unified novel update checks, held so
+    /// stopping an update stops the novel check too.
+    @State private var novelUpdateCheckTasks:
+        [UUID: Task<Void, Never>] = [:]
+    @State private var novelUpdateCheckGenerations:
+        [UUID: Int] = [:]
     @State private var individualCheckKinds: [UUID: CheckFetchKind] = [:]
     @State private var successfulCheckIDs: Set<UUID> = []
     /// Sites being manually updated; their 手動 saved-page
@@ -3973,6 +3979,23 @@ struct ContentView: View {
     @State private var pendingBackup: PendingBackup?
     @State private var pendingTaskImport: TaskImportPreviewData?
     @State private var checkAllIDs: Set<UUID> = []
+    /// Batch targets whose row/card still shows the
+    /// update spinner: queued, being checked, or
+    /// waiting for / running prefetch. Display only;
+    /// `browserSession.checkingIDs` remains the set
+    /// actually being checked or prefetched, and is
+    /// what parallelism and completion judge by.
+    @State private var checkBatchUnfinishedIDs: Set<UUID> = []
+    /// Batch targets whose check has been started
+    /// (or attempted), so a spinner row can tell
+    /// 順番待ち from 先取り待ち without scanning
+    /// the queue for every row.
+    @State private var checkBatchStartedIDs: Set<UUID> = []
+    /// Batch targets that were never attempted
+    /// (stopped while queued, dropped at the
+    /// deadline, or not claimable): counted as
+    /// 見送り, never also as 失敗.
+    @State private var checkBatchSkippedTargetIDs: Set<UUID> = []
     @State private var checkBatchTargetCount = 0
     @State private var checkBatchSkippedCount = 0
     @State private var checkBatchSuccessIDs: Set<UUID> = []
@@ -4673,8 +4696,8 @@ struct ContentView: View {
                     .controlSize(.small)
                     .padding(.vertical, 2)
                 }
-                if !checkAllIDs.isEmpty && !browserSession.checkingIDs.isDisjoint(with: checkAllIDs) {
-                    Text("確認中 \(checkAllIDs.count - browserSession.checkingIDs.intersection(checkAllIDs).count)/\(checkAllIDs.count)")
+                if !checkAllIDs.isEmpty && !checkBatchUnfinishedIDs.isEmpty {
+                    Text("確認中 \(checkAllIDs.count - checkBatchUnfinishedIDs.intersection(checkAllIDs).count)/\(checkAllIDs.count)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .padding(.vertical, 4)
@@ -4776,7 +4799,6 @@ struct ContentView: View {
                     cleanDeliveredIndividualNotifications()
                 }
                 refreshNotifications(firstLaunch: true)
-                Task { await checkLinkStatuses() }
             if !didRestoreStartup {
                 didRestoreStartup = true
                 if startupModeRaw == "list" {
@@ -5161,7 +5183,7 @@ struct ContentView: View {
                         Button { showingReminders = true } label: { Label("通知設定", systemImage: "bell") }
                         Button { showingPomodoro = true } label: { Label("ポモドーロ", systemImage: "timer") }
                         Button { requestCheckAll() } label: { Label("すべて最新確認", systemImage: "arrow.clockwise") }
-                            .disabled(!browserSession.checkingIDs.isEmpty)
+                            .disabled(isBulkUpdateStartBlocked)
                         Menu {
                             Picker("表示形式", selection: $displayModeRaw) {
                                 ForEach(AppSettings.choices(.displayMode),
@@ -5669,7 +5691,7 @@ struct ContentView: View {
                     SameURLSiteGroup.deleteHardness(of: $0) < SameURLSiteGroup.deleteHardness(of: $1)
                 } ?? "all"
                 return (scope, group.map(\.id))
-            }, onCardChanged: { cardDidChange() })
+            }, onCardChanged: { cardDidChange() }, updateResultText: checkResultText, requestSiteUpdate: { requestSiteUpdateFromNovelScreen($0) }, confirmSiteUpdate: { confirmSiteUpdateFromNovelScreen($0) }, requestAllSitesUpdate: { requestAllSitesUpdateFromNovelScreen() }, confirmAllSitesUpdate: { confirmAllSitesUpdateFromNovelScreen(includeWiFiOnly: $0) })
                 .preferredColorScheme(appearanceColorScheme)
         }
         .fullScreenCover(item: $sequenceTaskCard) { card in
@@ -9144,7 +9166,7 @@ struct ContentView: View {
             Button { requestCheckUncheckedToday() } label: {
                 Label("今日未確認をまとめて最新確認（\(uncheckedTodayItems.count)件）", systemImage: "arrow.clockwise")
             }
-            .disabled(uncheckedTodayItems.isEmpty || !browserSession.checkingIDs.isEmpty)
+            .disabled(uncheckedTodayItems.isEmpty || isBulkUpdateStartBlocked)
         }
         Section {
             if siteSettingsItems.isEmpty {
@@ -10470,7 +10492,7 @@ struct ContentView: View {
                             open(item)
                         } label: {
                             let heldNumbers = heldNovelNumbers(for: item)
-                            LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple, timingLabel: snapshot.timingLabels[item.id] ?? timingLabel(for: item), tagColors: store.tagColors, novelDifference: heldNumbers?.difference ?? 0, novelProgressText: heldNumbers?.progressText, overdueIconColor: overdueIconColor(isOverdue: siteIsOverdue(item)), onStart: startAction(for: item), onComplete: completeAction(for: item), prefetchProgressText: prefetchProgressText(for: item), onStopChecking: { stopCheckItem = item }) { requestCheck(item) }
+                            LinkRow(item: item, updateState: siteUpdateDisplayState(for: item), isSimple: displayMode == .simple, timingLabel: snapshot.timingLabels[item.id] ?? timingLabel(for: item), tagColors: store.tagColors, novelDifference: heldNumbers?.difference ?? 0, novelProgressText: heldNumbers?.progressText, overdueIconColor: overdueIconColor(isOverdue: siteIsOverdue(item)), onStart: startAction(for: item), onComplete: completeAction(for: item), prefetchProgressText: prefetchProgressText(for: item), onStopChecking: { stopCheckItem = item }) { requestCheck(item) }
                         }
                         .contextMenu { itemMenu(item) }
                     case .task(let card):
@@ -10599,7 +10621,7 @@ struct ContentView: View {
                                 open(item)
                             } label: {
                                 let heldNumbers = heldNovelNumbers(for: item)
-                                LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false, timingLabel: snapshot.timingLabels[item.id] ?? timingLabel(for: item), tagColors: store.tagColors, novelDifference: heldNumbers?.difference ?? 0, novelProgressText: heldNumbers?.progressText, overdueIconColor: overdueIconColor(isOverdue: siteIsOverdue(item)), onStart: startAction(for: item), onComplete: completeAction(for: item), prefetchProgressText: prefetchProgressText(for: item), onStopChecking: { stopCheckItem = item }) { requestCheck(item) }
+                                LinkCard(item: item, updateState: siteUpdateDisplayState(for: item), isSimple: false, timingLabel: snapshot.timingLabels[item.id] ?? timingLabel(for: item), tagColors: store.tagColors, novelDifference: heldNumbers?.difference ?? 0, novelProgressText: heldNumbers?.progressText, overdueIconColor: overdueIconColor(isOverdue: siteIsOverdue(item)), onStart: startAction(for: item), onComplete: completeAction(for: item), prefetchProgressText: prefetchProgressText(for: item), onStopChecking: { stopCheckItem = item }) { requestCheck(item) }
                             }
                             .offset(x: cardDragOffsets[item.id] ?? 0)
                             .simultaneousGesture(
@@ -11649,17 +11671,89 @@ struct ContentView: View {
         return "\(progress.done)/\(progress.total)"
     }
 
+    /// How a site row/card presents its update:
+    /// actually being checked or prefetched
+    /// (`checkingIDs`), queued in a batch, or
+    /// checked and waiting for the batch prefetch
+    /// phase. The last two are display states
+    /// only and never enter `checkingIDs`.
+    private func siteUpdateDisplayState(
+        for item: LinkItem
+    ) -> SiteUpdateDisplayState {
+        if browserSession.checkingIDs.contains(item.id) {
+            return .updating
+        }
+        guard checkBatchUnfinishedIDs.contains(item.id)
+        else { return .idle }
+        return checkBatchStartedIDs.contains(item.id)
+            ? .awaitingPrefetch : .queued
+    }
+
+    /// Cancels whatever work is actually running
+    /// for one site: its novel update check, its
+    /// prefetch and its browser check. A queued
+    /// batch target has none of these yet, so
+    /// stopping it is removing it from the queue
+    /// (see `stopChecking`).
+    private func cancelCheckWork(_ id: UUID) {
+        novelUpdateCheckTasks[id]?.cancel()
+        novelUpdateCheckTasks[id] = nil
+        novelPrefetch.cancel(id)
+        browserSession.cancelCheck(id)
+    }
+
     private func stopChecking(_ item: LinkItem) {
+        let wasQueued = checkBatchQueue.contains {
+            $0.id == item.id
+        }
+        if wasQueued {
+            checkBatchQueue.removeAll { $0.id == item.id }
+            checkBatchSkippedCount += 1
+            checkBatchSkippedTargetIDs.insert(item.id)
+        }
         stoppedCheckIDs.insert(item.id)
-        novelPrefetch.cancel(item.id)
-        browserSession.cancelCheck(item.id)
+        checkBatchUnfinishedIDs.remove(item.id)
+        cancelCheckWork(item.id)
+        if wasQueued {
+            refreshCheckBatchProgress()
+            startQueuedChecks()
+        }
+        if checkAllIDs.contains(item.id) {
+            scheduleCheckBatchAdvance(hapticOnFinish: true)
+        }
     }
 
     private func stopAllChecking() {
+        let queuedIDs = Set(checkBatchQueue.map(\.id))
+        if !queuedIDs.isEmpty {
+            checkBatchSkippedCount += queuedIDs.count
+            checkBatchSkippedTargetIDs.formUnion(queuedIDs)
+            checkBatchQueue = []
+        }
+        // Every batch target counts as stopped, so
+        // sites already checked do not go on to
+        // prefetch and queued sites never start.
+        stoppedCheckIDs.formUnion(queuedIDs)
+        stoppedCheckIDs.formUnion(checkAllIDs)
         stoppedCheckIDs.formUnion(browserSession.checkingIDs)
-        novelPrefetch.cancelAll()
+        checkBatchUnfinishedIDs.subtract(checkAllIDs)
         for id in Array(browserSession.checkingIDs) {
-            browserSession.cancelCheck(id)
+            cancelCheckWork(id)
+        }
+        for task in novelUpdateCheckTasks.values {
+            task.cancel()
+        }
+        novelUpdateCheckTasks = [:]
+        // Prefetch items not reached yet are not in
+        // the coordinator's running set, so mark
+        // every batch target, not only running ones.
+        for id in checkAllIDs {
+            novelPrefetch.cancel(id)
+        }
+        novelPrefetch.cancelAll()
+        refreshCheckBatchProgress()
+        if !checkAllIDs.isEmpty {
+            scheduleCheckBatchAdvance(hapticOnFinish: false)
         }
     }
 
@@ -11691,7 +11785,9 @@ struct ContentView: View {
         // indicator spinning when there turns out to be nothing to check.
         // Time spent waiting for the prompt does not count toward the cap.
         var waited = 0
-        while showingCheckAllAccessPrompt || !browserSession.checkingIDs.isEmpty {
+        while showingCheckAllAccessPrompt
+            || !checkAllIDs.isEmpty
+            || !browserSession.checkingIDs.isEmpty {
             if !showingCheckAllAccessPrompt {
                 waited += 1
                 if waited > 200 { break }
@@ -11704,7 +11800,17 @@ struct ContentView: View {
         }
     }
 
-    private func requestCheckAll() {
+    /// The one entrance for a bulk update of the sites
+    /// shown in the list: the list's すべて最新確認,
+    /// pull-to-refresh, the intent action and the novel
+    /// screen's 一覧のサイトを全部更新 all come through
+    /// here, so the targets (the list's visible sites),
+    /// the Wi-Fi judgement and the bulk prefetch count
+    /// are the same wherever it is started. Only where
+    /// the mobile-data confirmation is shown differs:
+    /// the caller shows it on its own screen.
+    private func startAllSitesUpdate()
+        -> SiteUpdateRequestOutcome {
         browserSession.refreshWiFiJudgement()
         pendingCheckAllIDs = nil
         let candidates = visibleItems
@@ -11714,9 +11820,16 @@ struct ContentView: View {
             !$0.isUpdateExcludedSite && timings[$0.id] == .wifiOnly
         }
         if hasWiFiOnly && !browserSession.isWiFi {
+            return .needsAccessConfirmation
+        }
+        performCheckAll(includeWiFiOnly: true)
+        return .started
+    }
+
+    private func requestCheckAll() {
+        if startAllSitesUpdate()
+            == .needsAccessConfirmation {
             showingCheckAllAccessPrompt = true
-        } else {
-            performCheckAll(includeWiFiOnly: true)
         }
     }
 
@@ -11814,6 +11927,9 @@ struct ContentView: View {
         checkBatchManual = manual
         prefetchBodyFailureIDs.subtract(targets.map(\.id))
         checkAllIDs = Set(targets.map(\.id))
+        checkBatchUnfinishedIDs = checkAllIDs
+        checkBatchStartedIDs = []
+        checkBatchSkippedTargetIDs = []
         checkBatchTargetCount = targets.count + skippedCount
         checkBatchSkippedCount = skippedCount
         checkBatchSuccessIDs = []
@@ -11844,13 +11960,12 @@ struct ContentView: View {
                   !checkAllIDs.isEmpty else { return }
             // Overall limit reached: drop what has not started
             // and stop the rest; the next update retries them.
-            checkBatchSkippedCount += checkBatchQueue.count
-            checkBatchQueue = []
+            dropQueuedCheckBatchTargets()
             for id in Array(browserSession.checkingIDs
                 .intersection(checkAllIDs)) {
                 stoppedCheckIDs.insert(id)
-                novelPrefetch.cancel(id)
-                browserSession.cancelCheck(id)
+                checkBatchUnfinishedIDs.remove(id)
+                cancelCheckWork(id)
             }
             refreshCheckBatchProgress()
             if browserSession.checkingIDs.isDisjoint(with: checkAllIDs) {
@@ -11859,11 +11974,21 @@ struct ContentView: View {
         }
     }
 
+    /// Drops every queued batch target without
+    /// attempting it (overall deadline reached):
+    /// counted as 見送り and its spinner ends.
+    private func dropQueuedCheckBatchTargets() {
+        let queuedIDs = Set(checkBatchQueue.map(\.id))
+        checkBatchSkippedCount += queuedIDs.count
+        checkBatchSkippedTargetIDs.formUnion(queuedIDs)
+        checkBatchUnfinishedIDs.subtract(queuedIDs)
+        checkBatchQueue = []
+    }
+
     private func startQueuedChecks() {
         let parameters = TimeoutSettingsStore.parameters(for: .screen)
         if let checkBatchDeadline, Date() >= checkBatchDeadline {
-            checkBatchSkippedCount += checkBatchQueue.count
-            checkBatchQueue = []
+            dropQueuedCheckBatchTargets()
             return
         }
         while !checkBatchQueue.isEmpty,
@@ -11888,15 +12013,18 @@ struct ContentView: View {
         let cache = checkBatchCacheIDs
             .intersection(checkAllIDs)
             .subtracting(bodyFailed).count
-        let failed = max(0, checkAllIDs.count - fresh - cache)
+        let failed = max(
+            0, checkAllIDs.count - fresh - cache
+                - checkBatchSkippedTargetIDs
+                    .intersection(checkAllIDs).count)
         prefetchBodyFailureIDs.subtract(checkAllIDs)
         if checkBatchTargetCount > 0 {
             PageDiagnostic.record(
                 "一括終了 種別=サイト更新 機会=\(checkBatchManual ? "手動" : "自動")"
-                    + " 対象=\(checkBatchTargetCount) 新規=\(fresh)"
+                    + " 対象=\(checkBatchTargetCount) 取得=\(fresh)"
                     + " キャッシュ=\(cache) 失敗=\(failed)"
                     + " 見送り=\(checkBatchSkippedCount)")
-            showCheckResult("更新 対象\(checkBatchTargetCount)・新規取得\(fresh)・キャッシュ\(cache)・失敗\(failed)・見送り\(checkBatchSkippedCount)")
+            showCheckResult("更新 対象\(checkBatchTargetCount)・取得\(fresh)・キャッシュ\(cache)・失敗\(failed)・見送り\(checkBatchSkippedCount)")
         }
         successfulCheckIDs.subtract(checkAllIDs)
         if let progressID = checkBatchProgressID {
@@ -11907,6 +12035,9 @@ struct ContentView: View {
         checkBatchEpisodeDone = [:]
         checkBatchSiteDonePeak = 0
         checkAllIDs = []
+        checkBatchUnfinishedIDs = []
+        checkBatchStartedIDs = []
+        checkBatchSkippedTargetIDs = []
         checkBatchItems = []
         checkBatchQueue = []
         checkBatchDeadline = nil
@@ -13590,7 +13721,10 @@ struct ContentView: View {
                             $0 + $1.byteCount
                         },
                     sourceURL: page.sourceURLString
-                        .flatMap { URL(string: $0) }))
+                        .flatMap { URL(string: $0) },
+                    htmlFingerprint: page.htmlFingerprint,
+                    novelTextFingerprint:
+                        page.novelTextFingerprint))
             }
             do {
                 if options.links == .replace {
@@ -13691,43 +13825,116 @@ struct ContentView: View {
         }
     }
 
-    private func checkLinkStatuses() async {
-        browserSession.refreshWiFiJudgement()
-        guard browserSession.isWiFi else { return }
-        // Collect first, apply once at the end: applying
-        // per site redraws the list (and any open settings
-        // sheet) for every result.
-        var results: [UUID: Bool] = [:]
-        for item in store.items {
-            guard !item.isUpdateExcludedSite, let url = item.url else { continue }
-            // Same saved-page rule as the update check:
-            // a saved page before the last is not asked
-            // again while the site setting is on; the
-            // last page is asked setting on or off.
-            guard !novelStore.skipsAutomaticSavedCheck(
-                for: item, targetURL: url) else { continue }
-            var request = URLRequest(url: url, timeoutInterval: TimeInterval(TimeoutSettingsStore.parameters(for: .screen).updateCheckSeconds))
-            request.httpMethod = "HEAD"
-            do {
-                let (_, response) = try await BrowserCookieSession.data(for: request)
-                if let http = response as? HTTPURLResponse {
-                    results[item.id] = http.statusCode >= 400 && http.statusCode != 401 && http.statusCode != 403 && http.statusCode != 405
-                }
-            } catch {
-                results[item.id] = true
-            }
-        }
-        store.applyLinkBrokenResults(results)
-    }
-
-    private func requestCheck(_ item: LinkItem) {
+    /// The one entrance for an individual site update:
+    /// the list's 最新確認 and the novel screen's
+    /// このサイトを更新 both come through here, so the
+    /// Wi-Fi judgement and the individual prefetch
+    /// count are the same wherever it is started. Only
+    /// where the mobile-data confirmation is shown
+    /// differs: the caller shows it on its own screen.
+    private func startSiteUpdate(_ item: LinkItem)
+        -> SiteUpdateRequestOutcome {
         browserSession.refreshWiFiJudgement()
         let timing = store.effectiveTiming(for: item, global: globalCheckTiming)
         if timing == .wifiOnly && !browserSession.isWiFi {
-            pendingCheckItem = item
-        } else {
-            performCheck(item)
+            return .needsAccessConfirmation
         }
+        performCheck(item)
+        return .started
+    }
+
+    private func requestCheck(_ item: LinkItem) {
+        if startSiteUpdate(item)
+            == .needsAccessConfirmation {
+            pendingCheckItem = item
+        }
+    }
+
+    /// Whether a site update started from a screen
+    /// (individual or bulk, prefetch included) is
+    /// still running. The automatic Wi-Fi prefetch
+    /// batch counts too: it holds checkAllIDs.
+    private var isSiteUpdateRunning: Bool {
+        !checkAllIDs.isEmpty
+            || !pendingIndividualCheckIDs.isEmpty
+    }
+
+    /// Whether starting another bulk update must
+    /// wait: a batch or individual update is
+    /// running (queued and awaiting-prefetch
+    /// targets included), or a site is actually
+    /// being checked for another reason.
+    private var isBulkUpdateStartBlocked: Bool {
+        isSiteUpdateRunning
+            || !browserSession.checkingIDs.isEmpty
+    }
+
+    /// このサイトを更新 on the novel screen. While
+    /// another update is running (or this site is
+    /// already being checked, e.g. the check that
+    /// opening it started), nothing is started twice
+    /// and the novel screen says 更新中です instead.
+    /// Reading itself is not touched: the update
+    /// checks and prefetches behind the page being
+    /// read, and auto-advance is left as it is.
+    private func requestSiteUpdateFromNovelScreen(
+        _ item: LinkItem
+    ) -> SiteUpdateRequestOutcome {
+        guard !isSiteUpdateRunning,
+              !browserSession.checkingIDs
+                .contains(item.id)
+        else {
+            showCheckResult("更新中です")
+            return .alreadyUpdating
+        }
+        return startSiteUpdate(item)
+    }
+
+    /// The novel screen's mobile-data confirmation
+    /// was accepted. An update may have started
+    /// while the confirmation was up (the automatic
+    /// Wi-Fi prefetch batch), so judge again instead
+    /// of starting a second one.
+    private func confirmSiteUpdateFromNovelScreen(
+        _ item: LinkItem
+    ) {
+        guard !isSiteUpdateRunning,
+              !browserSession.checkingIDs
+                .contains(item.id)
+        else {
+            showCheckResult("更新中です")
+            return
+        }
+        performCheck(item)
+    }
+
+    /// 一覧のサイトを全部更新 on the novel screen:
+    /// the list's bulk update, started without
+    /// leaving the novel. While another update is
+    /// running, nothing is started twice and the
+    /// novel screen says 更新中です instead.
+    private func requestAllSitesUpdateFromNovelScreen()
+        -> SiteUpdateRequestOutcome {
+        guard !isSiteUpdateRunning else {
+            showCheckResult("更新中です")
+            return .alreadyUpdating
+        }
+        return startAllSitesUpdate()
+    }
+
+    /// The novel screen's mobile-data confirmation
+    /// for the bulk update was accepted; judged
+    /// again for the same reason as the individual
+    /// one above.
+    private func confirmAllSitesUpdateFromNovelScreen(
+        includeWiFiOnly: Bool
+    ) {
+        guard !isSiteUpdateRunning else {
+            showCheckResult("更新中です")
+            return
+        }
+        performCheckAll(
+            includeWiFiOnly: includeWiFiOnly)
     }
 
     private func performCheck(
@@ -13735,11 +13942,15 @@ struct ContentView: View {
         manual: Bool = true
     ) {
         stoppedCheckIDs.remove(item.id)
+        if !individual {
+            checkBatchStartedIDs.insert(item.id)
+        }
         // Shared with background checks: never check the same site
         // twice at once. A stale mark (60s+) is ignored.
         guard SiteCheckMarkStore.claim(item.id) else {
             if !individual {
-                checkAllIDs.remove(item.id)
+                checkBatchUnfinishedIDs.remove(item.id)
+                checkBatchSkippedTargetIDs.insert(item.id)
                 checkBatchSkippedCount += 1
                 startQueuedChecks()
                 if checkBatchQueue.isEmpty,
@@ -13765,25 +13976,59 @@ struct ContentView: View {
         if manual {
             manualCheckSiteIDs.insert(item.id)
         }
-        let isNovel = novelStore.isNovel(item)
-        if isNovel {
-            // Keep the spinner going until the next-episode check ends.
+        if novelStore.isNovel(item) {
+            // A novel is confirmed by the one unified
+            // check (changed-or-not and the next
+            // episode from a single fetch of the
+            // prefetch-basis page), never by a site
+            // check plus a separate next-episode
+            // check of the same page. The spinner is
+            // held until the check and, for an
+            // individual update, its prefetch end;
+            // batch updates prefetch only after every
+            // update check has settled. The task is
+            // held so stopping the update stops this
+            // check too, without touching the page
+            // being read.
             browserSession.retainChecking(item.id)
-        }
-        browserSession.check(
-            item,
-            timing: store.effectiveTiming(
-                for: item, global: globalCheckTiming)
-        ) { id, date, kind in
-            handleChecked(id, at: date, kind: kind)
-        }
-        if isNovel {
-            Task {
-                await novelStore.checkNextEpisode(item)
-                // Individual update: prefetch right after this
-                // site's update is settled. Batch updates prefetch
-                // only after every update check has settled.
-                if individual, !stoppedCheckIDs.contains(item.id),
+            let generation =
+                (novelUpdateCheckGenerations[item.id]
+                    ?? 0) + 1
+            novelUpdateCheckGenerations[item.id] =
+                generation
+            let deadline = individual
+                ? nil : checkBatchDeadline
+            novelUpdateCheckTasks[item.id] = Task {
+                let outcome = await novelStore
+                    .checkForUpdate(
+                        item, mode: .screen,
+                        deadline: deadline)
+                if !Task.isCancelled,
+                   !stoppedCheckIDs.contains(item.id) {
+                    switch outcome.kind {
+                    case .fresh:
+                        handleChecked(
+                            item.id, at: Date(),
+                            kind: .fresh)
+                    case .cache:
+                        handleChecked(
+                            item.id, at: Date(),
+                            kind: .cache)
+                    case .skipped:
+                        // A manual update never
+                        // skips; nothing to record.
+                        break
+                    case .failed:
+                        if let broken =
+                            outcome.isLinkBroken {
+                            store.applyLinkBrokenResults(
+                                [item.id: broken])
+                        }
+                    }
+                }
+                if individual,
+                   !Task.isCancelled,
+                   !stoppedCheckIDs.contains(item.id),
                    prefetchEligible(
                        item, context: .individual) {
                     let failed = await novelPrefetch.run(
@@ -13795,8 +14040,26 @@ struct ContentView: View {
                     }
                     prefetchBodyFailureIDs.formUnion(failed)
                 }
+                if novelUpdateCheckGenerations[item.id]
+                    == generation {
+                    novelUpdateCheckTasks[item.id] = nil
+                }
                 browserSession.releaseChecking(item.id)
             }
+            return
+        }
+        browserSession.check(
+            item,
+            timing: store.effectiveTiming(
+                for: item, global: globalCheckTiming),
+            onLinkBroken: { id, broken in
+                if let broken {
+                    store.applyLinkBrokenResults(
+                        [id: broken])
+                }
+            }
+        ) { id, date, kind in
+            handleChecked(id, at: date, kind: kind)
         }
     }
 
@@ -13817,9 +14080,131 @@ struct ContentView: View {
         }
     }
 
+    /// Moves a settled batch (nothing queued,
+    /// nothing actually checking) to its prefetch
+    /// phase, or finishes it when there is no
+    /// prefetch to run. Returns whether it
+    /// finished with at least one success, for
+    /// the caller's haptic. Once prefetch has
+    /// started this does nothing: prefetch
+    /// completion reaches `handleCheckingFinished`,
+    /// which finishes the batch there.
+    @discardableResult
+    private func advanceCheckBatchIfSettled() -> Bool {
+        guard !checkAllIDs.isEmpty,
+              checkBatchQueue.isEmpty,
+              browserSession.checkingIDs
+                .isDisjoint(with: checkAllIDs),
+              !checkBatchPrefetchStarted
+        else { return false }
+        // Every update prefetches (per settings), even when
+        // a site's own check failed: the prefetch is also
+        // what refills cleared saved pages.
+        let prefetchItems = checkBatchItems.filter {
+            !stoppedCheckIDs.contains($0.id)
+                && prefetchEligible($0, context: .bulk)
+        }
+        guard !prefetchItems.isEmpty else {
+            let finishedWithSuccess =
+                !checkBatchSuccessIDs
+                    .intersection(checkAllIDs).isEmpty
+            finishCheckBatch()
+            return finishedWithSuccess
+        }
+        checkBatchPrefetchStarted = true
+        // The display set now holds exactly the
+        // sites going on to prefetch, so a site
+        // whose eligibility changed since its
+        // check ended neither keeps spinning
+        // without prefetch nor loses its spinner
+        // before prefetch starts.
+        checkBatchUnfinishedIDs =
+            Set(prefetchItems.map(\.id))
+        refreshCheckBatchProgress()
+        for item in prefetchItems {
+            browserSession.retainChecking(item.id)
+        }
+        let deadline = checkBatchDeadline
+        Task {
+            // Each site's spinner ends when
+            // its own prefetch ends, not when
+            // every site's does. The set is
+            // the one release ledger: the
+            // per-item callback removes its
+            // site, and whatever is left after
+            // the run (a site the run never
+            // reached) is released once here,
+            // so no site is released twice or
+            // left spinning.
+            var heldIDs = Set(
+                prefetchItems.map(\.id))
+            let releaseHeld: (UUID) -> Void = {
+                id in
+                if heldIDs.remove(id) != nil {
+                    browserSession
+                        .releaseChecking(id)
+                }
+            }
+            let failed = await novelPrefetch.run(
+                items: prefetchItems, mode: .screen,
+                context: .bulk,
+                deadline: deadline,
+                onItemFinished: releaseHeld,
+                onProgress: { itemID, done, _ in
+                    checkBatchEpisodeDone[itemID] = done
+                    refreshCheckBatchProgress()
+                })
+            prefetchBodyFailureIDs.formUnion(failed)
+            for id in heldIDs {
+                browserSession.releaseChecking(id)
+            }
+        }
+        return false
+    }
+
+    /// Stopping a queued or awaiting-prefetch
+    /// target can settle the batch without any
+    /// checking removal for `handleCheckingFinished`
+    /// to react to. Advance on the next runloop
+    /// turn so a checking removal already in
+    /// flight is handled first; the generation
+    /// guard keeps a later batch out of it.
+    private func scheduleCheckBatchAdvance(
+        hapticOnFinish: Bool
+    ) {
+        let generation = checkBatchGeneration
+        Task { @MainActor in
+            guard generation == checkBatchGeneration,
+                  !checkAllIDs.isEmpty
+            else { return }
+            if advanceCheckBatchIfSettled(),
+               hapticOnFinish {
+                UINotificationFeedbackGenerator()
+                    .notificationOccurred(.success)
+            }
+        }
+    }
+
     private func handleCheckingFinished(removed: Set<UUID>) {
         for id in removed { SiteCheckMarkStore.release(id) }
         guard !removed.isEmpty else { return }
+        // End the display spinner for batch targets
+        // whose update is over. A target still
+        // eligible for the batch prefetch phase
+        // keeps spinning across the gap between
+        // its check ending and prefetch starting.
+        for id in removed
+        where checkBatchStartedIDs.contains(id) {
+            if checkBatchPrefetchStarted
+                || stoppedCheckIDs.contains(id) {
+                checkBatchUnfinishedIDs.remove(id)
+            } else if let item = checkBatchItems
+                .first(where: { $0.id == id }),
+                      !prefetchEligible(
+                        item, context: .bulk) {
+                checkBatchUnfinishedIDs.remove(id)
+            }
+        }
         var shouldHaptic = false
         let finishedIndividualIDs = removed.filter { pendingIndividualCheckIDs.contains($0) && !checkAllIDs.contains($0) }
         for id in removed where pendingIndividualCheckIDs.contains(id) {
@@ -13854,7 +14239,7 @@ struct ContentView: View {
             }.count
             let failed = max(0, finishedIndividualIDs.count - fresh - cache)
             prefetchBodyFailureIDs.subtract(finishedIndividualIDs)
-            showCheckResult("更新 対象\(finishedIndividualIDs.count)・新規取得\(fresh)・キャッシュ\(cache)・失敗\(failed)・見送り0")
+            showCheckResult("更新 対象\(finishedIndividualIDs.count)・取得\(fresh)・キャッシュ\(cache)・失敗\(failed)・見送り0")
             Task { await updateWebsiteDataSize() }
             // Individual update (check + prefetch) ended.
             cardDidChange()
@@ -13886,57 +14271,12 @@ struct ContentView: View {
         }
         if !checkAllIDs.isEmpty && checkBatchQueue.isEmpty
             && browserSession.checkingIDs.isDisjoint(with: checkAllIDs) {
-            // Every update prefetches (per settings), even when
-            // a site's own check failed: the prefetch is also
-            // what refills cleared saved pages.
-            let prefetchItems = checkBatchItems.filter {
-                !stoppedCheckIDs.contains($0.id)
-                    && prefetchEligible($0, context: .bulk)
-            }
-            if !checkBatchPrefetchStarted, !prefetchItems.isEmpty {
-                checkBatchPrefetchStarted = true
-                refreshCheckBatchProgress()
-                for item in prefetchItems {
-                    browserSession.retainChecking(item.id)
-                }
-                let deadline = checkBatchDeadline
-                Task {
-                    // Each site's spinner ends when
-                    // its own prefetch ends, not when
-                    // every site's does. The set is
-                    // the one release ledger: the
-                    // per-item callback removes its
-                    // site, and whatever is left after
-                    // the run (a site the run never
-                    // reached) is released once here,
-                    // so no site is released twice or
-                    // left spinning.
-                    var heldIDs = Set(
-                        prefetchItems.map(\.id))
-                    let releaseHeld: (UUID) -> Void = {
-                        id in
-                        if heldIDs.remove(id) != nil {
-                            browserSession
-                                .releaseChecking(id)
-                        }
-                    }
-                    let failed = await novelPrefetch.run(
-                        items: prefetchItems, mode: .screen,
-                        context: .bulk,
-                        deadline: deadline,
-                        onItemFinished: releaseHeld,
-                        onProgress: { itemID, done, _ in
-                            checkBatchEpisodeDone[itemID] = done
-                            refreshCheckBatchProgress()
-                        })
-                    prefetchBodyFailureIDs.formUnion(failed)
-                    for id in heldIDs {
-                        browserSession.releaseChecking(id)
-                    }
-                }
-            } else {
+            if checkBatchPrefetchStarted {
+                // Prefetch completion: the batch ends here.
                 if !checkBatchSuccessIDs.intersection(checkAllIDs).isEmpty { shouldHaptic = true }
                 finishCheckBatch()
+            } else if advanceCheckBatchIfSettled() {
+                shouldHaptic = true
             }
         }
         refreshCheckBatchProgress()
@@ -15201,6 +15541,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.110", ["小説画面からサイトを更新できるようにしました。", "小説の更新確認と表示を見直しました。", "一覧の一括更新で、順番待ちのサイトも分かるようにしました。", "小説画面のメニューから、開いているページを登録できるようにしました。"]),
         ("7.109", ["小説の目次と表示切替を見直しました。", "先取り件数を更新の種類ごとに決められるようにしました。", "開いているページを登録できるようにしました。"]),
         ("7.108", ["設定画面の説明を見直しました。"]),
         ("7.107", ["過ごし方の期間変更と編集を見直しました。", "過ごし方の全体確認カレンダーを追加しました。"]),
@@ -16760,10 +17101,65 @@ struct NovelUpdateDot: View {
     }
 }
 
+/// How one site row/card presents its update.
+/// `updating` is actually being checked or
+/// prefetched; `queued` and `awaitingPrefetch`
+/// are batch targets still waiting their turn.
+/// All three show the same spinner so a batch
+/// target never looks finished before it is.
+enum SiteUpdateDisplayState: Equatable {
+    case idle
+    case queued
+    case awaitingPrefetch
+    case updating
+
+    var showsSpinner: Bool { self != .idle }
+
+    var accessibilityLabel: String {
+        switch self {
+        case .idle, .updating:
+            return "更新中。タップで止める"
+        case .queued:
+            return "更新の順番待ち。タップで止める"
+        case .awaitingPrefetch:
+            return "先取りの順番待ち。タップで止める"
+        }
+    }
+}
+
+/// The dimmed spinner overlay shared by the
+/// list row and the card, so both layouts
+/// present queued, awaiting-prefetch and
+/// updating sites the same way.
+struct SiteUpdateSpinnerOverlay: View {
+    let state: SiteUpdateDisplayState
+    var prefetchProgressText: String? = nil
+    var onStop: (() -> Void)? = nil
+
+    var body: some View {
+        if state.showsSpinner {
+            VStack(spacing: 2) {
+                ProgressView()
+                if let prefetchProgressText {
+                    Text(prefetchProgressText)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(10)
+            .contentShape(Rectangle())
+            .simultaneousGesture(TapGesture().onEnded {
+                onStop?()
+            })
+            .accessibilityLabel(state.accessibilityLabel)
+        }
+    }
+}
+
 struct LinkRow: View {
     @Environment(\.themePalette) private var palette
     let item: LinkItem
-    let isChecking: Bool
+    let updateState: SiteUpdateDisplayState
     let isSimple: Bool
     let timingLabel: String
     let tagColors: [String: String]
@@ -16874,24 +17270,12 @@ struct LinkRow: View {
         }
         .contentShape(Rectangle())
         .padding(.vertical, isSimple ? 1 : 3)
-        .opacity(isChecking ? 0.55 : ((item.isDoneToday || item.isSkippedToday) ? 0.5 : 1))
+        .opacity(updateState.showsSpinner ? 0.55 : ((item.isDoneToday || item.isSkippedToday) ? 0.5 : 1))
         .overlay {
-            if isChecking {
-                VStack(spacing: 2) {
-                    ProgressView()
-                    if let prefetchProgressText {
-                        Text(prefetchProgressText)
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .padding(10)
-                .contentShape(Rectangle())
-                .simultaneousGesture(TapGesture().onEnded {
-                    onStopChecking?()
-                })
-                .accessibilityLabel("更新中。タップで止める")
-            }
+            SiteUpdateSpinnerOverlay(
+                state: updateState,
+                prefetchProgressText: prefetchProgressText,
+                onStop: onStopChecking)
         }
     }
 }
@@ -16911,7 +17295,7 @@ struct LinkCard: View {
         dynamicTypeSize.isLargerThanStandard
     }
     let item: LinkItem
-    let isChecking: Bool
+    let updateState: SiteUpdateDisplayState
     let isSimple: Bool
     let timingLabel: String
     let tagColors: [String: String]
@@ -17011,24 +17395,12 @@ struct LinkCard: View {
         .padding(14)
         .background(palette.card.opacity(0.96), in: RoundedRectangle(cornerRadius: 18))
         .shadow(color: Color.brown.opacity(0.15), radius: 4, y: 2)
-        .opacity(isChecking ? 0.55 : ((item.isDoneToday || item.isSkippedToday) ? 0.5 : 1))
+        .opacity(updateState.showsSpinner ? 0.55 : ((item.isDoneToday || item.isSkippedToday) ? 0.5 : 1))
         .overlay {
-            if isChecking {
-                VStack(spacing: 2) {
-                    ProgressView()
-                    if let prefetchProgressText {
-                        Text(prefetchProgressText)
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .padding(10)
-                .contentShape(Rectangle())
-                .simultaneousGesture(TapGesture().onEnded {
-                    onStopChecking?()
-                })
-                .accessibilityLabel("更新中。タップで止める")
-            }
+            SiteUpdateSpinnerOverlay(
+                state: updateState,
+                prefetchProgressText: prefetchProgressText,
+                onStop: onStopChecking)
         }
     }
 }
@@ -19188,15 +19560,26 @@ final class BrowserSession: ObservableObject {
     @Published private(set) var openedIDs: [UUID] = [] { didSet { saveOpened() } }
     @Published var currentID: UUID? { didSet { saveOpened() } }
     @Published private(set) var checkingIDs: Set<UUID> = []
-    /// Extra work (e.g. novel next-episode check) that keeps the
+    /// Extra work (the unified novel check, prefetch) that keeps the
     /// checking spinner going until it finishes.
     private var checkRetainCounts: [UUID: Int] = [:]
     private var pages: [UUID: WebPage] = [:]
+    /// Last onChecked per site, so a display
+    /// entrance's unified check can stamp the
+    /// last-checked date the same way an update
+    /// does.
+    private var checkedHandlers:
+        [UUID: (UUID, Date, CheckFetchKind) -> Void] = [:]
     private var checkingPages: [UUID: WebPage] = [:]
+    /// Sites whose running check reloads the open page
+    /// itself (an ordinary site the user has open).
+    /// Cancelling a check stops that reload. A novel
+    /// update never reloads the page being read, so
+    /// stopping it cannot stop that page either.
+    private var openPageCheckIDs: Set<UUID> = []
     /// Generation per item so a previous check's timeout cannot end a
     /// newer check for the same item.
     private var checkGenerations: [UUID: Int] = [:]
-    private var checkGateLeases: [UUID: (host: String, token: String)] = [:]
     private let maxOpened = 5
     private let pathMonitor = NWPathMonitor()
     private let wifiPathMonitor = NWPathMonitor(requiredInterfaceType: .wifi)
@@ -19360,7 +19743,9 @@ final class BrowserSession: ObservableObject {
             openedIDs.append(item.id)
         }
         currentID = item.id
+        checkedHandlers[item.id] = onChecked
         _ = page(for: item, timing: timing, onChecked: onChecked)
+        requestDisplayUpdateCheck(item, timing: timing)
         while openedIDs.count > maxOpened {
             guard let oldest = openedIDs.first(where: { $0 != currentID }) else { break }
             close(oldest)
@@ -19375,6 +19760,51 @@ final class BrowserSession: ObservableObject {
                 opportunity: .siteOpened(
                     siteID: item.id, isOnline: isOnline,
                     isWiFi: isWiFi))
+        }
+    }
+
+    /// Showing a novel passes through the one
+    /// unified update check, whatever the
+    /// entrance (opening, a retained screen shown
+    /// again, coming back to the app, an episode
+    /// move). Whether it fetches is judged inside
+    /// the check. It runs behind the shown page:
+    /// no spinner, and what is being read is
+    /// never replaced — only the saved copy and
+    /// the previous / next links move, so a newly
+    /// posted next episode becomes tappable. When
+    /// the shown page itself is still being
+    /// fetched under the display gate, that fetch
+    /// is the acquisition and no second check
+    /// runs for the same episode.
+    func requestDisplayUpdateCheck(
+        _ item: LinkItem, timing: CheckTiming
+    ) {
+        guard NovelStore.shared.isNovel(item),
+              pages[item.id]?.isDisplayCovered != true
+        else { return }
+        refreshWiFiJudgement()
+        let isWiFi = self.isWiFi
+        let isOnline = self.isOnline
+        let onChecked = checkedHandlers[item.id]
+        Task { @MainActor [weak self] in
+            guard SiteCheckMarkStore.claim(item.id)
+            else { return }
+            defer { SiteCheckMarkStore.release(item.id) }
+            let outcome = await NovelStore.shared
+                .checkForUpdate(
+                    item, entrance: .display(
+                        timing: timing, isWiFi: isWiFi,
+                        isOnline: isOnline))
+            guard self != nil else { return }
+            switch outcome.kind {
+            case .fresh:
+                onChecked?(item.id, Date(), .fresh)
+            case .cache:
+                onChecked?(item.id, Date(), .cache)
+            case .failed, .skipped:
+                break
+            }
         }
     }
 
@@ -19394,9 +19824,9 @@ final class BrowserSession: ObservableObject {
     }
 
     private func finishChecking(_ id: UUID) {
-        if let lease = checkGateLeases.removeValue(forKey: id) {
-            NovelDomainGate.release(host: lease.host, token: lease.token)
-        }
+        pages[id]?.checkLinkBrokenHandler = nil
+        checkingPages[id]?.checkLinkBrokenHandler = nil
+        openPageCheckIDs.remove(id)
         if (checkRetainCounts[id] ?? 0) <= 0 {
             checkingIDs.remove(id)
         }
@@ -19404,43 +19834,47 @@ final class BrowserSession: ObservableObject {
 
     /// Stops a check / prefetch spinner for one site.
     func cancelCheck(_ id: UUID) {
+        pages[id]?.checkLinkBrokenHandler = nil
+        checkingPages[id]?.checkLinkBrokenHandler = nil
         checkGenerations[id] = (checkGenerations[id] ?? 0) + 1
         checkingPages[id]?.webView.stopLoading()
         checkingPages[id] = nil
-        pages[id]?.webView.stopLoading()
-        checkRetainCounts[id] = nil
-        if let lease = checkGateLeases.removeValue(forKey: id) {
-            NovelDomainGate.release(host: lease.host, token: lease.token)
+        // Only a check that reloads the open page itself
+        // stops that page. A novel check runs on its
+        // checking-only page, so the page being read
+        // (and a manual load on it) is left alone.
+        if openPageCheckIDs.remove(id) != nil {
+            pages[id]?.cancelDisplayLoad()
         }
+        checkRetainCounts[id] = nil
         checkingIDs.remove(id)
     }
 
-    func check(_ item: LinkItem, timing: CheckTiming, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void) {
+    /// Update check for an ordinary site. Novels
+    /// never come through here: their one unified
+    /// check (`NovelStore.checkForUpdate`) fetches
+    /// the prefetch-basis page off-screen and
+    /// answers changed-or-not and the next episode
+    /// together, so the page being read is never
+    /// reloaded by an update. An ordinary site the
+    /// user has open is reloaded in place without
+    /// saving over its held copy; a site that is
+    /// not open is loaded on a checking-only page
+    /// and saved, login-screen defence included.
+    /// `onLinkBroken` hears what the response says
+    /// about the broken-link mark when the check
+    /// fails (nil: the mark stays); a successful
+    /// check clears the mark through `onChecked`.
+    func check(
+        _ item: LinkItem, timing: CheckTiming,
+        onLinkBroken: @escaping (UUID, Bool?) -> Void
+            = { _, _ in },
+        onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void
+    ) {
         refreshWiFiJudgement()
         checkingIDs.insert(item.id)
         let generation = (checkGenerations[item.id] ?? 0) + 1
         checkGenerations[item.id] = generation
-        // Saved pages are not checked again. One rule
-        // for every site: a site that is not a novel
-        // holds one page, which is its last page, and
-        // a novel's saved pages before the last are
-        // skipped while the last saved page is
-        // confirmed by the next-episode check instead
-        // of by reloading the registered page here.
-        // The last-page rule wins over the site
-        // setting ページが保存してある場合は再取得しない:
-        // the last page is checked setting on or off.
-        // Manual opening and manual re-fetch never
-        // come through here.
-        let targetURL = pages[item.id]?.webView.url ?? item.url
-        let skipsSavedCheck = NovelStore.shared
-            .skipsAutomaticSavedCheck(
-                for: item, targetURL: targetURL)
-        if skipsSavedCheck {
-            onChecked(item.id, Date(), .cache)
-            finishChecking(item.id)
-            return
-        }
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(
                 TimeoutSettingsStore.parameters(for: .screen)
@@ -19452,10 +19886,15 @@ final class BrowserSession: ObservableObject {
         if let page = pages[item.id] {
             // Reloading a page the user has open for an update check
             // is not a page they opened, so it must not overwrite
-            // the saved copy (novel episode saving included).
-            startGatedCheckLoad(item: item, generation: generation) {
-                page.loadFromNetwork(saveArchive: false)
+            // the saved copy.
+            openPageCheckIDs.insert(item.id)
+            page.checkLinkBrokenHandler = {
+                [weak self] id, broken in
+                guard self?.checkGenerations[id]
+                    == generation else { return }
+                onLinkBroken(id, broken)
             }
+            page.loadFromNetwork(saveArchive: false)
             return
         }
         // Checking pages load only once, directly from the network:
@@ -19471,35 +19910,15 @@ final class BrowserSession: ObservableObject {
             self?.finishChecking(id)
             self?.checkingPages[id] = nil
         })
+        page.checkLinkBrokenHandler = {
+            [weak self] id, broken in
+            guard self?.checkGenerations[id]
+                == generation else { return }
+            onLinkBroken(id, broken)
+        }
         checkingPages[item.id] = page
-        startGatedCheckLoad(item: item, generation: generation) {
-            page.loadFromNetwork()
-        }
-    }
-
-    /// Novel update checks take a domain slot before loading, so
-    /// foreground checks share the limit with background checks
-    /// and prefetch. Other sites load immediately as before.
-    private func startGatedCheckLoad(item: LinkItem, generation: Int,
-                                     load: @escaping () -> Void) {
-        guard NovelStore.shared.isNovel(item), let host = item.url?.host else {
-            load()
-            return
-        }
-        let settings = NovelStore.shared.domainSettings(forHost: host)
-        Task { @MainActor [weak self] in
-            let token = await NovelDomainGate.acquire(
-                host: host, settings: settings, priority: .update)
-            guard let self, let token,
-                  self.checkGenerations[item.id] == generation else {
-                if let token {
-                    NovelDomainGate.release(host: host, token: token)
-                }
-                return
-            }
-            self.checkGateLeases[item.id] = (host, token)
-            load()
-        }
+        page.loadFromNetwork(
+            saveArchive: true, targetURL: item.url)
     }
 
     func close(_ id: UUID) {
@@ -19545,6 +19964,7 @@ final class BrowserSession: ObservableObject {
     }
 
     func page(for item: LinkItem, timing: CheckTiming, globalPageZoom: Double = 1, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void) -> WebPage {
+        checkedHandlers[item.id] = onChecked
         if let page = pages[item.id], page.url == item.url, page.timing == timing {
             let zoom = item.pageZoom ?? globalPageZoom
             if page.webView.pageZoom != zoom {
@@ -19563,6 +19983,32 @@ final class BrowserSession: ObservableObject {
     }
 }
 
+/// Fixed content shown when nothing displayable
+/// is held and fetching failed, one file per
+/// display method. The same wording is held here
+/// as a fallback so the failure still shows if
+/// the bundled file cannot be read.
+enum NovelFailureContent {
+    static func html(textDisplay: Bool) -> String {
+        let name = textDisplay
+            ? "NovelFailureText" : "NovelFailurePage"
+        if let url = Bundle.main.url(
+            forResource: name, withExtension: "html"),
+           let text = try? String(
+               contentsOf: url, encoding: .utf8) {
+            return text
+        }
+        return """
+        <!DOCTYPE html>
+        <html lang="ja"><head><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        </head><body>
+        <p>コンテンツの取得に失敗しました。</p>
+        </body></html>
+        """
+    }
+}
+
 @MainActor
 final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
     let url: URL?
@@ -19578,6 +20024,12 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     private let allowArchive: Bool
     private let onChecked: (UUID, Date, CheckFetchKind) -> Void
     private let onCheckEnded: (UUID) -> Void
+    /// What a failed update check's response says
+    /// about the broken-link mark, set by
+    /// `BrowserSession.check` for that check only.
+    /// Nil judgement (a login response, or no
+    /// response) leaves the mark as it was.
+    var checkLinkBrokenHandler: ((UUID, Bool?) -> Void)?
     private var pendingNetworkCheck: Bool
     private var loadedFromArchive = false
     /// Stays on while a saved page is shown offline, including after
@@ -19592,6 +20044,73 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// never saved as the page, and leaving it does
     /// not re-save anything.
     private(set) var showingNovelText = false
+    /// The display gate: while on, the screen is
+    /// covered with the spinner and nothing of
+    /// the page shows. It is on only while there
+    /// is nothing displayable yet in the chosen
+    /// display method — a page being fetched,
+    /// saved and text-extracted, or a saved page
+    /// whose text extraction is still being
+    /// tried — so the method that was not chosen
+    /// never flashes on screen. A held page that
+    /// can be shown in the chosen method is shown
+    /// at once and the gate stays off; the update
+    /// then runs behind it without replacing what
+    /// is being read.
+    @Published private(set) var isDisplayCovered = false
+    /// Which display method this session prefers
+    /// for the novel (本文テキスト or ページ),
+    /// kept in step by the novel controller from
+    /// the one recorded choice. Every entrance
+    /// that shows a page reads this one value.
+    var novelTextPriority = false
+    /// The fixed failure content is on screen:
+    /// it is not a page of the work, so it is
+    /// never saved and the reading position does
+    /// not move to it.
+    private(set) var showingFailureContent = false
+    /// A saved page is shown while its text
+    /// extraction is being tried under the gate;
+    /// the gate lifts only when that finishes and
+    /// the display method is decided.
+    private var displayExtractionPending = false
+    /// Ownership of the display gate. Every new
+    /// display processing (a fetch, an extraction,
+    /// a saved-page display that replaces one)
+    /// takes a new generation, and only the
+    /// processing that owns the current generation
+    /// may lift the gate. A superseded processing
+    /// finishing late therefore cannot lift a
+    /// newer gate or replace a newer display.
+    private var displayCoverGeneration = 0
+    /// The navigation currently loading, so a
+    /// failure callback for a superseded load can
+    /// be told apart from the load that is really
+    /// on screen being stopped.
+    private var activeNavigation: WKNavigation?
+    /// Manual loads waiting for a novel domain
+    /// slot, and saved-page displays replacing a
+    /// policy-cancelled navigation: while one is
+    /// pending, a cancellation callback belongs
+    /// to the replaced navigation, not to a load
+    /// the user stopped.
+    private var pendingReplacementLoadCount = 0
+    /// A stop invalidates every pending
+    /// replacement at once; the epoch keeps a
+    /// late completion of an invalidated one
+    /// from decrementing a newer replacement's
+    /// count.
+    private var pendingReplacementEpoch = 0
+    /// Invalidates a manual load still waiting
+    /// for its domain slot when the load is
+    /// stopped before it was ever issued.
+    private var manualLoadGeneration = 0
+    /// A navigation allowed by policy (a link,
+    /// back / forward, a form) that has not
+    /// started yet: its cancellation is a real
+    /// stop, unlike a policy-cancelled
+    /// navigation, which never gets this mark.
+    private var awaitingNavigationStart = false
     /// The saved archive kept only so its main-resource HTML can be
     /// shown if the archive load itself fails without connectivity.
     private var archiveFallback: (data: Data, pageURL: URL)?
@@ -19613,14 +20132,17 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// before a display load: a newer display
     /// choice supersedes a load still capturing.
     private var displayLoadGeneration = 0
-    /// Set when a check reloads an already-open novel page: that
-    /// reload is not a page the user opened, so it is not saved.
+    /// Set when a check load must not be saved: it is
+    /// not a page the user opened, so it must not
+    /// overwrite the saved copy.
     private var suppressNextArchiveSave = false
-    /// Set while an update check reloads the open page:
-    /// the novel controller must not record the reading
-    /// position from that reload, because updating must
-    /// never move the reader's place. Consumed by the
-    /// controller's scan of the reloaded page.
+    /// Set while a check load with saving suppressed
+    /// runs. On a shown page the novel controller must
+    /// not record the reading position from it,
+    /// because updating must never move the reader's
+    /// place; an open novel is checked on a
+    /// checking-only page instead, so the shown page
+    /// no longer carries this during an update.
     private(set) var autoCheckReloadInFlight = false
 
     func consumeAutoCheckReload() -> Bool {
@@ -19672,6 +20194,10 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     private enum PageOrigin { case manual, autoCheck, archive }
     private var pageOrigin: PageOrigin = .manual
     private var lastFinishedURL: URL?
+    /// Status of the last finished main-frame
+    /// load, so leaving a page never re-saves an
+    /// error page over the held copy.
+    private var lastFinishedStatusCode: Int?
     private var lastNavigationType: WKNavigationType = .other
     private var leaveTask: Task<Void, Never>?
 
@@ -19683,9 +20209,19 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         allowsSavedPageFallback = !deferInitialLoad
         self.onChecked = onChecked
         self.onCheckEnded = onCheckEnded
-        pendingNetworkCheck = !deferInitialLoad && (timing == .always || (timing == .wifiOnly && isWiFi))
+        // A novel page never uses the old
+        // conditional check after loading: its
+        // one update check is the unified check,
+        // and a display acquisition stamps the
+        // last-checked date itself below.
+        pendingNetworkCheck = novelGateHost == nil
+            && !deferInitialLoad
+            && (timing == .always
+                || (timing == .wifiOnly && isWiFi))
         url = item.url
         self.timing = timing
+        novelTextPriority = NovelStore.shared
+            .openingDisplay(for: item).isText
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .default()
         configuration.allowsInlineMediaPlayback = true
@@ -19802,6 +20338,10 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 pageOrigin = .archive
                 loadedFromArchive = true
                 offlineArchiveMode = true
+                if openingIsText, novelGateHost != nil {
+                    beginDisplayExtraction(
+                        pageURL: saved.pageURL)
+                }
                 // Shown without fetching under a
                 // condition that may fetch: the
                 // online session returns once the
@@ -19815,7 +20355,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 allowNextLocalArchiveNavigation = true
                 pendingNetworkCheck = false
                 installStorageBridge(for: saved.pageURL)
-                webView.load(saved.data, mimeType: "application/x-webarchive", characterEncodingName: "utf-8", baseURL: saved.pageURL)
+                issueLoad(webView.load(saved.data, mimeType: "application/x-webarchive", characterEncodingName: "utf-8", baseURL: saved.pageURL))
             } else if let novelText = savedNovelText {
                 // Text-only saved page: the extracted
                 // body is the page.
@@ -19829,12 +20369,12 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 pendingNetworkCheck = false
                 showingNovelText = true
                 installStorageBridge(for: novelText.pageURL)
-                webView.loadHTMLString(
+                issueLoad(webView.loadHTMLString(
                     novelText.record.displayHTML(
                         showImages: NovelStore.shared
                             .openingTextShowsImages(
                                 for: item)),
-                    baseURL: novelText.pageURL)
+                    baseURL: novelText.pageURL))
             } else {
                 installStorageBridge(for: effectiveLoadURL)
                 lastNetworkURL = effectiveLoadURL
@@ -19847,6 +20387,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 case .cache, .manual:
                     request.cachePolicy = .returnCacheDataDontLoad
                 }
+                beginDisplayCover()
                 loadManualGated(request)
             }
         } else {
@@ -19858,9 +20399,12 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// first (priority over prefetch, which also pauses), then
     /// load. Saved pages never come through here.
     private func loadManualGated(_ request: URLRequest) {
+        manualLoadGeneration += 1
+        let generation = manualLoadGeneration
+        let coverGeneration = displayCoverGeneration
         guard let host = novelGateHost,
               request.url?.host?.lowercased() == host.lowercased() else {
-            webView.load(request)
+            issueLoad(webView.load(request))
             return
         }
         isLoading = true
@@ -19868,21 +20412,97 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             manualPauseActive = true
             NovelPrefetchCoordinator.shared.beginManualOpen()
         }
+        let replacementEpoch = beginPendingReplacement()
         let settings = NovelStore.shared.domainSettings(forHost: host)
         Task { @MainActor [weak self] in
             let token = await NovelDomainGate.acquire(
                 host: host, settings: settings, priority: .manual)
-            guard let self else { return }
+            guard let self else {
+                if let token {
+                    NovelDomainGate.release(
+                        host: host, token: token)
+                }
+                return
+            }
+            self.endPendingReplacement(
+                epoch: replacementEpoch)
+            // Stopped while waiting for the slot:
+            // the stop already decided what shows,
+            // so this load must not be issued over
+            // it.
+            guard generation == self.manualLoadGeneration
+            else {
+                if let token {
+                    NovelDomainGate.release(
+                        host: host, token: token)
+                }
+                return
+            }
             guard let token else {
                 self.endManualGate()
+                // A newer display took over while
+                // waiting: it decides what shows,
+                // and this failure must not
+                // replace it or lift its gate.
+                guard self.displayCoverGeneration
+                        == coverGeneration
+                else { return }
                 self.isLoading = false
+                if self.isDisplayCovered,
+                   self.showFailureContent(
+                       pageURL: request.url) {
+                    return
+                }
+                self.endDisplayCover(
+                    generation: coverGeneration)
                 self.loadFailed = true
                 return
             }
             self.manualGateToken = token
             self.manualGateBypass = true
-            self.webView.load(request)
+            self.issueLoad(self.webView.load(request))
         }
+    }
+
+    /// Records the navigation a load issued, so
+    /// its terminal callbacks can be told apart
+    /// from a superseded load's.
+    private func issueLoad(
+        _ navigation: WKNavigation?
+    ) {
+        if let navigation {
+            activeNavigation = navigation
+        }
+    }
+
+    private func beginPendingReplacement() -> Int {
+        pendingReplacementLoadCount += 1
+        return pendingReplacementEpoch
+    }
+
+    private func endPendingReplacement(epoch: Int) {
+        guard epoch == pendingReplacementEpoch
+        else { return }
+        pendingReplacementLoadCount = max(
+            0, pendingReplacementLoadCount - 1)
+    }
+
+    private func invalidatePendingReplacements() {
+        pendingReplacementEpoch += 1
+        pendingReplacementLoadCount = 0
+    }
+
+    /// A display load issued directly by the
+    /// novel controller (an unsaved episode move
+    /// that needs no confirmation): the gate
+    /// rises and the navigation is recorded,
+    /// like every other display entrance.
+    func loadDisplayRequest(_ request: URLRequest) {
+        showingNovelText = false
+        showingFailureContent = false
+        lastNetworkURL = request.url
+        beginDisplayCover()
+        issueLoad(webView.load(request))
     }
 
     private func endManualGate() {
@@ -19895,6 +20515,147 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             manualPauseActive = false
             NovelPrefetchCoordinator.shared.endManualOpen()
         }
+    }
+
+    /// Raises the display gate for a novel page
+    /// that is about to be fetched: nothing
+    /// displayable is held in the chosen method
+    /// yet, so only the spinner shows until the
+    /// fetch, the save and the text extraction
+    /// finish and the display method is decided.
+    func beginDisplayCover() {
+        savedPageFallbackAttempted = false
+        raiseDisplayCover(extractionPending: false)
+    }
+
+    /// The one place the gate rises. Taking a
+    /// new generation makes this processing the
+    /// gate's owner: only it may lift the gate,
+    /// and an extraction it supersedes can no
+    /// longer decide the display.
+    private func raiseDisplayCover(
+        extractionPending: Bool
+    ) {
+        guard novelGateHost != nil else { return }
+        showingFailureContent = false
+        displayCoverGeneration += 1
+        displayExtractionPending = extractionPending
+        isDisplayCovered = true
+    }
+
+    /// The one place the gate lifts. A caller
+    /// that captured its generation lifts only
+    /// its own gate, never a newer processing's.
+    private func endDisplayCover(
+        generation: Int? = nil
+    ) {
+        if let generation,
+           generation != displayCoverGeneration {
+            return
+        }
+        displayExtractionPending = false
+        isDisplayCovered = false
+    }
+
+    /// A display load replacing whatever the
+    /// gate was covering (saved page, body text,
+    /// fixed failure content, a reload) takes
+    /// the gate over: it stays up until that
+    /// load finishes, and the processing it
+    /// replaced can no longer lift it. With no
+    /// gate up, nothing rises: a held display
+    /// being switched stays visible.
+    private func supersedeDisplayCoverIfCovered() {
+        displayExtractionPending = false
+        guard isDisplayCovered else { return }
+        displayCoverGeneration += 1
+    }
+
+    /// A saved page is held but no body text is,
+    /// while body text is the chosen display:
+    /// extraction from the saved data is part of
+    /// processing, so the gate stays up until it
+    /// finishes — text if a record is made, the
+    /// page itself if none can be (no markers,
+    /// a login screen, a contents page). Nothing
+    /// is fetched.
+    func beginDisplayExtraction(
+        pageURL: URL
+    ) {
+        guard novelTextPriority,
+              let host = novelGateHost,
+              pageURL.host?.lowercased()
+                  == host.lowercased(),
+              let item = NovelStore.shared
+                  .registration(for: itemID),
+              !NovelStore.shared.isContentsURL(
+                  pageURL, for: item)
+        else { return }
+        raiseDisplayCover(extractionPending: true)
+        let generation = displayLoadGeneration
+        let coverGeneration = displayCoverGeneration
+        Task { @MainActor [weak self] in
+            let extracted = await NovelBodyExtractionService
+                .reextractSavedPage(
+                    item: item, pageURL: pageURL)
+            guard let self,
+                  self.displayExtractionPending,
+                  self.displayLoadGeneration
+                      == generation,
+                  self.displayCoverGeneration
+                      == coverGeneration
+            else { return }
+            if extracted,
+               let text = self.groupSavedNovelText(
+                   expectedURL: pageURL) {
+                // The text load takes the gate
+                // over and lifts it when it
+                // finishes; lifting here would
+                // flash the page underneath.
+                self.showNovelText(
+                    text.record, pageURL: text.pageURL,
+                    showImages: NovelStore.shared
+                        .openingTextShowsImages(
+                            for: item))
+            } else {
+                self.endDisplayCover(
+                    generation: coverGeneration)
+            }
+        }
+    }
+
+    /// Nothing displayable is held and fetching
+    /// failed: show the fixed failure content in
+    /// the chosen display method. It is not
+    /// saved and the reading position does not
+    /// move to it.
+    @discardableResult
+    func showFailureContent(pageURL: URL?) -> Bool {
+        guard novelGateHost != nil,
+              allowsSavedPageFallback
+        else { return false }
+        displayLoadGeneration += 1
+        showingFailureContent = true
+        showingNovelText = novelTextPriority
+        pageOrigin = .archive
+        loadedFromArchive = true
+        offlineArchiveMode = true
+        archiveFallback = nil
+        archivePageURL = pageURL
+        allowNextLocalArchiveNavigation = true
+        pendingNetworkCheck = false
+        needsAccessPrompt = false
+        loadFailed = false
+        isLoading = true
+        let html = NovelFailureContent.html(
+            textDisplay: novelTextPriority)
+        if let pageURL {
+            installStorageBridge(for: pageURL)
+        }
+        supersedeDisplayCoverIfCovered()
+        issueLoad(webView.loadHTMLString(
+            html, baseURL: pageURL))
+        return true
     }
 
     /// Installs the localStorage bridge seeded for this page's
@@ -20013,7 +20774,9 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         showImages: Bool
     ) {
         displayLoadGeneration += 1
+        supersedeDisplayCoverIfCovered()
         restoreOnlineAfterArchiveDisplay = false
+        showingFailureContent = false
         showingNovelText = true
         loadedFromArchive = true
         archivePageURL = pageURL
@@ -20026,9 +20789,9 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         allowNextLocalArchiveNavigation = true
         isLoading = true
         loadFailed = false
-        webView.loadHTMLString(
+        issueLoad(webView.loadHTMLString(
             record.displayHTML(showImages: showImages),
-            baseURL: pageURL)
+            baseURL: pageURL))
     }
 
     /// Back from body text to the page itself.
@@ -20095,6 +20858,11 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         await captureStorage()
         guard allowArchive, pageOrigin == .manual,
               !showingNovelText,
+              !showingFailureContent,
+              !(lastFinishedStatusCode.map {
+                  UpdateLinkBrokenJudgement
+                      .isErrorStatus($0)
+              } ?? false),
               !offlineArchiveMode, !loadedFromArchive,
               let pageURL = webView.url,
               pageURL.scheme == "http" || pageURL.scheme == "https",
@@ -20139,6 +20907,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        activeNavigation = navigation
+        awaitingNavigationStart = false
         isLoading = true
         loadFailed = false
         beginNetworkActivity()
@@ -20183,10 +20953,17 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             if isMainFrame,
                let ownerID = savedPageOwnerID(for: targetURL) {
                 decisionHandler(.cancel)
+                let replacementEpoch =
+                    beginPendingReplacement()
+                let coverGeneration = displayCoverGeneration
                 Task { @MainActor [weak self] in
                     guard let self else { return }
+                    self.endPendingReplacement(
+                        epoch: replacementEpoch)
                     if !self.loadSavedPage(
                         url: targetURL, ownerID: ownerID) {
+                        self.endDisplayCover(
+                            generation: coverGeneration)
                         // Catalogued as saved but the body
                         // could not be read: treat it as
                         // not saved, queue it again, and
@@ -20237,18 +21014,31 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                for: targetURL) {
             decisionHandler(.cancel)
             let leaveFirst = pageOrigin == .manual
+            let replacementEpoch =
+                beginPendingReplacement()
+            let coverGeneration = displayCoverGeneration
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                defer {
+                    self.endPendingReplacement(
+                        epoch: replacementEpoch)
+                }
                 if leaveFirst {
                     await self.leaveCurrentPage()
                 }
                 guard self.webView.url == currentURL
-                else { return }
+                else {
+                    self.endDisplayCover(
+                        generation: coverGeneration)
+                    return
+                }
                 self.lastNavigationType = .linkActivated
                 if !self.loadSavedPage(
                     url: targetURL, ownerID: ownerID,
                     restoreOnlineAfterDisplay:
                         !self.offlineArchiveMode) {
+                    self.endDisplayCover(
+                        generation: coverGeneration)
                     self.registerSavedPagePending(
                         url: targetURL, force: true)
                 }
@@ -20263,6 +21053,14 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 return
             }
             self.showingNovelText = false
+            self.showingFailureContent = false
+            if let currentURL = self.webView.url,
+               PageArchiveStore.normalizedPageKey(
+                   currentURL)
+                   != PageArchiveStore
+                       .normalizedPageKey(targetURL) {
+                self.beginDisplayCover()
+            }
             self.lastNetworkURL = targetURL
             self.savedPageFallbackAttempted = false
             // Re-seed for the destination origin so
@@ -20283,6 +21081,14 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 self.loadManualGated(request)
                 return
             }
+            // The allowed navigation supersedes
+            // whatever was loading; clearing the
+            // active navigation lets its own
+            // failure before it starts be handled
+            // instead of mistaken for the old
+            // load's.
+            self.activeNavigation = nil
+            self.awaitingNavigationStart = true
             decisionHandler(.allow)
         }
         // Moving to another page leaves the current one:
@@ -20321,6 +21127,18 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        // A superseded load finishing late must
+        // not save over, decide the display of,
+        // or lift the gate of the load that
+        // replaced it.
+        if let activeNavigation,
+           navigation !== activeNavigation {
+            return
+        }
+        activeNavigation = nil
+        awaitingNavigationStart = false
+        let coverGeneration = displayCoverGeneration
+        let loadGeneration = displayLoadGeneration
         endManualGate()
         endNetworkActivity()
         isLoading = false
@@ -20364,6 +21182,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         let statusCode = mainFrameStatusCode
         mainFrameStatusCode = nil
         lastFinishedURL = targetURL
+        lastFinishedStatusCode = statusCode
         let origin = pageOrigin
         // Save before reporting the check as done: checking pages are
         // discarded right after onChecked, so the archive must be in
@@ -20373,15 +21192,143 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         // as a failed check instead of a fresh one.
         let suppressSave = suppressNextArchiveSave
         suppressNextArchiveSave = false
+        // An error status (400 or more) is not a
+        // page of the work: it is never saved,
+        // recorded or shown as itself, whatever
+        // entrance fetched it (open, move,
+        // contents, link, back / forward, explicit
+        // reload). The error judgement comes
+        // before the login judgement, as in the
+        // unified check: a login screen answered
+        // with 200 still shows for signing in,
+        // while a 401 / 403 error response is an
+        // error here too (its broken-link mark
+        // still stays, per the shared judgement).
+        // Displayable saved content is put back
+        // instead of being replaced; with nothing
+        // held, the fixed failure content shows in
+        // the chosen display method. Decided here,
+        // before the asynchronous save below, so
+        // the error page is never scanned for
+        // links or recorded as the reading place.
+        var errorDisplayHandled = false
+        if !wasArchive, novelGateHost != nil,
+           let statusCode,
+           UpdateLinkBrokenJudgement
+               .isErrorStatus(statusCode) {
+            savedPageFallbackAttempted = false
+            errorDisplayHandled =
+                showSavedPageAfterNetworkFailure(
+                    errorCode: statusCode,
+                    message: nil)
+                || showFailureContent(
+                    pageURL: targetURL)
+        }
         Task { @MainActor in
-            var saved = true
-            if !wasArchive && !suppressSave {
-                saved = await saveArchiveIfNeeded(
-                    pageURL: targetURL, statusCode: statusCode,
-                    origin: origin)
+            var outcome = CheckSaveOutcome.kept
+            if !wasArchive {
+                if suppressSave {
+                    // A check reload that must not save
+                    // still answers for the response:
+                    // an error status and a login
+                    // screen are judged, nothing is
+                    // written.
+                    if let statusCode,
+                       UpdateLinkBrokenJudgement
+                           .isErrorStatus(statusCode) {
+                        outcome = .errorStatus(statusCode)
+                    } else if origin == .autoCheck,
+                              let targetURL {
+                        let assessment =
+                            LoginPageDetector.assess(
+                                url: targetURL,
+                                html: await currentHTML())
+                        LoginPageDetector
+                            .recordDiagnostic(
+                                url: targetURL,
+                                assessment: assessment,
+                                entrance:
+                                    PageArchiveStore
+                                    .SaveOrigin
+                                    .autoUpdate.rawValue)
+                        if assessment
+                            .isLikelyLoginPage {
+                            outcome = .loginPage
+                        }
+                    }
+                } else {
+                    outcome = await saveArchiveIfNeeded(
+                        pageURL: targetURL,
+                        statusCode: statusCode,
+                        origin: origin)
+                }
+            }
+            // Processing includes the save and the
+            // text extraction inside it. Only now
+            // is the display method decided: body
+            // text when it is chosen and a record
+            // was made, the page itself otherwise
+            // (extraction found no body, a login
+            // screen, a contents page, an external
+            // page). The gate lifts after that, so
+            // the method that was not chosen never
+            // shows. A held page shown from storage
+            // (wasArchive) was already decided when
+            // it was shown.
+            if !wasArchive {
+                if errorDisplayHandled {
+                    // The saved copy or the fixed
+                    // failure content is already on
+                    // screen and the gate was decided
+                    // with it; nothing here replaces
+                    // it or lifts a gate extraction
+                    // is still holding.
+                } else if self.novelTextPriority,
+                   outcome == .kept,
+                   self.displayCoverGeneration
+                       == coverGeneration,
+                   self.displayLoadGeneration
+                       == loadGeneration,
+                   let targetURL,
+                   let text = self.groupSavedNovelText(
+                       expectedURL: targetURL),
+                   let item = NovelStore.shared
+                       .registration(for: self.itemID),
+                   !NovelStore.shared.isContentsURL(
+                       targetURL, for: item) {
+                    // The text load takes the gate
+                    // over and lifts it when it
+                    // finishes.
+                    self.showNovelText(
+                        text.record,
+                        pageURL: text.pageURL,
+                        showImages: NovelStore.shared
+                            .openingTextShowsImages(
+                                for: item))
+                } else {
+                    self.endDisplayCover(
+                        generation: coverGeneration)
+                }
+            } else if !self.displayExtractionPending {
+                self.endDisplayCover(
+                    generation: coverGeneration)
+            }
+            if !wasArchive, outcome == .kept,
+               self.novelGateHost != nil {
+                // The display acquisition fetched,
+                // saved and extracted this page:
+                // that confirms the site, and a
+                // display entrance right after it
+                // must not fetch the same episode
+                // again as an update check.
+                NovelStore.shared
+                    .noteDisplayAcquisition(
+                        itemID: self.itemID)
+                self.onChecked(
+                    self.itemID, Date(), .fresh)
             }
             if shouldCheck {
-                if saved {
+                if outcome == .kept {
                     let kind: CheckFetchKind
                     if let targetURL {
                         kind = await CheckValidatorStore.check(itemID: itemID, url: targetURL)
@@ -20390,25 +21337,59 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                     }
                     onChecked(itemID, Date(), kind)
                 } else {
+                    // The broken-link mark follows the
+                    // update's own response: a "no
+                    // such page" answer sets it, a
+                    // page that came back but could
+                    // not be kept clears it, and a
+                    // login screen leaves it.
+                    let broken: Bool?
+                    switch outcome {
+                    case .kept:
+                        broken = false
+                    case .loginPage:
+                        broken = nil
+                    case .errorStatus(let statusCode):
+                        broken = UpdateLinkBrokenJudgement
+                            .isBroken(
+                                statusCode: statusCode)
+                    case .saveFailed:
+                        broken = false
+                    }
+                    checkLinkBrokenHandler?(
+                        itemID, broken)
                     onCheckEnded(itemID)
                 }
             }
         }
     }
 
-    /// Saves the shown page and reports whether it was
-    /// kept. An automatic check that fetched a login
-    /// screen keeps the previous body instead; a page the
-    /// user opened themselves is saved as before, login
-    /// screen included.
+    /// How keeping a loaded page ended, for the
+    /// update check's result and broken-link mark.
+    private enum CheckSaveOutcome: Equatable {
+        case kept
+        case loginPage
+        case errorStatus(Int)
+        case saveFailed
+    }
+
+    /// Saves the shown page and reports how keeping
+    /// it ended. An automatic check that fetched a
+    /// login screen keeps the previous body
+    /// instead; a page the user opened themselves
+    /// is saved as before, login screen included.
     private func saveArchiveIfNeeded(
         pageURL: URL?, statusCode: Int?, origin: PageOrigin
-    ) async -> Bool {
-        guard allowArchive else { return true }
+    ) async -> CheckSaveOutcome {
+        guard allowArchive else { return .kept }
         guard let pageURL,
               pageURL.scheme == "http" || pageURL.scheme == "https"
-        else { return false }
-        if let statusCode, statusCode >= 400 { return false }
+        else { return .saveFailed }
+        if let statusCode,
+           UpdateLinkBrokenJudgement
+               .isErrorStatus(statusCode) {
+            return .errorStatus(statusCode)
+        }
         if origin == .autoCheck {
             let html = await currentHTML()
             let assessment = LoginPageDetector.assess(
@@ -20417,7 +21398,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 url: pageURL, assessment: assessment,
                 entrance: PageArchiveStore.SaveOrigin.autoUpdate.rawValue)
             if assessment.isLikelyLoginPage {
-                return false
+                return .loginPage
             }
         }
         let before = SavedPageSaveVerifier.snapshot(
@@ -20429,15 +21410,16 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             webView: webView, itemID: itemID,
             registeredURL: url, pageURL: pageURL,
             statusCode: statusCode, origin: saveOrigin)
-        guard saverSucceeded else { return false }
+        guard saverSucceeded else { return .saveFailed }
         let saved = SavedPageSaveVerifier.didSave(
             itemID: itemID, registeredURL: url,
             pageURL: pageURL, before: before)
         if saved {
             SavedPagePendingStore.remove(
                 siteID: itemID, url: pageURL)
+            return .kept
         }
-        return saved
+        return .saveFailed
     }
 
     private func currentHTML() async -> String? {
@@ -20477,7 +21459,9 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         loadFailed = false
         needsAccessPrompt = false
         installStorageBridge(for: saved.pageURL)
-        webView.loadHTMLString(html, baseURL: saved.pageURL)
+        supersedeDisplayCoverIfCovered()
+        issueLoad(webView.loadHTMLString(
+            html, baseURL: saved.pageURL))
         return true
     }
 
@@ -20493,7 +21477,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// the caller decides whether to fetch.
     @discardableResult
     func showSavedPageIfHeld(
-        url: URL, preferNovelText: Bool = false
+        url: URL, preferNovelText: Bool? = nil
     ) -> Bool {
         guard savedPageOwnerID(for: url) != nil
         else { return false }
@@ -20531,6 +21515,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         installStorageBridge(for: url)
         var request = URLRequest(url: url)
         request.cachePolicy = .useProtocolCachePolicy
+        beginDisplayCover()
         loadManualGated(request)
     }
 
@@ -20541,9 +21526,15 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     func loadSavedPage(
         url: URL, ownerID: UUID? = nil,
         restoreOnlineAfterDisplay: Bool = false,
-        preferNovelText: Bool = false
+        preferNovelText: Bool? = nil
     ) -> Bool {
         endNetworkActivity()
+        // Every entrance shows the chosen display
+        // method unless a caller names one: a
+        // tapped link, back / forward and a new
+        // window all read the session priority.
+        let preferNovelText = preferNovelText
+            ?? novelTextPriority
         // Body-text display carries across episode
         // moves: when the caller is in text
         // display and a record is held, show the
@@ -20574,10 +21565,18 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 restoreOnlineAfterDisplay:
                     restoreOnlineAfterDisplay)
         }
-        return showSavedArchive(
+        let shown = showSavedArchive(
             saved,
             restoreOnlineAfterDisplay:
                 restoreOnlineAfterDisplay)
+        if shown, preferNovelText {
+            // No text record is held: extraction
+            // from the saved data decides, under
+            // the gate, before anything shows.
+            beginDisplayExtraction(
+                pageURL: saved.pageURL)
+        }
+        return shown
     }
 
     /// Shows a held body-text record as the saved
@@ -20589,6 +21588,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         restoreOnlineAfterDisplay: Bool
     ) -> Bool {
         displayLoadGeneration += 1
+        supersedeDisplayCoverIfCovered()
+        savedPageFallbackAttempted = false
         let generation = displayLoadGeneration
         restoreOnlineAfterArchiveDisplay =
             restoreOnlineAfterDisplay
@@ -20603,6 +21604,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         needsAccessPrompt = false
         loadFailed = false
         isLoading = true
+        showingFailureContent = false
         showingNovelText = true
         let showImages = NovelStore.shared
             .registration(for: itemID).map {
@@ -20614,10 +21616,10 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                   self.displayLoadGeneration
                     == generation else { return }
             self.installStorageBridge(for: url)
-            self.webView.loadHTMLString(
+            self.issueLoad(self.webView.loadHTMLString(
                 record.displayHTML(
                     showImages: showImages),
-                baseURL: url)
+                baseURL: url))
         }
         return true
     }
@@ -20637,9 +21639,12 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     ) -> Bool {
         endNetworkActivity()
         displayLoadGeneration += 1
+        supersedeDisplayCoverIfCovered()
+        savedPageFallbackAttempted = false
         let generation = displayLoadGeneration
         restoreOnlineAfterArchiveDisplay =
             restoreOnlineAfterDisplay
+        showingFailureContent = false
         showingNovelText = false
         pageOrigin = .archive
         loadedFromArchive = true
@@ -20658,7 +21663,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                   self.displayLoadGeneration
                     == generation else { return }
             self.installStorageBridge(for: saved.pageURL)
-            self.webView.load(saved.data, mimeType: "application/x-webarchive", characterEncodingName: "utf-8", baseURL: saved.pageURL)
+            self.issueLoad(self.webView.load(saved.data, mimeType: "application/x-webarchive", characterEncodingName: "utf-8", baseURL: saved.pageURL))
         }
         return true
     }
@@ -20667,10 +21672,24 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// reasons is replaced by its saved copy instead of asking
     /// whether to access the server that just proved unreachable.
     /// A pending update check still ends as a failure.
-    private func showSavedPageAfterNetworkFailure(errorCode: Int) -> Bool {
-        guard allowsSavedPageFallback, allowArchive, !loadedFromArchive,
+    private func showSavedPageAfterNetworkFailure(
+        errorCode: Int,
+        message: String? =
+            "通信できなかったため保存ページを表示しています"
+    ) -> Bool {
+        // A held saved page is also the recovery
+        // when its own display load was stopped:
+        // it is shown again once, and the
+        // attempted flag keeps a second stop from
+        // looping back here instead of reaching
+        // the fixed failure content.
+        let targetURL = loadedFromArchive
+            ? (archivePageURL ?? lastNetworkURL
+                ?? webView.url ?? url)
+            : (lastNetworkURL ?? webView.url ?? url)
+        guard allowsSavedPageFallback, allowArchive,
               !savedPageFallbackAttempted,
-              let targetURL = lastNetworkURL ?? webView.url ?? url
+              let targetURL
         else {
             return false
         }
@@ -20678,6 +21697,48 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         // display stays offline, whatever display
         // switch came before it.
         restoreOnlineAfterArchiveDisplay = false
+        // The chosen display method decides what
+        // can be shown: with body text chosen, a
+        // held text record shows even when the
+        // page data is also held.
+        if novelTextPriority,
+           let novelText = groupSavedNovelText(
+               expectedURL: targetURL) {
+            savedPageFallbackAttempted = true
+            suppressNextArchiveSave = false
+            mainFrameStatusCode = nil
+            pageOrigin = .archive
+            loadedFromArchive = true
+            offlineArchiveMode = true
+            archiveFallback = nil
+            archivePageURL = novelText.pageURL
+            archiveFallbackAttempted = false
+            allowNextLocalArchiveNavigation = true
+            needsAccessPrompt = false
+            loadFailed = false
+            isLoading = true
+            showingFailureContent = false
+            showingNovelText = true
+            if pendingNetworkCheck {
+                pendingNetworkCheck = false
+                onCheckEnded(itemID)
+            }
+            if let message {
+                showTransientMessage(message)
+            }
+            let showImages = NovelStore.shared
+                .registration(for: itemID).map {
+                    NovelStore.shared
+                        .openingTextShowsImages(for: $0)
+                } ?? true
+            installStorageBridge(for: novelText.pageURL)
+            supersedeDisplayCoverIfCovered()
+            issueLoad(webView.loadHTMLString(
+                novelText.record.displayHTML(
+                    showImages: showImages),
+                baseURL: novelText.pageURL))
+            return true
+        }
         guard let saved = groupSavedPage(
             expectedURL: targetURL) else {
             // Text-only saved page: the extracted
@@ -20699,25 +21760,29 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             needsAccessPrompt = false
             loadFailed = false
             isLoading = true
+            showingFailureContent = false
             showingNovelText = true
             if pendingNetworkCheck {
                 pendingNetworkCheck = false
                 onCheckEnded(itemID)
             }
-            showTransientMessage(
-                "通信できなかったため保存ページを表示しています")
+            if let message {
+                showTransientMessage(message)
+            }
             let showImages = NovelStore.shared
                 .registration(for: itemID).map {
                     NovelStore.shared
                         .openingTextShowsImages(for: $0)
                 } ?? true
             installStorageBridge(for: novelText.pageURL)
-            webView.loadHTMLString(
+            supersedeDisplayCoverIfCovered()
+            issueLoad(webView.loadHTMLString(
                 novelText.record.displayHTML(
                     showImages: showImages),
-                baseURL: novelText.pageURL)
+                baseURL: novelText.pageURL))
             return true
         }
+        showingFailureContent = false
         showingNovelText = false
         savedPageFallbackAttempted = true
         suppressNextArchiveSave = false
@@ -20740,15 +21805,33 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             "通信失敗から保存ページへ切替 host=" + (saved.pageURL.host ?? "-")
                 + " error=" + String(errorCode)
         )
-        showTransientMessage(
-            "通信できなかったため保存ページを表示しています")
+        if let message {
+            showTransientMessage(message)
+        }
         installStorageBridge(for: saved.pageURL)
-        webView.load(saved.data, mimeType: "application/x-webarchive", characterEncodingName: "utf-8", baseURL: saved.pageURL)
+        supersedeDisplayCoverIfCovered()
+        issueLoad(webView.load(saved.data, mimeType: "application/x-webarchive", characterEncodingName: "utf-8", baseURL: saved.pageURL))
+        if novelTextPriority {
+            beginDisplayExtraction(
+                pageURL: saved.pageURL)
+        }
+        // Without extraction, the archive load
+        // finishing lifts the gate it took over;
+        // with extraction, the extraction does.
         return true
     }
 
-    func loadFromNetwork(saveArchive: Bool = true) {
-        guard let targetURL = webView.url ?? url else { return }
+    /// `targetURL` names the address to load when it
+    /// is not the one this page already shows: a
+    /// checking-only page checking the address an open
+    /// novel page is showing, without touching that
+    /// page. Nil loads the shown (or registered)
+    /// address, as before.
+    func loadFromNetwork(
+        saveArchive: Bool = true, targetURL: URL? = nil
+    ) {
+        guard let targetURL = targetURL ?? webView.url ?? url
+        else { return }
         // A checking-only page, and a check reload of an
         // open page, are automatic fetches; a reload the
         // user asked for on the shown page is theirs.
@@ -20765,6 +21848,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         offlineArchiveMode = false
         restoreOnlineAfterArchiveDisplay = false
         displayLoadGeneration += 1
+        supersedeDisplayCoverIfCovered()
         let generation = displayLoadGeneration
         showingNovelText = false
         archiveFallback = nil
@@ -20772,7 +21856,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         archiveFallbackAttempted = false
         allowNextLocalArchiveNavigation = false
         mainFrameStatusCode = nil
-        pendingNetworkCheck = true
+        pendingNetworkCheck = novelGateHost == nil
         captureCurrentStorage { [weak self] in
             guard let self,
                   self.displayLoadGeneration
@@ -20780,6 +21864,9 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             self.installStorageBridge(for: targetURL)
             var request = URLRequest(url: targetURL)
             request.cachePolicy = .reloadRevalidatingCacheData
+            if self.allowsSavedPageFallback {
+                self.beginDisplayCover()
+            }
             self.loadManualGated(request)
         }
     }
@@ -20813,35 +21900,68 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         ].contains(code)
     }
 
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        // A cancelled navigation was superseded by a newer load; it
-        // must not end the current check.
-        if (error as NSError).code == NSURLErrorCancelled {
-            // Unless nothing replaced it (stopped by hand):
-            // then the communication really is over.
-            if !webView.isLoading { endNetworkActivity() }
-            return
-        }
+    /// Stops the load on screen by hand (the
+    /// list's stop for a check reloading this
+    /// page). A load still waiting for its
+    /// domain slot, a storage capture or a text
+    /// extraction is invalidated too, so nothing
+    /// issues over the display the stop decides.
+    func cancelDisplayLoad() {
+        manualLoadGeneration += 1
+        displayLoadGeneration += 1
+        invalidatePendingReplacements()
+        webView.stopLoading()
+        finishInterruptedDisplayLoad(
+            recoverDisplay: isDisplayCovered)
+    }
+
+    /// The terminal handling for a load that
+    /// ended without finishing: stopped by
+    /// hand, cancelled with nothing replacing
+    /// it, or the web content process dying.
+    /// Processing is over, so the gate always
+    /// lifts: a held saved copy shows when
+    /// there is one, otherwise the fixed
+    /// failure content, exactly as a 400-or-more
+    /// error is handled. A displayable page
+    /// already on screen with no gate up simply
+    /// stays, unless the process death took it
+    /// away (`recoverDisplay`).
+    private func finishInterruptedDisplayLoad(
+        recoverDisplay: Bool
+    ) {
+        let wasProcessing = isLoading
+            || isDisplayCovered
+            || pendingNetworkCheck
+            || activeNavigation != nil
+        activeNavigation = nil
+        awaitingNavigationStart = false
         endManualGate()
         endNetworkActivity()
-        let nsError = error as NSError
-        PageDiagnostic.record("表示失敗 error=" + nsError.domain + " " + String(nsError.code) + " 保存ページ読み込み中=" + String(loadedFromArchive))
-        if Self.isConnectivityError(nsError.code),
-           showSavedPageAfterNetworkFailure(errorCode: nsError.code) {
-            return
-        }
-        registerPendingAfterFailure(code: nsError.code)
         suppressNextArchiveSave = false
+        autoCheckReloadInFlight = false
+        mainFrameStatusCode = nil
         isLoading = false
-        loadFailed = true
-        if loadedFromArchive {
-            loadedFromArchive = false
-            offlineArchiveMode = false
-            restoreOnlineAfterArchiveDisplay = false
-            archiveFallback = nil
-            archivePageURL = nil
-            allowNextLocalArchiveNavigation = false
-            needsAccessPrompt = true
+        guard wasProcessing else { return }
+        if recoverDisplay || isDisplayCovered {
+            if showSavedPageAfterNetworkFailure(
+                errorCode: NSURLErrorCancelled,
+                message: nil)
+                || showFailureContent(
+                    pageURL: lastNetworkURL
+                        ?? archivePageURL
+                        ?? webView.url) {
+                // The saved copy or the fixed
+                // failure content took the gate
+                // over and lifts it when it
+                // finishes loading.
+            } else {
+                endDisplayCover()
+                loadFailed = true
+            }
+        } else if lastFinishedURL == nil,
+                  !showingNovelText {
+            loadFailed = true
         }
         if pendingNetworkCheck {
             pendingNetworkCheck = false
@@ -20849,29 +21969,118 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         }
     }
 
+    func webViewWebContentProcessDidTerminate(
+        _ webView: WKWebView
+    ) {
+        // No finish or failure callback follows
+        // a process death, so without this the
+        // gate and the loading state would stay
+        // up for good.
+        manualLoadGeneration += 1
+        displayLoadGeneration += 1
+        invalidatePendingReplacements()
+        finishInterruptedDisplayLoad(
+            recoverDisplay: true)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        handleNavigationFailure(
+            navigation, error: error,
+            provisional: false)
+    }
+
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        let code = (error as NSError).code
-        if code == NSURLErrorCancelled {
-            if !webView.isLoading { endNetworkActivity() }
+        handleNavigationFailure(
+            navigation, error: error,
+            provisional: true)
+    }
+
+    /// The one failure path for both navigation
+    /// failure callbacks, which used to carry
+    /// near-identical copies. A cancellation is
+    /// told apart by what replaced it: a newer
+    /// navigation, a load still in progress, or
+    /// a replacement still pending (a domain
+    /// slot wait, a saved-page display) means
+    /// this navigation was superseded and the
+    /// current processing continues; none of
+    /// those means it was stopped with nothing
+    /// replacing it, and the display is decided
+    /// here so the gate cannot stay up.
+    private func handleNavigationFailure(
+        _ navigation: WKNavigation?,
+        error: Error, provisional: Bool
+    ) {
+        let nsError = error as NSError
+        let code = nsError.code
+        if let activeNavigation,
+           let navigation,
+           navigation !== activeNavigation {
             return
         }
+        if code == NSURLErrorCancelled {
+            if pendingReplacementLoadCount > 0
+                || webView.isLoading
+                || navigation == nil
+                || (activeNavigation == nil
+                    && !awaitingNavigationStart) {
+                // Superseded, replaced by a
+                // pending load, or a navigation
+                // this page cancelled by policy
+                // (it never started, so it is not
+                // the active navigation): the
+                // replacement decides the display.
+                if !webView.isLoading,
+                   pendingReplacementLoadCount == 0,
+                   activeNavigation == nil {
+                    endNetworkActivity()
+                }
+                return
+            }
+            finishInterruptedDisplayLoad(
+                recoverDisplay: isDisplayCovered)
+            return
+        }
+        activeNavigation = nil
+        awaitingNavigationStart = false
         endManualGate()
         endNetworkActivity()
-        PageDiagnostic.record("読み込み失敗 error=" + (error as NSError).domain + " " + String(code) + " 保存ページ読み込み中=" + String(loadedFromArchive))
-        // A saved page that cannot load because there is no usable
-        // network is shown from its main-resource HTML instead of
-        // asking for access the user already declined by timing.
-        if loadedFromArchive, Self.isConnectivityError(code),
+        PageDiagnostic.record(
+            (provisional ? "読み込み失敗" : "表示失敗")
+                + " error=" + nsError.domain + " "
+                + String(code) + " 保存ページ読み込み中="
+                + String(loadedFromArchive))
+        // A saved page that cannot load because
+        // there is no usable network is shown
+        // from its main-resource HTML instead of
+        // asking for access the user already
+        // declined by timing.
+        if provisional, loadedFromArchive,
+           Self.isConnectivityError(code),
            showArchiveHTMLFallback() {
             return
         }
         if Self.isConnectivityError(code),
-           showSavedPageAfterNetworkFailure(errorCode: code) {
+           showSavedPageAfterNetworkFailure(
+               errorCode: code) {
             return
         }
         registerPendingAfterFailure(code: code)
         suppressNextArchiveSave = false
         isLoading = false
+        if isDisplayCovered,
+           showFailureContent(
+               pageURL: lastNetworkURL ?? webView.url) {
+            if pendingNetworkCheck {
+                pendingNetworkCheck = false
+                onCheckEnded(itemID)
+            }
+            return
+        }
+        // No gate, or the fixed failure content
+        // could not show: the gate lifts either
+        // way instead of covering a dead load.
+        endDisplayCover()
         loadFailed = true
         if loadedFromArchive {
             loadedFromArchive = false
@@ -20880,12 +22089,16 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             archiveFallback = nil
             archivePageURL = nil
             allowNextLocalArchiveNavigation = false
+            if !provisional {
+                needsAccessPrompt = true
+            }
         }
         if pendingNetworkCheck {
             pendingNetworkCheck = false
             onCheckEnded(itemID)
         }
-        if timing == .cache || timing == .wifiOnly {
+        if provisional,
+           timing == .cache || timing == .wifiOnly {
             needsAccessPrompt = true
         }
     }
@@ -20951,6 +22164,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 var request = URLRequest(url: url)
                 request.cachePolicy =
                     .useProtocolCachePolicy
+                self.beginDisplayCover()
                 self.loadManualGated(request)
             }
         }
@@ -21060,6 +22274,18 @@ struct SequenceTaskView: View {
     }
 }
 
+/// How a site-update request from a screen ended:
+/// started, not started because an update is already
+/// running, or waiting for the mobile-data
+/// confirmation, which the requesting screen shows
+/// on itself (an alert from the list underneath a
+/// shown site would not appear over it).
+enum SiteUpdateRequestOutcome: Equatable {
+    case started
+    case alreadyUpdating
+    case needsAccessConfirmation
+}
+
 struct BrowserView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -21088,11 +22314,36 @@ struct BrowserView: View {
         _ in ("all", [])
     }
     var onCardChanged: () -> Void = {}
+    /// The latest site-update result line, shared
+    /// with the list's bottom notice: an update
+    /// started from the novel screen reports at the
+    /// bottom of the novel screen in the same words.
+    var updateResultText: String? = nil
+    /// このサイトを更新 / 一覧のサイトを全部更新 on
+    /// the novel screen, run by the list's owner so
+    /// they share the list's update entrances and
+    /// state. The confirmations are shown here.
+    var requestSiteUpdate:
+        (LinkItem) -> SiteUpdateRequestOutcome = {
+            _ in .started
+        }
+    var confirmSiteUpdate: (LinkItem) -> Void = {
+        _ in
+    }
+    var requestAllSitesUpdate:
+        () -> SiteUpdateRequestOutcome = { .started }
+    var confirmAllSitesUpdate: (Bool) -> Void = {
+        _ in
+    }
     @State private var editingItem: LinkItem?
     @State private var showingReloadAccessPrompt = false
+    @State private var showingSiteUpdateAccessPrompt =
+        false
+    @State private var showingAllSitesUpdateAccessPrompt =
+        false
     @State private var showingSiteTitle = false
-    /// A linked page handed over from the title
-    /// tap to the new-registration screen.
+    /// The shown page handed over from the title
+    /// popup to the new-registration screen.
     @State private var registeringPage:
         RegisteringPage?
 
@@ -21127,6 +22378,11 @@ struct BrowserView: View {
                 isOnline: session.isOnline,
                 isWiFi: session.isWiFi)
         }
+        novelController.displayCheckRequest = {
+            item in
+            session.requestDisplayUpdateCheck(
+                item, timing: effectiveTiming(item))
+        }
         if novelStore.isNovel(currentItem) {
             let page = session.page(for: currentItem, timing: effectiveTiming(currentItem), globalPageZoom: globalPageZoom, onChecked: onChecked)
             novelController.start(item: currentItem, page: page)
@@ -21154,10 +22410,36 @@ struct BrowserView: View {
                     }
                     LoadingIndicator(page: page)
                         .id(currentItem.id)
+                    DisplayCoverView(page: page)
+                        .id(currentItem.id)
                     SavedPageFallbackBanner(page: page)
                         .id(currentItem.id)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(alignment: .bottom) {
+                    // One line at the bottom of the
+                    // novel screen, above the novel
+                    // bar, in the same capsule as the
+                    // list's update result. Only the
+                    // novel screen carries it; a plain
+                    // site screen is unchanged.
+                    if isNovel, let updateResultText {
+                        Text(updateResultText)
+                            .font(
+                                .caption
+                                    .weight(.semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(
+                                .regularMaterial,
+                                in: Capsule())
+                            .shadow(radius: 6)
+                            .padding(.horizontal, 12)
+                            .padding(.bottom, 8)
+                    }
+                }
                 if isNovel && novelStore.settings.barPosition != "top" {
                     NovelBarView(
                         controller: novelController)
@@ -21165,6 +22447,11 @@ struct BrowserView: View {
             }
             .onAppear {
                 startNovelControllerIfNeeded()
+                if novelStore.isNovel(currentItem) {
+                    session.requestDisplayUpdateCheck(
+                        currentItem,
+                        timing: effectiveTiming(currentItem))
+                }
             }
             .onChange(of: currentItem.id) { _, _ in
                 // Never leave the previous site's title popup
@@ -21180,6 +22467,15 @@ struct BrowserView: View {
             .onChange(of: scenePhase) { _, phase in
                 if phase != .active {
                     novelController.handleInterruption()
+                } else if novelStore.isNovel(currentItem) {
+                    // Coming back to the app is a
+                    // display entrance like any
+                    // other: the one unified check,
+                    // judged inside it, behind the
+                    // shown page.
+                    session.requestDisplayUpdateCheck(
+                        currentItem,
+                        timing: effectiveTiming(currentItem))
                 }
             }
             .onDisappear {
@@ -21284,6 +22580,21 @@ struct BrowserView: View {
                             onExitSequence()
                             session.close(currentItem.id)
                             dismiss()
+                        },
+                        onUpdateThisSite: {
+                            if requestSiteUpdate(
+                                currentItem)
+                                == .needsAccessConfirmation {
+                                showingSiteUpdateAccessPrompt =
+                                    true
+                            }
+                        },
+                        onUpdateAllSites: {
+                            if requestAllSitesUpdate()
+                                == .needsAccessConfirmation {
+                                showingAllSitesUpdateAccessPrompt =
+                                    true
+                            }
                         })
                     .equatable()
                 }
@@ -21302,6 +22613,37 @@ struct BrowserView: View {
                 Button("アクセスする") { page.loadFromNetwork() }
             } message: {
                 Text("Wi-Fi時のみ確認する設定です。モバイル通信で最新確認しますか？")
+            }
+            // The same mobile-data confirmations as
+            // the list's, shown on this screen: the
+            // list's own alerts sit underneath the
+            // shown site and would not appear.
+            .alert(
+                "アクセスしますか？",
+                isPresented:
+                    $showingSiteUpdateAccessPrompt
+            ) {
+                Button("やめる", role: .cancel) {}
+                Button("アクセスする") {
+                    confirmSiteUpdate(currentItem)
+                }
+            } message: {
+                Text("Wi-Fi時のみ確認する設定です。モバイル通信で最新確認しますか？")
+            }
+            .alert(
+                "アクセスしますか？",
+                isPresented:
+                    $showingAllSitesUpdateAccessPrompt
+            ) {
+                Button("やめる", role: .cancel) {}
+                Button("Wi-Fi対象を除いて更新") {
+                    confirmAllSitesUpdate(false)
+                }
+                Button("すべてアクセスする") {
+                    confirmAllSitesUpdate(true)
+                }
+            } message: {
+                Text("Wi-Fi時のみ確認するサイトがあります。モバイル通信でどうしますか？")
             }
             .sheet(item: $editingItem) { item in
                 let groupInfo = editGroupInfo(item)
@@ -21329,22 +22671,20 @@ struct BrowserView: View {
     }
 }
 
-/// A linked page to register as a new site,
-/// handed over from the title tap.
+/// The shown page to register as a new site,
+/// handed over from the title popup.
 struct RegisteringPage: Identifiable {
     let url: URL
     let title: String
     var id: String { url.absoluteString }
 }
 
-/// The title in the toolbar. This small view
-/// observes the novel controller so the tap can
-/// tell another linked page from this novel's
-/// own page; BrowserView itself does not
-/// observe it. On another page the tap hands
-/// the page to the new-registration screen;
-/// otherwise it opens the title popup as
-/// before.
+/// The title in the toolbar. Tapping it always
+/// opens the title popup, whatever page is
+/// shown; registering the shown page is one of
+/// the popup's buttons. This small view holds
+/// the novel controller for the popup;
+/// BrowserView itself does not observe it.
 private struct BrowserTitleButton: View {
     let item: LinkItem
     let isNovel: Bool
@@ -21356,16 +22696,7 @@ private struct BrowserTitleButton: View {
 
     var body: some View {
         Button {
-            if isNovel,
-               controller.isShowingAnotherPage,
-               let url = controller.currentPageURL {
-                onRegisterPage(RegisteringPage(
-                    url: url,
-                    title: controller
-                        .currentPageTitle))
-            } else {
-                showingSiteTitle = true
-            }
+            showingSiteTitle = true
         } label: {
             Text(item.title)
                 .font(.headline)
@@ -21382,7 +22713,8 @@ private struct BrowserTitleButton: View {
                 isNovel: isNovel,
                 controller: controller,
                 isPresented: $showingSiteTitle,
-                onUpdateItem: onUpdateItem)
+                onUpdateItem: onUpdateItem,
+                onRegisterPage: onRegisterPage)
         }
     }
 }
@@ -21397,6 +22729,7 @@ private struct BrowserSiteTitleView: View {
     @ObservedObject var controller: NovelBrowserController
     @Binding var isPresented: Bool
     let onUpdateItem: (LinkItem) -> Void
+    let onRegisterPage: (RegisteringPage) -> Void
     @State private var showingBasePageConfirm = false
     @State private var contentsRegistrationMessage: String?
     @State private var showingLinkJudgement = false
@@ -21417,6 +22750,19 @@ private struct BrowserSiteTitleView: View {
             }
             .frame(maxHeight: 180)
             if isNovel, let pageURL = controller.currentPageURL {
+                // Always offered, with no judgement
+                // of whether the page is already
+                // registered or which kind of page
+                // it is: the owner picks it only
+                // when registering this page as a
+                // new site.
+                Button("このページを登録") {
+                    isPresented = false
+                    onRegisterPage(RegisteringPage(
+                        url: pageURL,
+                        title: controller
+                            .currentPageTitle))
+                }
                 Button("このページを基準ページとする") {
                     showingBasePageConfirm = true
                 }
@@ -21525,6 +22871,15 @@ private struct BrowserSiteMenuView: View, Equatable {
     let onZoomChanged: (UUID, Double?) -> Void
     let onEdit: () -> Void
     let onClose: () -> Void
+    /// Novel screen only: このサイトを更新 (the
+    /// list's individual update) and
+    /// 一覧のサイトを全部更新 (the list's bulk
+    /// update), started without leaving the novel.
+    /// HTML再取得 below stays separate: it re-fetches
+    /// only the page being read, with no
+    /// unified update check and no prefetch.
+    var onUpdateThisSite: () -> Void = {}
+    var onUpdateAllSites: () -> Void = {}
     @State private var showingNovelTextSample = false
     @State private var showingHTMLDeleteConfirm = false
 
@@ -21615,6 +22970,22 @@ private struct BrowserSiteMenuView: View, Equatable {
                 }
                 if isNovel {
                     Divider()
+                    Button {
+                        onUpdateThisSite()
+                    } label: {
+                        Label(
+                            "このサイトを更新",
+                            systemImage:
+                                "arrow.clockwise")
+                    }
+                    Button {
+                        onUpdateAllSites()
+                    } label: {
+                        Label(
+                            "一覧のサイトを全部更新",
+                            systemImage:
+                                "arrow.triangle.2.circlepath")
+                    }
                     if let record = controller.currentNovelText {
                         Button {
                             UIPasteboard.general.string =
@@ -21692,6 +23063,14 @@ private struct BrowserSiteMenuView: View, Equatable {
                                             .isTextDisplay {
                                             controller
                                                 .showHeldTextAfterMenuAction()
+                                        } else {
+                                            // An explicit
+                                            // re-fetch may
+                                            // replace what
+                                            // is shown.
+                                            _ = page
+                                                .showPageDisplay(
+                                                    pageURL: pageURL)
                                         }
                                         page.showTransientMessage(
                                             "HTMLを再取得しました")
@@ -21801,6 +23180,25 @@ struct SavedPageFallbackBanner: View {
                 .padding(.top, 8)
                 .padding(.horizontal, 16)
                 .accessibilityLabel(message)
+        }
+    }
+}
+
+/// The display gate's cover: opaque, with only
+/// the spinner, while a novel page is fetched,
+/// saved and text-extracted and nothing
+/// displayable is held yet in the chosen method.
+/// A held page that can be shown never gets it.
+struct DisplayCoverView: View {
+    @ObservedObject var page: WebPage
+
+    var body: some View {
+        if page.isDisplayCovered {
+            ZStack {
+                Color(.systemBackground)
+                ProgressView()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 }

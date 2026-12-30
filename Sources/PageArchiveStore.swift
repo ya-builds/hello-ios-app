@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Saves loaded pages as web archives in the app's own storage, one
@@ -110,6 +111,96 @@ enum PageArchiveStore {
         /// neighbour fills both sides in.
         var previousPageFolder: String? = nil
         var nextPageFolder: String? = nil
+        /// Size and hash of the saved page's HTML
+        /// (the archive's main resource) and of the
+        /// extracted novel text record, calculated
+        /// when each was saved. The unified novel
+        /// update compares a freshly fetched page
+        /// against these records instead of reading
+        /// and hashing the previous files again.
+        /// Absent in metadata written before the
+        /// records existed; the first unified check
+        /// then calculates and stores them once.
+        var htmlByteCount: Int64? = nil
+        var htmlHash: String? = nil
+        var novelTextByteCount: Int64? = nil
+        var novelTextHash: String? = nil
+    }
+
+    /// Size and hash of one compared content: the
+    /// page HTML, or the whole extracted novel text
+    /// record (body, episode title, chapter heading
+    /// and image links). The size is compared first;
+    /// the hash is only needed when sizes match.
+    struct ContentFingerprint: Codable, Equatable {
+        var byteCount: Int64
+        var hash: String
+    }
+
+    static func contentFingerprint(
+        of data: Data
+    ) -> ContentFingerprint {
+        let digest = SHA256.hash(data: data)
+        return ContentFingerprint(
+            byteCount: Int64(data.count),
+            hash: digest.map {
+                String(format: "%02x", $0)
+            }.joined())
+    }
+
+    /// The HTML fingerprint of a web archive: its
+    /// main-resource HTML, the same bytes a saved
+    /// page's HTML is read back as. The archive
+    /// container itself is never compared, because
+    /// saving the same page again can change it.
+    static func htmlFingerprint(
+        archiveData: Data
+    ) -> ContentFingerprint? {
+        mainResourceHTML(from: archiveData).map {
+            contentFingerprint(of: Data($0.utf8))
+        }
+    }
+
+    /// The fingerprint of an extracted novel text
+    /// record as a whole. Only the parts that change
+    /// without the novel changing are normalised
+    /// away: the extraction date, the kept-image
+    /// file names and image bytes/MIME type (the
+    /// image links themselves stay), and the exact
+    /// spelling of the page/previous/next URLs.
+    static func novelTextFingerprint(
+        _ record: NovelExtractedPage
+    ) -> ContentFingerprint? {
+        var canonical = record
+        canonical.extractedAt =
+            Date(timeIntervalSince1970: 0)
+        func normalised(_ string: String?) -> String? {
+            guard let string,
+                  let url = URL(string: string)
+            else { return string }
+            return normalizedURLKey(url)
+        }
+        canonical.pageURLString =
+            normalised(canonical.pageURLString)
+            ?? canonical.pageURLString
+        canonical.previousURLString =
+            normalised(canonical.previousURLString)
+        canonical.nextURLString =
+            normalised(canonical.nextURLString)
+        for index in canonical.blocks.indices {
+            canonical.blocks[index].imageDataBase64 = nil
+            canonical.blocks[index].imageMIMEType = nil
+            canonical.blocks[index].imageFileName = nil
+            canonical.blocks[index].imageURLString =
+                normalised(
+                    canonical.blocks[index]
+                        .imageURLString)
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(canonical)
+        else { return nil }
+        return contentFingerprint(of: data)
     }
 
     /// Who a shared directory belongs to, kept beside the pages
@@ -1085,7 +1176,12 @@ enum PageArchiveStore {
             novelPreviousURL: page.novelPreviousURL,
             novelNextURL: page.novelNextURL,
             previousPageFolder: page.previousPageFolder,
-            nextPageFolder: page.nextPageFolder)
+            nextPageFolder: page.nextPageFolder,
+            htmlByteCount: page.htmlFingerprint?.byteCount,
+            htmlHash: page.htmlFingerprint?.hash,
+            novelTextByteCount:
+                page.novelTextFingerprint?.byteCount,
+            novelTextHash: page.novelTextFingerprint?.hash)
     }
 
     /// Fills in the chain links of one installed page
@@ -1333,6 +1429,8 @@ enum PageArchiveStore {
         /// itself when the metadata predates the
         /// record. See `Metadata.sourceURL`.
         var sourceURL: String? = nil
+        var htmlFingerprint: ContentFingerprint? = nil
+        var novelTextFingerprint: ContentFingerprint? = nil
 
         /// This page's folder name in its site folder
         /// (its save-order number).
@@ -1711,7 +1809,24 @@ enum PageArchiveStore {
                     metadata.previousPageFolder,
                 nextPageFolder: metadata.nextPageFolder,
                 sourceURL: metadata.sourceURL
-                    ?? metadata.url))
+                    ?? metadata.url,
+                htmlFingerprint: metadata.htmlByteCount
+                    .flatMap { byteCount in
+                        metadata.htmlHash.map {
+                            ContentFingerprint(
+                                byteCount: byteCount,
+                                hash: $0)
+                        }
+                    },
+                novelTextFingerprint:
+                    metadata.novelTextByteCount
+                    .flatMap { byteCount in
+                        metadata.novelTextHash.map {
+                            ContentFingerprint(
+                                byteCount: byteCount,
+                                hash: $0)
+                        }
+                    }))
         }
         return pages
     }
@@ -2112,6 +2227,13 @@ enum PageArchiveStore {
             // link only when it still names this URL.
             return preserveNovelText ? held : nil
         }
+        let savedHTMLFingerprint =
+            htmlFingerprint(archiveData: data)
+        let savedNovelTextFingerprint =
+            novelExtraction.flatMap {
+                novelTextFingerprint($0)
+            } ?? (preserveNovelText
+                ? existing?.novelTextFingerprint : nil)
         let metadata = Metadata(
             url: pageURL.absoluteString,
             sourceURL: pageURL.absoluteString,
@@ -2136,7 +2258,14 @@ enum PageArchiveStore {
                 held: existing?.previousPageFolder),
             nextPageFolder: neighbourFolder(
                 nextURLString,
-                held: existing?.nextPageFolder))
+                held: existing?.nextPageFolder),
+            htmlByteCount:
+                savedHTMLFingerprint?.byteCount,
+            htmlHash: savedHTMLFingerprint?.hash,
+            novelTextByteCount:
+                savedNovelTextFingerprint?.byteCount,
+            novelTextHash:
+                savedNovelTextFingerprint?.hash)
         let layout = pageLayout(
             siteDirectory: directory, base: base)
         let archiveURL = layout.archiveURL
@@ -2487,6 +2616,8 @@ enum PageArchiveStore {
         /// `Metadata.sourceURL`); the page URL itself
         /// when no separate record is held.
         var sourceURL: URL? = nil
+        var htmlFingerprint: ContentFingerprint? = nil
+        var novelTextFingerprint: ContentFingerprint? = nil
     }
 
     /// Every saved page currently held, including pages of
@@ -2553,7 +2684,10 @@ enum PageArchiveStore {
                     registeredURL: registeredURL,
                     sourceURL: page.sourceURL.flatMap {
                         URL(string: $0)
-                    } ?? page.pageURL))
+                    } ?? page.pageURL,
+                    htmlFingerprint: page.htmlFingerprint,
+                    novelTextFingerprint:
+                        page.novelTextFingerprint))
             }
         }
         var siteIDs: Set<UUID> = []
@@ -2655,6 +2789,8 @@ enum PageArchiveStore {
         /// the fetched-from address, which is what
         /// every current save records.
         var sourceURL: URL? = nil
+        var htmlFingerprint: ContentFingerprint? = nil
+        var novelTextFingerprint: ContentFingerprint? = nil
     }
 
     /// Replace restore: the held saved pages become exactly
@@ -2787,7 +2923,14 @@ enum PageArchiveStore {
                     novelChapterHeading:
                         page.novelChapterHeading,
                     novelPreviousURL: page.novelPreviousURL,
-                    novelNextURL: page.novelNextURL)
+                    novelNextURL: page.novelNextURL,
+                    htmlByteCount:
+                        page.htmlFingerprint?.byteCount,
+                    htmlHash: page.htmlFingerprint?.hash,
+                    novelTextByteCount:
+                        page.novelTextFingerprint?.byteCount,
+                    novelTextHash:
+                        page.novelTextFingerprint?.hash)
                 try JSONEncoder().encode(metadata).write(
                     to: layout.metadataURL,
                     options: .atomic)
@@ -2953,7 +3096,14 @@ enum PageArchiveStore {
                 novelChapterHeading:
                     page.novelChapterHeading,
                 novelPreviousURL: page.novelPreviousURL,
-                novelNextURL: page.novelNextURL)
+                novelNextURL: page.novelNextURL,
+                htmlByteCount:
+                    page.htmlFingerprint?.byteCount,
+                htmlHash: page.htmlFingerprint?.hash,
+                novelTextByteCount:
+                    page.novelTextFingerprint?.byteCount,
+                novelTextHash:
+                    page.novelTextFingerprint?.hash)
             let installed: SavedPage
             do {
                 installed = try installPageCopyLocked(
@@ -3125,64 +3275,53 @@ enum PageArchiveStore {
             ?? page.pageURL
     }
 
-    /// ETag / Last-Modified held for this exact page, from
-    /// the catalogue with the metadata file as fallback for
-    /// a page saved while catalogue sync was not possible.
-    static func validators(
+    /// What one saved page holds for the unified
+    /// novel update's comparison: whether the page
+    /// data and the extracted text are held, and
+    /// the size/hash records calculated when they
+    /// were saved. A fingerprint is nil only for a
+    /// page saved before the records existed.
+    struct ContentFingerprintState: Equatable {
+        var hasArchive = false
+        var hasNovelText = false
+        var html: ContentFingerprint?
+        var novelText: ContentFingerprint?
+    }
+
+    static func contentFingerprintState(
         itemID: UUID, registeredURL: URL?, pageURL: URL
-    ) -> (etag: String?, lastModified: String?) {
+    ) -> ContentFingerprintState? {
         lock.lock()
         defer { lock.unlock() }
         let context = makeContext(
             itemID: itemID, registeredURL: registeredURL)
         let key = normalizedURLKey(pageURL)
-        let page = savedPagesLocked(context).first {
-            normalizedURLKey($0.pageURL) == key
-        }
-        // Catalogue-only rows carry no validators: without
-        // a complete saved pair the next update must fetch
-        // the page again instead of trusting an unchanged
-        // answer for a body that is not there.
-        guard let page else { return (nil, nil) }
-        var etag = page.etag
-        var lastModified = page.lastModified
-        if CoreDatabase.databaseExists
-            || CoreDatabase.legacyDataExists {
-            // The catalogue is the centre-data record. Rows
-            // written under an older normalisation match by
-            // their page URL re-normalised.
-            let entries = CoreDatabase.savedPageCatalog(
-                siteID: itemID)
-            if let entry = entries.first(where: {
-                $0.normalizedURL == key
-                    || URL(string: $0.urlString).map(
-                        normalizedURLKey) == key
-            }) {
-                etag = entry.etag ?? etag
-                lastModified = entry.lastModified ?? lastModified
-            }
-        }
-        return (etag, lastModified)
+        guard let page = savedPagesLocked(context).first(
+            where: { normalizedURLKey($0.pageURL) == key })
+        else { return nil }
+        return ContentFingerprintState(
+            hasArchive: page.hasArchive,
+            hasNovelText: page.hasNovelText,
+            html: page.htmlFingerprint,
+            novelText: page.novelTextFingerprint)
     }
 
-    static func validators(itemID: UUID, pageURL: URL)
-        -> (etag: String?, lastModified: String?)
-    {
-        validators(
-            itemID: itemID, registeredURL: nil, pageURL: pageURL)
-    }
-
-    /// Records the update-check validators a response
-    /// carried for an already-saved page, in the metadata
-    /// file and the catalogue. A page that is not saved
-    /// gains nothing: validators without a body would make
-    /// an unchanged check answer from a page that is not
-    /// there. Returns whether the page was found.
+    /// Stores size/hash records calculated from the
+    /// files already held, for a page saved before
+    /// the records existed. Only the records passed
+    /// in are written; the page data, the extracted
+    /// text and every other metadata field stay as
+    /// they are. This is the one first calculation;
+    /// later checks read the stored records.
     @discardableResult
-    static func updateValidators(
+    static func storeContentFingerprints(
         itemID: UUID, registeredURL: URL?, pageURL: URL,
-        etag: String?, lastModified: String?
+        html: ContentFingerprint?,
+        novelText: ContentFingerprint?
     ) -> Bool {
+        guard html != nil || novelText != nil else {
+            return false
+        }
         lock.lock()
         defer { lock.unlock() }
         let context = makeContext(
@@ -3192,36 +3331,17 @@ enum PageArchiveStore {
             where: { normalizedURLKey($0.pageURL) == key })
         else { return false }
         var metadata = metadata(of: page)
-        metadata.etag = etag ?? page.etag
-        metadata.lastModified =
-            lastModified ?? page.lastModified
-        writeMetadataLocked(metadata, to: page.metadataURL)
-        if canSyncCatalog {
-            let byteCount = fileByteCount(page.archiveURL)
-            for siteID in context.siblingIDs {
-                CoreDatabase.upsertSavedPageCatalog(
-                    SavedPageCatalogEntry(
-                        siteID: siteID,
-                        urlString: page.pageURL.absoluteString,
-                        normalizedURL: key,
-                        fileName: page.archiveURL
-                            .lastPathComponent,
-                        savedAt: page.savedAt,
-                        firstSavedAt: page.firstSavedAt,
-                        etag: metadata.etag,
-                        lastModified: metadata.lastModified,
-                        byteCount: byteCount,
-                        extractedByteCount: page.novelBytes,
-                        novelTitle: page.novelTitle,
-                        novelChapterHeading:
-                            page.novelChapterHeading,
-                        novelPreviousURL:
-                            page.novelPreviousURL,
-                        novelNextURL: page.novelNextURL,
-                        hasNovelText: page.hasNovelText))
-            }
+        if let html {
+            metadata.htmlByteCount = html.byteCount
+            metadata.htmlHash = html.hash
         }
-        return true
+        if let novelText {
+            metadata.novelTextByteCount =
+                novelText.byteCount
+            metadata.novelTextHash = novelText.hash
+        }
+        return writeMetadataLocked(
+            metadata, to: page.metadataURL)
     }
 
     /// Main-resource HTML of a saved page, for next-link lookup and
@@ -3460,6 +3580,10 @@ enum PageArchiveStore {
         metadata.novelNextURL = record.nextURLString
             ?? linkRecord?.nextURL?.absoluteString
             ?? page.novelNextURL
+        let fingerprint = novelTextFingerprint(record)
+        metadata.novelTextByteCount =
+            fingerprint?.byteCount
+        metadata.novelTextHash = fingerprint?.hash
         let stagedMetadata = siteDirectory
             .appendingPathComponent(
                 ".saved-page-staged-\(UUID().uuidString).json")
@@ -4994,7 +5118,11 @@ enum PageSaver {
                      origin: PageArchiveStore.SaveOrigin = .manual,
                      acceptResult: () -> Bool = { true }) async -> Bool {
         guard shouldSave(finalURL: pageURL, html: nil) else { return false }
-        if let statusCode, statusCode >= 400 { return false }
+        if let statusCode,
+           UpdateLinkBrokenJudgement
+               .isErrorStatus(statusCode) {
+            return false
+        }
         let token = token ?? PageArchiveStore.saveToken()
         // Body that arrives after load (the domain's
         // body-extraction wait): wait before creating
@@ -5063,6 +5191,15 @@ enum PageSaver {
         var html: String
         var finalURL: URL
         var statusCode: Int?
+        /// The loaded page as a web archive, only
+        /// when the caller asked to capture it
+        /// instead of saving: the unified novel
+        /// update judges the fetched page first and
+        /// saves it only when it changed, so the
+        /// archive is held unsaved until then.
+        var archiveData: Data? = nil
+        var etag: String? = nil
+        var lastModified: String? = nil
     }
 
     /// Loads `url` in an off-screen browser exactly like opening
@@ -5075,14 +5212,17 @@ enum PageSaver {
     static func load(itemID: UUID, registeredURL: URL?,
                      url: URL, timeout: TimeInterval,
                      save: Bool,
+                     captureArchiveData: Bool = false,
                      origin: PageArchiveStore.SaveOrigin = .autoUpdate,
                      acceptResult: @escaping () -> Bool = { true })
         async -> LoadedPage? {
         let loader = PageLoader(
             itemID: itemID, registeredURL: registeredURL,
             origin: origin)
-        return await loader.load(url: url, timeout: timeout,
-                                 save: save, acceptResult: acceptResult)
+        return await loader.load(
+            url: url, timeout: timeout, save: save,
+            captureArchiveData: captureArchiveData,
+            acceptResult: acceptResult)
     }
 
     static func load(itemID: UUID, url: URL, timeout: TimeInterval,
@@ -5120,6 +5260,7 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
     /// that is not communication.
     private var networkToken: NetworkActivityToken?
     private var save = true
+    private var captureArchiveData = false
     private var acceptResult: () -> Bool = { true }
     /// Captured at creation: a background run in flight
     /// records this load's inner waits; a screen load
@@ -5134,9 +5275,11 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
     }
 
     func load(url: URL, timeout: TimeInterval, save: Bool,
+              captureArchiveData: Bool = false,
               acceptResult: @escaping () -> Bool)
         async -> PageSaver.LoadedPage? {
         self.save = save
+        self.captureArchiveData = captureArchiveData
         self.acceptResult = acceptResult
         saveToken = PageArchiveStore.saveToken()
         let configuration = WKWebViewConfiguration()
@@ -5158,11 +5301,22 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
         request.cachePolicy = .reloadIgnoringLocalCacheData
         networkToken = NetworkActivityToken()
         diagnostic?.stageStart("画面外ページ読み込み")
-        return await withCheckedContinuation { continuation in
-            self.continuation = continuation
-            webView.load(request)
+        // Cancelling the caller (stopping an update,
+        // the background overall limit) stops this
+        // load and answers nil, instead of letting
+        // the page load on to its timeout behind a
+        // check nobody is waiting for.
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                self.continuation = continuation
+                webView.load(request)
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(timeout))
+                    self?.finish(nil)
+                }
+            }
+        } onCancel: {
             Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(timeout))
                 self?.finish(nil)
             }
         }
@@ -5209,8 +5363,22 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
             finish(nil)
             return
         }
-        if let statusCode, statusCode >= 400 {
-            finish(nil)
+        if let statusCode,
+           UpdateLinkBrokenJudgement
+               .isErrorStatus(statusCode) {
+            // A caller capturing the page for the
+            // unified novel update still needs the
+            // status, to judge the broken-link mark
+            // from the update's own response. Every
+            // other caller keeps the old nil.
+            if captureArchiveData {
+                finish(PageSaver.LoadedPage(
+                    saveSucceeded: false, html: "",
+                    finalURL: finalURL,
+                    statusCode: statusCode))
+            } else {
+                finish(nil)
+            }
             return
         }
         let status = statusCode
@@ -5248,6 +5416,38 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
                                 })
                         }
                 }
+                var archiveData: Data?
+                if self.captureArchiveData, !self.save {
+                    // The same wait and archive creation
+                    // as a save, held unsaved: the
+                    // caller compares this archive
+                    // against the saved page and only
+                    // then decides to store it.
+                    await NovelBodyExtractionService
+                        .waitBeforeSave(
+                            itemID: self.itemID,
+                            pageURL: finalURL)
+                    guard !self.finished,
+                          webView.url == finalURL,
+                          self.acceptResult() else {
+                        self.finish(nil)
+                        return
+                    }
+                    archiveData = await withCheckedContinuation {
+                        continuation in
+                        webView.createWebArchiveData { result in
+                            continuation.resume(
+                                returning: try? result.get())
+                        }
+                    }
+                    guard let archiveData,
+                          !archiveData.isEmpty,
+                          !self.finished,
+                          self.acceptResult() else {
+                        self.finish(nil)
+                        return
+                    }
+                }
                 if self.save, saveSucceeded {
                     savedState = PageArchiveStore.savedPageState(
                         itemID: self.itemID,
@@ -5258,7 +5458,11 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
                 self.finish(PageSaver.LoadedPage(
                     saveSucceeded: saveSucceeded,
                     savedState: savedState,
-                    html: html, finalURL: finalURL, statusCode: status))
+                    html: html, finalURL: finalURL,
+                    statusCode: status,
+                    archiveData: archiveData,
+                    etag: self.etag,
+                    lastModified: self.lastModified))
             }
         }
     }

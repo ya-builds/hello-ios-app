@@ -148,6 +148,19 @@ struct SavedPageBackupManifest: Codable {
         /// address, which is what every current save
         /// records.
         var sourceURLString: String? = nil
+        /// Size/hash records of the page HTML and
+        /// the extracted novel text, as calculated
+        /// when each was saved. The unified novel
+        /// update compares against these instead of
+        /// hashing the previous files again. Nil in
+        /// backups written before the records
+        /// existed; the first unified check after
+        /// such a restore calculates and stores
+        /// them once.
+        var htmlFingerprint:
+            PageArchiveStore.ContentFingerprint? = nil
+        var novelTextFingerprint:
+            PageArchiveStore.ContentFingerprint? = nil
     }
 
     /// One kept novel image in a backup: its img

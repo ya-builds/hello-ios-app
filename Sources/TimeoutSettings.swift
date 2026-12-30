@@ -31,7 +31,6 @@ enum UpdateDeadline {
 /// in 設定→動作→基本動作→タイムアウト.
 struct UpdateParameters: Codable, Equatable {
     var updateCheckSeconds: Int
-    var nextEpisodeSeconds: Int
     var prefetchSeconds: Int
     var parallelCount: Int
     var overallSeconds: Int
@@ -39,12 +38,12 @@ struct UpdateParameters: Codable, Equatable {
     var weatherSeconds: Int
 
     static let screenDefaults = UpdateParameters(
-        updateCheckSeconds: 10, nextEpisodeSeconds: 15,
+        updateCheckSeconds: 10,
         prefetchSeconds: 20, parallelCount: 4,
         overallSeconds: 600, domainLeaseSeconds: 30,
         weatherSeconds: 15)
     static let batchDefaults = UpdateParameters(
-        updateCheckSeconds: 12, nextEpisodeSeconds: 15,
+        updateCheckSeconds: 12,
         prefetchSeconds: 20, parallelCount: 4,
         overallSeconds: 24, domainLeaseSeconds: 30,
         weatherSeconds: 15)
@@ -52,7 +51,6 @@ struct UpdateParameters: Codable, Equatable {
     var normalized: UpdateParameters {
         UpdateParameters(
             updateCheckSeconds: Self.clamp(updateCheckSeconds),
-            nextEpisodeSeconds: Self.clamp(nextEpisodeSeconds),
             prefetchSeconds: Self.clamp(prefetchSeconds),
             parallelCount: min(20, max(1, parallelCount)),
             overallSeconds: Self.clamp(overallSeconds),
@@ -75,7 +73,7 @@ extension UpdateParameters {
     init(from decoder: Decoder) throws {
         _ = decoder.decodeIssues
         enum CodingKeys: String, CodingKey {
-            case updateCheckSeconds, nextEpisodeSeconds
+            case updateCheckSeconds
             case prefetchSeconds, parallelCount, overallSeconds
             case domainLeaseSeconds, weatherSeconds
         }
@@ -85,10 +83,6 @@ extension UpdateParameters {
             Int.self, forKey: .updateCheckSeconds,
             default: defaults.updateCheckSeconds,
             label: "タイムアウトの更新確認")
-        nextEpisodeSeconds = container.tolerant(
-            Int.self, forKey: .nextEpisodeSeconds,
-            default: defaults.nextEpisodeSeconds,
-            label: "タイムアウトの次話確認")
         prefetchSeconds = container.tolerant(
             Int.self, forKey: .prefetchSeconds,
             default: defaults.prefetchSeconds,
@@ -149,7 +143,7 @@ extension TimeoutSettings {
             label: String
         ) -> UpdateParameters {
             enum ParameterKeys: String, CodingKey {
-                case updateCheckSeconds, nextEpisodeSeconds
+                case updateCheckSeconds
                 case prefetchSeconds, parallelCount, overallSeconds
                 case domainLeaseSeconds, weatherSeconds
             }
@@ -170,10 +164,6 @@ extension TimeoutSettings {
                     Int.self, forKey: .updateCheckSeconds,
                     default: defaults.updateCheckSeconds,
                     label: "\(label)の更新確認"),
-                nextEpisodeSeconds: nested.tolerant(
-                    Int.self, forKey: .nextEpisodeSeconds,
-                    default: defaults.nextEpisodeSeconds,
-                    label: "\(label)の次話確認"),
                 prefetchSeconds: nested.tolerant(
                     Int.self, forKey: .prefetchSeconds,
                     default: defaults.prefetchSeconds,
@@ -254,9 +244,6 @@ struct TimeoutSettingsView: View {
         [
             Row(id: "update", label: "更新確認",
                 keyPath: \.updateCheckSeconds,
-                choices: secondChoices, unit: "秒"),
-            Row(id: "next", label: "次話確認",
-                keyPath: \.nextEpisodeSeconds,
                 choices: secondChoices, unit: "秒"),
             Row(id: "prefetch", label: "先取り",
                 keyPath: \.prefetchSeconds,

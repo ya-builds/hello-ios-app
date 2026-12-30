@@ -339,7 +339,9 @@ enum AutoPageFetcher {
             save: true, origin: origin,
             acceptResult: acceptResult)
         else { return .fetchFailed }
-        if let status = loaded.statusCode, status >= 400 {
+        if let status = loaded.statusCode,
+           UpdateLinkBrokenJudgement
+               .isErrorStatus(status) {
             return .fetchFailed
         }
         let assessment = LoginPageDetector.assess(

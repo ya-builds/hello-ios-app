@@ -356,55 +356,50 @@ enum BackgroundSiteChecker {
         return outcome
     }
 
-    /// Returns true when the site answered (broken or not), nil on
-    /// a network failure. Only check-result fields are written, and
-    /// the latest stored items are re-read right before saving so
-    /// foreground state (opened / read progress) is never clobbered.
+    /// Returns true when the update check confirmed
+    /// the site, nil when it failed. Only
+    /// check-result fields are written, and the
+    /// latest stored items are re-read right before
+    /// saving so foreground state (opened / read
+    /// progress) is never clobbered. The last
+    /// checked date moves only on a confirmed
+    /// check (取得 / キャッシュ for a novel, a page
+    /// that came back for an ordinary site), never
+    /// on a failure; the broken-link mark follows
+    /// the response either way.
     private static func performCheck(
         item: LinkItem, url: URL, deadline: Date
     ) async -> Bool? {
         let isNovel = await MainActor.run { NovelStore.shared.isNovel(item) }
-        // Saved pages are not checked again, the same
-        // rule as the screen check: the last-page rule
-        // wins over the site setting
-        // ページが保存してある場合は再取得しない, so
-        // the last page is checked setting on or off,
-        // while a novel's registered page before the
-        // last saved page is skipped only while the
-        // setting is on and the last page is confirmed
-        // by the next-episode check. A site that is
-        // not a novel holds one page — its last page —
-        // and is checked as before. The broken-link
-        // mark is kept as it was when nothing was
-        // asked of the site.
-        let skipsSavedCheck = await MainActor.run {
-            NovelStore.shared.skipsAutomaticSavedCheck(
-                for: item, targetURL: url)
-        }
-        if skipsSavedCheck {
-            applyResult(
-                itemID: item.id, checkedAt: Date(),
-                broken: item.isLinkBroken ?? false)
-            clearFailure(item.id)
-            if isNovel {
-                await NovelStore.shared.checkNextEpisode(
-                    item, mode: .batch, deadline: deadline)
-            }
-            return true
-        }
-        var gateToken: String?
-        if isNovel, let host = url.host {
-            let settings = await MainActor.run {
-                NovelStore.shared.domainSettings(forHost: host)
-            }
-            gateToken = await NovelDomainGate.acquire(
-                host: host, settings: settings, priority: .update,
-                mode: .batch, deadline: deadline)
-            guard gateToken != nil else { return nil }
-        }
-        defer {
-            if let host = url.host {
-                NovelDomainGate.release(host: host, token: gateToken)
+        if isNovel {
+            // The one unified novel check, the same
+            // as the screen update: the
+            // prefetch-basis page fetched once,
+            // answering changed-or-not and the next
+            // episode together. No separate HEAD
+            // site check of the registered page.
+            let outcome = await NovelStore.shared
+                .checkForUpdate(
+                    item, mode: .batch,
+                    deadline: deadline)
+            switch outcome.kind {
+            case .fresh, .cache:
+                applyResult(
+                    itemID: item.id, checkedAt: Date(),
+                    broken: false)
+                clearFailure(item.id)
+                return true
+            case .skipped:
+                // A background update never
+                // skips; nothing to record.
+                return nil
+            case .failed:
+                if let broken = outcome.isLinkBroken {
+                    applyResult(
+                        itemID: item.id, checkedAt: nil,
+                        broken: broken)
+                }
+                return nil
             }
         }
         guard let headTimeout = UpdateDeadline.timeout(
@@ -431,21 +426,29 @@ enum BackgroundSiteChecker {
             }
         }
         guard let statusCode else { return nil }
-        let broken = statusCode >= 400
-            && statusCode != 401 && statusCode != 403 && statusCode != 405
-        applyResult(itemID: item.id, checkedAt: Date(), broken: broken)
-        clearFailure(item.id)
-        // Novel next-episode state is part of the check result.
-        if isNovel {
-            await NovelStore.shared.checkNextEpisode(
-                item, mode: .batch, deadline: deadline,
-                heldGateHost: url.host,
-                heldGateToken: gateToken)
+        let broken = UpdateLinkBrokenJudgement
+            .isBroken(statusCode: statusCode)
+        guard !UpdateLinkBrokenJudgement
+            .isErrorStatus(statusCode) else {
+            // A "no such page" answer sets the mark
+            // and a login-required answer leaves it;
+            // neither confirms the site, so the last
+            // checked date stays.
+            if let broken {
+                applyResult(
+                    itemID: item.id, checkedAt: nil,
+                    broken: broken)
+            }
+            return nil
         }
+        applyResult(itemID: item.id, checkedAt: Date(), broken: false)
+        clearFailure(item.id)
         return true
     }
 
-    private static func applyResult(itemID: UUID, checkedAt: Date, broken: Bool) {
+    private static func applyResult(
+        itemID: UUID, checkedAt: Date?, broken: Bool?
+    ) {
         // Re-read the latest centre data right before saving, so
         // foreground state (opened / read progress) is never
         // clobbered; only the check-result fields change.
@@ -459,8 +462,12 @@ enum BackgroundSiteChecker {
             guard data.hasData,
                   let index = data.items.firstIndex(
                       where: { $0.id == itemID }) else { return }
-            data.items[index].lastCheckedAt = checkedAt
-            data.items[index].isLinkBroken = broken
+            if let checkedAt {
+                data.items[index].lastCheckedAt = checkedAt
+            }
+            if let broken {
+                data.items[index].isLinkBroken = broken
+            }
             CoreDatabase.saveLinkData(data)
         }
     }
@@ -3103,7 +3110,12 @@ enum CombinedBackupBuilder {
                     novelNextURLString:
                         entry.canonical.novelNextURL,
                     sourceURLString: entry.canonical
-                        .sourceURL?.absoluteString),
+                        .sourceURL?.absoluteString,
+                    htmlFingerprint:
+                        entry.canonical.htmlFingerprint,
+                    novelTextFingerprint:
+                        entry.canonical
+                        .novelTextFingerprint),
                 fileURL: entry.canonical.hasArchive
                     ? entry.canonical.archiveURL : nil,
                 novelFileURL: entry.canonical.novelTextURL,

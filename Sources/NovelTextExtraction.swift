@@ -41,14 +41,12 @@ struct NovelExtractedPage: Codable, Equatable {
         var imageURLString: String? = nil
         /// Image bytes held in memory as base64
         /// between extraction, saving and display:
-        /// the saved page archive's copy when it has
-        /// one, otherwise fetched from
-        /// `imageURLString`. On disk the bytes live
-        /// in the `imageFileName` file, never in this
-        /// record. Nil
-        /// when neither route produced the image; the
-        /// URL is kept so the image can still load
-        /// while online.
+        /// the saved page archive's copy. An image
+        /// the saved data does not hold is not put
+        /// in the text and is never fetched again.
+        /// On disk the bytes live in the
+        /// `imageFileName` file, never in this
+        /// record.
         var imageDataBase64: String? = nil
         var imageMIMEType: String? = nil
         var altText: String? = nil
@@ -192,20 +190,6 @@ struct NovelExtractedPage: Codable, Equatable {
     var hasImages: Bool {
         blocks.contains { $0.kind == "image" }
     }
-    /// A kept image whose bytes were not obtained:
-    /// only its URL is held, so it needs the network
-    /// to show. Page data must not be discarded while
-    /// this is true, or the image would be lost with
-    /// it.
-    var hasKeptImageWithoutData: Bool {
-        blocks.contains {
-            $0.kind == "image"
-                && $0.imageURLString != nil
-                && $0.imageFileName == nil
-                && ($0.imageDataBase64 ?? "").isEmpty
-        }
-    }
-
     /// Tag-free body text alone, without the chapter
     /// title.
     var bodyPlainText: String {
@@ -263,18 +247,19 @@ struct NovelExtractedPage: Codable, Equatable {
                     + "</p>\n"
             case "image":
                 guard showImages else { continue }
-                let source: String?
-                if let data = block.imageDataBase64,
-                   !data.isEmpty {
-                    source = "data:"
-                        + (block.imageMIMEType
-                            ?? "image/jpeg")
-                        + ";base64," + data
-                } else {
-                    source = block.imageURLString
-                }
-                guard let source, !source.isEmpty
+                // Only an image the saved data holds
+                // is shown. A URL-only block (held
+                // before this rule, or an image the
+                // saved data did not carry) is not
+                // put in the text and is never
+                // fetched for display.
+                guard let data = block.imageDataBase64,
+                      !data.isEmpty
                 else { continue }
+                let source = "data:"
+                    + (block.imageMIMEType
+                        ?? "image/jpeg")
+                    + ";base64," + data
                 body += "<p class=\"novel-image\"><img src=\""
                     + Self.escapedAttribute(source)
                     + "\" alt=\""
@@ -332,9 +317,8 @@ enum NovelTextExtractor {
     /// `imageResources` maps a resolved image URL to
     /// the bytes and MIME type the saved page archive
     /// carried for it. An image the saved data holds
-    /// is used as it is and never fetched again;
-    /// `NovelBodyExtractionService` fetches only the
-    /// kept images the archive did not hold.
+    /// is used as it is; one it does not hold is
+    /// left out of the text and never fetched again.
     @MainActor
     static func extract(
         html: String, pageURL: URL,
@@ -941,17 +925,25 @@ private struct HTMLDocument {
                 resolved.scheme == "http"
                     || resolved.scheme == "https"
             else { return nil }
-            let resource = imageResources[
-                PageArchiveStore.normalizedURLKey(resolved)]
+            // An image the saved data does not
+            // hold is not put in the text at all:
+            // it is not fetched again, and its
+            // absence (a broken link, or a copy
+            // that cannot be matched) does not
+            // hold back extraction or page-data
+            // discard.
+            guard let resource = imageResources[
+                    PageArchiveStore.normalizedURLKey(resolved)]
                 ?? Self.archiveResource(
                     matching: resolved,
                     in: imageResources)
+            else { return nil }
             return .init(
                 kind: "image",
                 imageURLString: resolved.absoluteString,
-                imageDataBase64: resource?.data
+                imageDataBase64: resource.data
                     .base64EncodedString(),
-                imageMIMEType: resource?.mimeType,
+                imageMIMEType: resource.mimeType,
                 altText: alt)
         }
 
@@ -1375,7 +1367,7 @@ enum NovelBodyExtractionService {
     static func prepare(
         itemID: UUID, registeredURL: URL?,
         pageURL: URL, archiveData: Data,
-        fetchMissingImages: Bool = true
+        shouldRecordContentsPage: Bool = true
     ) async -> Prepared {
         let store = NovelStore.shared
         guard store.settings.enabled,
@@ -1411,6 +1403,15 @@ enum NovelBodyExtractionService {
         if let item,
            let contentsIndex = store.contentsIndex(
                of: pageURL, for: item) {
+            // The unified novel update prepares a
+            // fetched page only to compare it; a
+            // page judged unchanged is not saved,
+            // so its contents records must not be
+            // written either. Saving prepares again
+            // with recording on.
+            guard shouldRecordContentsPage else {
+                return Prepared()
+            }
             recordContentsPage(
                 item: item, pageURL: pageURL,
                 contentsIndex: contentsIndex,
@@ -1435,11 +1436,10 @@ enum NovelBodyExtractionService {
         }
         if var extracted = record,
            settings.keepsBodyImages {
-            if fetchMissingImages {
-                extracted = await fetchKeptImages(
-                    in: extracted, item: item,
-                    pageURL: pageURL, store: store)
-            }
+            // Images come from the saved data
+            // alone; one it does not hold was
+            // left out of the blocks above and
+            // is never fetched again.
             extracted.assignImageFileNames()
             record = extracted
         }
@@ -1459,15 +1459,11 @@ enum NovelBodyExtractionService {
         return Prepared(
             record: record,
             linkRecord: linkRecord,
-            // Never discard the page data while a kept
-            // image's bytes are missing: the extraction
-            // succeeded, but the image would be lost
-            // with the page data.
+            // An image the saved data did not hold
+            // is not in the text, so it is no
+            // reason to keep the page data either.
             discardPageData: record != nil
-                && settings.discardsPageDataAfterExtraction
-                && !(settings.keepsBodyImages
-                    && (record?.hasKeptImageWithoutData
-                        ?? false)))
+                && settings.discardsPageDataAfterExtraction)
     }
 
     /// Re-extraction sample for the site menu: runs
@@ -1555,8 +1551,7 @@ enum NovelBodyExtractionService {
         else { return false }
         let prepared = await prepare(
             itemID: item.id, registeredURL: item.url,
-            pageURL: pageURL, archiveData: saved.data,
-            fetchMissingImages: false)
+            pageURL: pageURL, archiveData: saved.data)
         guard let record = prepared.record
         else { return false }
         return PageArchiveStore.replaceNovelText(
@@ -1610,154 +1605,6 @@ enum NovelBodyExtractionService {
         return extracted
     }
 
-    /// Kept images the saved data did not already
-    /// hold: each is fetched from its URL (following
-    /// redirects, with the browser's cookies and the
-    /// page as Referer, through the one shared
-    /// `BrowserCookieSession`). An image already in
-    /// the saved page archive is used as it is and
-    /// never fetched again. Fetches are serial, one
-    /// image at a time: one image is one access,
-    /// like one page, and no wait is inserted
-    /// between images of the same site (the wait is
-    /// between sites, in the domain gate the page
-    /// itself came through). The page load's own
-    /// subresource fetches are the browser's and are
-    /// not touched here. A fetch that is not allowed
-    /// by the site's fetch condition, or that fails,
-    /// leaves the block URL-only. Extraction itself
-    /// never fails over an image, and there is no
-    /// count or size cap and no resizing: images are
-    /// kept at their original size.
-    private static func fetchKeptImages(
-        in record: NovelExtractedPage,
-        item: LinkItem?, pageURL: URL,
-        store: NovelStore
-    ) async -> NovelExtractedPage {
-        var urls: [String] = []
-        for block in record.blocks
-        where block.kind == "image"
-            && (block.imageDataBase64 ?? "").isEmpty {
-            if let urlString = block.imageURLString,
-               !urls.contains(urlString) {
-                urls.append(urlString)
-            }
-        }
-        guard !urls.isEmpty,
-              await imageFetchAllowed(
-                item: item, store: store)
-        else { return record }
-        var fetched: [String: (data: Data, mimeType: String)] = [:]
-        for urlString in urls {
-            if let result = await fetchImage(
-                urlString: urlString, pageURL: pageURL) {
-                fetched[urlString] = result
-            }
-        }
-        guard !fetched.isEmpty else { return record }
-        var updated = record
-        for index in updated.blocks.indices
-        where updated.blocks[index].kind == "image" {
-            guard let urlString =
-                    updated.blocks[index].imageURLString,
-                  let result = fetched[urlString]
-            else { continue }
-            updated.blocks[index].imageDataBase64 =
-                result.data.base64EncodedString()
-            updated.blocks[index].imageMIMEType =
-                result.mimeType
-        }
-        return updated
-    }
-
-    /// Whether fetching kept images now respects the
-    /// site's fetch condition (取得条件, the strictest
-    /// among same-URL registrations, as everywhere):
-    /// 常時 always may, Wi-Fi時のみ only on Wi-Fi, and
-    /// キャッシュ利用 / 手動 never fetch on their own,
-    /// so their images come from the saved page
-    /// archive or stay URL-only.
-    private static func imageFetchAllowed(
-        item: LinkItem?, store: NovelStore
-    ) async -> Bool {
-        let global = CheckTiming(
-            rawValue: AppSettings.string(.checkTiming))
-            ?? .always
-        let timing: CheckTiming
-        if let item {
-            timing = SameURLSiteGroup.effectiveTiming(
-                for: item,
-                in: store.sameURLRegistrations(for: item),
-                global: global)
-        } else {
-            timing = global
-        }
-        switch timing {
-        case .always:
-            return true
-        case .wifiOnly:
-            return await BackgroundSiteChecker
-                .currentIsWiFi()
-        case .cache, .manual:
-            return false
-        }
-    }
-
-    /// One image fetch. Redirects are followed by
-    /// URLSession, so the returned data is the image
-    /// itself even when the URL answers from another
-    /// host or path. Anything that is not a
-    /// successful image response is a failure and
-    /// leaves the block unchanged.
-    private static func fetchImage(
-        urlString: String, pageURL: URL
-    ) async -> (data: Data, mimeType: String)? {
-        guard let url = URL(string: urlString),
-              url.scheme == "http" || url.scheme == "https"
-        else { return nil }
-        var request = URLRequest(
-            url: url,
-            timeoutInterval: TimeInterval(
-                TimeoutSettingsStore
-                    .parameters(for: .screen)
-                    .updateCheckSeconds))
-        request.setValue(
-            pageURL.absoluteString,
-            forHTTPHeaderField: "Referer")
-        request.setValue(
-            "image/*", forHTTPHeaderField: "Accept")
-        guard let (data, response) = try? await
-                BrowserCookieSession.data(for: request),
-              !data.isEmpty,
-              let http = response as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode),
-              UIImage(data: data) != nil
-        else { return nil }
-        let mimeType = response.mimeType?
-            .lowercased()
-        return (data, mimeType?.hasPrefix("image/") == true
-            ? mimeType! : sniffedImageMIMEType(data))
-    }
-
-    /// MIME type from the leading bytes, for servers
-    /// that answer an image as octet-stream.
-    private static func sniffedImageMIMEType(
-        _ data: Data
-    ) -> String {
-        let head = [UInt8](data.prefix(12))
-        if head.starts(with: [0x89, 0x50, 0x4E, 0x47]) {
-            return "image/png"
-        }
-        if head.starts(with: [0x47, 0x49, 0x46]) {
-            return "image/gif"
-        }
-        if head.count >= 12,
-           head[0..<4] == [0x52, 0x49, 0x46, 0x46],
-           head[8..<12] == [0x57, 0x45, 0x42, 0x50] {
-            return "image/webp"
-        }
-        return "image/jpeg"
-    }
 }
 
 /// Site-menu sample sheet: the re-extraction result

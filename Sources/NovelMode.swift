@@ -1343,6 +1343,32 @@ final class NovelStore: ObservableObject {
     /// this has not moved, so a manual move during an
     /// update is never overwritten by the restore.
     private var manualPositionRevisionByItem: [String: Int] = [:]
+    /// Running unified update checks by site and
+    /// checked page, so the same episode is never
+    /// checked twice at once: a second entrance
+    /// (display, manual update, background) joins
+    /// the running check instead of fetching the
+    /// same page again.
+    private var updateCheckTasks:
+        [String: Task<NovelUpdateCheckOutcome, Never>] = [:]
+    /// Generation per site, bumped when a check for
+    /// a different page starts: an older check that
+    /// finishes late must not save over the newer
+    /// check's result.
+    private var updateCheckGenerations: [UUID: Int] = [:]
+    /// When a display acquisition (opening or
+    /// moving to an unsaved episode, an explicit
+    /// re-fetch) last fetched and saved a page of
+    /// this site. That fetch is the acquisition
+    /// itself, so a display entrance right after
+    /// it does not fetch the same episode again
+    /// as an update check.
+    private var lastDisplayAcquisitionByItem:
+        [UUID: Date] = [:]
+
+    func noteDisplayAcquisition(itemID: UUID) {
+        lastDisplayAcquisitionByItem[itemID] = Date()
+    }
 
     /// Applied by the owner of LinkItem when the base
     /// page must move without a return channel (moving
@@ -3155,31 +3181,6 @@ final class NovelStore: ObservableObject {
         return item.skipsRefetchIfSaved
     }
 
-    /// Whether an automatic site check skips loading
-    /// its target page because a saved page already
-    /// answers for it. One rule for every site, novel
-    /// or not: a site that is not a novel holds one
-    /// page, which is its last page. The last-page
-    /// rule wins over the site setting
-    /// ページが保存してある場合は再取得しない: the
-    /// last page (a non-novel site's one page
-    /// included) is checked setting on or off, and
-    /// only a novel page saved before the last saved
-    /// page is skipped, and only while the setting
-    /// is on. Opening never asks this: it shows a
-    /// saved page without fetching while the
-    /// setting is on, last page and non-novel
-    /// sites included.
-    func skipsAutomaticSavedCheck(
-        for item: LinkItem, targetURL: URL?
-    ) -> Bool {
-        guard isNovel(item), let targetURL else {
-            return false
-        }
-        return isSkippedSavedPage(
-            for: item, pageURL: targetURL)
-    }
-
     /// The latest saved page that is a last page (see
     /// `isLastSavedPage`): the one page an update check
     /// may confirm. Saved pages are in first-saved
@@ -3527,7 +3528,7 @@ final class NovelStore: ObservableObject {
     }
 
     /// Reading position held aside while update
-    /// processing (prefetch / next-episode check) runs.
+    /// processing (prefetch / the unified update check) runs.
     /// Fetching follows next links from a copy of the
     /// URL, never from the reading position itself, and
     /// the position is put back afterwards if the
@@ -3637,209 +3638,532 @@ final class NovelStore: ObservableObject {
                     item: item, store: self))
             noteRememberedTotal(for: item)
             noteSavedPagesChanged(for: item)
+            noteDisplayAcquisition(itemID: item.id)
         }
         return outcome
     }
 
-    /// Update check for a novel: whether an episode exists after
-    /// the current one, decided by the current page's own next link.
-    /// The next episode body is never fetched or saved.
-    ///
-    /// Only the last saved page is confirmed (see
-    /// `isLastSavedPage`): a saved reading page with a
-    /// saved next page is skipped, and the latest last
-    /// saved page is checked instead. A reading page
-    /// that is not saved, or is itself the last saved
-    /// page, is checked as before. The last-page rule
-    /// wins over the site setting
-    /// ページが保存してある場合は再取得しない: the
-    /// last page is checked setting on or off, because
-    /// its next page has not been found yet and only
-    /// an update can find it. There is no existence
-    /// check of an unsaved next page: that would be
-    /// the same one access as fetching, so whether a
-    /// next page exists is decided by fetching (this
-    /// page's next link, and the next page itself when
-    /// it is fetched and saved). The checked page is
-    /// first checked unchanged by its metadata
-    /// validators (ETag / Last-Modified): unchanged
-    /// means no body is fetched at all. A changed page
-    /// that holds extracted text is fetched and saved
-    /// again, so its text is re-extracted and updated
-    /// with it.
-    /// The list update's novel part, shared by the
-    /// individual update, the batch update and the
-    /// background update: the next-episode check,
-    /// then body-text extraction for saved pages
-    /// that hold no text yet (from the saved data,
-    /// no fetch), within the same deadline.
-    func checkNextEpisode(
-        _ item: LinkItem, mode: UpdateMode = .screen,
-        deadline: Date? = nil,
-        heldGateHost: String? = nil,
-        heldGateToken: String? = nil
-    ) async {
-        await checkNextEpisodeBody(
-            item, mode: mode, deadline: deadline,
-            heldGateHost: heldGateHost,
-            heldGateToken: heldGateToken)
-        await NovelBodyExtractionService
-            .extractMissingSavedPages(
-                item: item, deadline: deadline)
+    /// The result of one novel update check, shared
+    /// by the screen update and the background
+    /// update: whether the checked page was fetched
+    /// as changed (取得), confirmed unchanged
+    /// (キャッシュ), or could not be confirmed
+    /// (失敗), and what the response says about the
+    /// broken-link mark. A nil mark means the
+    /// response says nothing (a login response, or
+    /// no response at all) and the mark stays.
+    struct NovelUpdateCheckOutcome: Equatable {
+        enum Kind: Equatable {
+            case fresh
+            case cache
+            case failed
+            /// A display entrance judged that no
+            /// fetch was needed (fetch condition,
+            /// auto-update interval, or a saved
+            /// page the setting spares). Nothing
+            /// was fetched and the last-checked
+            /// date does not move.
+            case skipped
+        }
+        var kind: Kind
+        var isLinkBroken: Bool?
     }
 
-    private func checkNextEpisodeBody(
+    /// How an update check was entered. A manual
+    /// or background update always fetches its one
+    /// page, as before. A display entrance (opening
+    /// the novel, moving to an episode, returning
+    /// to the retained screen, coming back to the
+    /// app) passes through the same one check, and
+    /// whether it fetches at all is judged inside
+    /// the check: the fetch condition (常時 /
+    /// Wi-Fi時のみ / キャッシュ利用 / 手動), the
+    /// domain's auto-update interval, and the
+    /// saved-page sparing rule decide, so showing
+    /// a held page never fetches on its own under
+    /// a condition that may not fetch.
+    enum UpdateCheckEntrance {
+        case manual
+        case display(
+            timing: CheckTiming, isWiFi: Bool,
+            isOnline: Bool)
+    }
+
+    /// The page the unified check confirms: the
+    /// prefetch basis page — the reading episode
+    /// on the "current page" basis, the furthest
+    /// saved episode on the "saved pages" basis,
+    /// and the base page when neither is decided
+    /// (never opened yet, or reading the contents).
+    private func updateCheckTargetURL(
+        for item: LinkItem
+    ) -> URL? {
+        let settings = domainSettings(for: item)
+        let readingURL = progress(for: item)
+            .flatMap { URL(string: $0.urlString) }
+            .flatMap {
+                isContentsURL($0, for: item) ? nil : $0
+            }
+        if settings.prefetchBasis == "loaded" {
+            return furthestSavedEpisodeURL(for: item)
+                ?? baseURL(for: item)
+        }
+        return readingURL ?? baseURL(for: item)
+    }
+
+    /// Whether a display entrance fetches, judged
+    /// in the one check (see `UpdateCheckEntrance`).
+    private func displayCheckMayFetch(
+        _ item: LinkItem, targetURL: URL,
+        timing: CheckTiming, isWiFi: Bool,
+        isOnline: Bool
+    ) -> Bool {
+        guard isOnline else { return false }
+        switch timing {
+        case .always:
+            break
+        case .wifiOnly:
+            guard isWiFi else { return false }
+        case .cache, .manual:
+            return false
+        }
+        let interval = domainSettings(for: item)
+            .autoUpdateIntervalMinutes
+        guard interval > 0 else { return false }
+        if let last = item.lastCheckedAt,
+           Date().timeIntervalSince(last)
+               < TimeInterval(interval * 60) {
+            return false
+        }
+        if let acquired =
+            lastDisplayAcquisitionByItem[item.id],
+           Date().timeIntervalSince(acquired)
+               < TimeInterval(interval * 60) {
+            return false
+        }
+        // A saved page before the last saved page
+        // is spared while the site setting is on;
+        // the last saved page is always the check
+        // target, because only the check finds
+        // whether a next episode was posted.
+        if isSkippedSavedPage(
+            for: item, pageURL: targetURL) {
+            return false
+        }
+        return true
+    }
+
+    /// The one novel update check, shared by the
+    /// screen update (individual, batch, automatic
+    /// Wi-Fi, and the novel screen's own update
+    /// entries) and the background update. A novel
+    /// used to be confirmed twice per update: once
+    /// as a site (changed or not, reachable or not)
+    /// and once for the next episode (the same
+    /// page's next link), each fetching the same
+    /// page separately. Now the page the prefetch
+    /// basis names is fetched exactly once, with no
+    /// ETag / Last-Modified shortcut, and that one
+    /// fetch answers everything: the login
+    /// judgement first, then changed-or-not in the
+    /// order previous/next link, extracted text
+    /// size/hash, and only when there is no
+    /// extracted text the HTML size/hash. Changed
+    /// (取得) saves the fetched page and its
+    /// extracted text over the held ones; unchanged
+    /// (キャッシュ) saves nothing; a login screen
+    /// or any failure saves nothing either, so a
+    /// good saved page is never overwritten by a
+    /// bad fetch. The checked page is fetched
+    /// off-screen, never by reloading the page
+    /// being read, so the reading episode, its
+    /// position and auto-advance do not move.
+    /// Prefetch itself is unchanged and runs after
+    /// this, from the same basis.
+    func checkForUpdate(
         _ item: LinkItem, mode: UpdateMode = .screen,
         deadline: Date? = nil,
-        heldGateHost: String? = nil,
-        heldGateToken: String? = nil
-    ) async {
-        let configuredTimeout = TimeInterval(
-            TimeoutSettingsStore.parameters(for: mode)
-                .nextEpisodeSeconds)
-        guard isNovel(item), let progress = progress(for: item),
-              let readingURL = URL(string: progress.urlString),
-              !isContentsURL(readingURL, for: item) else { return }
-        // Fetching uses a copy of the URL, never the
-        // reading position itself, and the position is
-        // put back afterwards if anything moved it.
-        let fetchURL: URL
-        if isSkippedSavedPage(for: item, pageURL: readingURL),
-           let lastSaved = lastSavedPageURL(for: item) {
-            fetchURL = lastSaved
-        } else {
-            fetchURL = readingURL
+        entrance: UpdateCheckEntrance = .manual
+    ) async -> NovelUpdateCheckOutcome {
+        let failed = NovelUpdateCheckOutcome(
+            kind: .failed, isLinkBroken: nil)
+        guard isNovel(item),
+              let targetURL = updateCheckTargetURL(
+                  for: item),
+              targetURL.host != nil
+        else { return failed }
+        // The same episode is never checked twice
+        // at once, whatever the entrance: join the
+        // running check for this page instead of
+        // fetching it again. Showing the page is
+        // not updated by the result either way;
+        // only the saved copy and the previous /
+        // next links move.
+        let key = item.id.uuidString + "|"
+            + PageArchiveStore.normalizedURLKey(
+                targetURL)
+        if let running = updateCheckTasks[key] {
+            return await running.value
         }
-        let checksReadingPage =
-            PageArchiveStore.normalizedURLKey(fetchURL)
-                == PageArchiveStore.normalizedURLKey(readingURL)
-        // The result names whether a page exists after
-        // the checked page. When another page was
-        // checked, the reading page's own next page is
-        // already saved, so a next episode for the
-        // reader exists whatever the checked page's
-        // result is.
-        func apply(_ exists: Bool) {
-            applyNextEpisodeExists(
-                checksReadingPage ? exists : true,
-                item: item, progress: progress)
+        if case .display(
+            let timing, let isWiFi, let isOnline
+        ) = entrance,
+           !displayCheckMayFetch(
+               item, targetURL: targetURL,
+               timing: timing, isWiFi: isWiFi,
+               isOnline: isOnline) {
+            return NovelUpdateCheckOutcome(
+                kind: .skipped, isLinkBroken: nil)
         }
-        let snapshot = snapshotReadingPosition(itemID: item.id)
+        let generation =
+            (updateCheckGenerations[item.id] ?? 0) + 1
+        updateCheckGenerations[item.id] = generation
+        let task = Task { @MainActor in
+            await self.performCheckForUpdate(
+                item, targetURL: targetURL,
+                mode: mode, deadline: deadline,
+                generation: generation)
+        }
+        updateCheckTasks[key] = task
+        let outcome = await task.value
+        if updateCheckGenerations[item.id]
+            == generation {
+            updateCheckTasks[key] = nil
+        }
+        return outcome
+    }
+
+    private func performCheckForUpdate(
+        _ item: LinkItem, targetURL: URL,
+        mode: UpdateMode, deadline: Date?,
+        generation: Int
+    ) async -> NovelUpdateCheckOutcome {
+        let failed = NovelUpdateCheckOutcome(
+            kind: .failed, isLinkBroken: nil)
+        let readingURL = progress(for: item)
+            .flatMap { URL(string: $0.urlString) }
+            .flatMap {
+                isContentsURL($0, for: item) ? nil : $0
+            }
+        guard let gateHost = targetURL.host
+        else { return failed }
+        // An older check finishing after a newer
+        // one started must not save over it.
+        func isCurrentGeneration() -> Bool {
+            updateCheckGenerations[item.id] == generation
+        }
+        let snapshot = snapshotReadingPosition(
+            itemID: item.id)
         defer {
             restoreReadingPosition(
                 itemID: item.id, snapshot: snapshot)
         }
-        // Whether a next episode exists is decided by
-        // this page's own next link only: first the
-        // saved copy, then one fetch of the page itself.
-        // The episode list and URL numbers never invent
-        // a candidate next page.
-        let savedNext = recordedNovelLinks(
-            for: item, pageURL: fetchURL)?.nextURL
-            ?? knownNextEpisodeURL(for: item, after: fetchURL)
-            ?? PageArchiveStore.savedHTML(
-            itemID: item.id, registeredURL: item.url,
-            pageURL: fetchURL).flatMap {
-                NovelLinkDetector.nextURL(
-                    fromHTML: $0, currentURL: fetchURL,
-                    store: self)
-            }
-        // The next page is already saved, so this page
-        // is not the last page: it is skipped without
-        // any check, and a next episode exists.
-        if let savedNext,
-           isSavedEpisodePage(for: item, pageURL: savedNext) {
-            apply(true)
-            return
-        }
-        let gateHost = fetchURL.host ?? ""
-        // A caller that already holds this host's slot (the
-        // background site check) hands it over instead of
-        // letting this check queue behind itself: with a
-        // simultaneous-access limit of one, acquiring the
-        // same slot again would wait for its own release.
-        // The caller keeps ownership and releases it.
-        let usesHeldGate = heldGateToken != nil
-            && heldGateHost?.lowercased() == gateHost.lowercased()
-            && NovelDomainGate.isLeaseValid(
-                host: gateHost, token: heldGateToken)
-        let gateSettings = domainSettings(forHost: gateHost)
-        let gateToken: String?
-        if usesHeldGate {
-            gateToken = heldGateToken
-        } else {
-            gateToken = await NovelDomainGate.acquire(
+        let gateSettings = domainSettings(
+            forHost: gateHost)
+        guard let gateToken = await NovelDomainGate
+            .acquire(
                 host: gateHost, settings: gateSettings,
                 priority: .update, mode: mode,
                 deadline: deadline)
-        }
+        else { return failed }
         defer {
-            if !usesHeldGate {
-                NovelDomainGate.release(
-                    host: gateHost, token: gateToken)
+            NovelDomainGate.release(
+                host: gateHost, token: gateToken)
+        }
+        guard !Task.isCancelled else { return failed }
+
+        // What is held for the checked page, before
+        // fetching: its previous/next links and the
+        // size/hash records calculated when the held
+        // HTML and extracted text were saved. A page
+        // saved before those records existed gets
+        // them calculated from its held files this
+        // once and stored; later checks compare
+        // against the stored records alone.
+        var held = PageArchiveStore
+            .contentFingerprintState(
+                itemID: item.id, registeredURL: item.url,
+                pageURL: targetURL)
+        if var state = held {
+            var calculatedHTML:
+                PageArchiveStore.ContentFingerprint?
+            var calculatedText:
+                PageArchiveStore.ContentFingerprint?
+            if state.hasArchive, state.html == nil,
+               let html = PageArchiveStore.savedHTML(
+                   itemID: item.id,
+                   registeredURL: item.url,
+                   pageURL: targetURL) {
+                calculatedHTML = PageArchiveStore
+                    .contentFingerprint(
+                        of: Data(html.utf8))
+                state.html = calculatedHTML
             }
-        }
-        guard gateToken != nil else { return }
-        // Unchanged first: the metadata file's
-        // validators answer without fetching the body.
-        let validators = NovelUnchangedCheck.groupValidators(
-            for: item, url: fetchURL)
-        if validators.etag != nil
-            || validators.lastModified != nil,
-           let unchangedTimeout = UpdateDeadline.timeout(
-            configured: configuredTimeout, deadline: deadline),
-           await NovelUnchangedCheck.isUnchanged(
-            url: fetchURL, validators: validators,
-            timeout: unchangedTimeout) {
-            apply(savedNext != nil)
-            return
-        }
-        let heldState = PageArchiveStore.savedPageState(
-            itemID: item.id, registeredURL: item.url,
-            pageURL: fetchURL)
-        if heldState.hasNovelText {
-            // Changed (or no validators to tell): fetch
-            // and save the page again through the usual
-            // path, which re-extracts and updates the
-            // held text. A login-looking result keeps
-            // the previous page and text untouched.
-            guard let timeout = UpdateDeadline.timeout(
-                configured: configuredTimeout,
-                deadline: deadline) else { return }
-            let outcome = await AutoPageFetcher
-                .fetchAndSave(
+            if state.hasNovelText,
+               state.novelText == nil,
+               let record = PageArchiveStore
+                   .loadNovelText(
+                       itemID: item.id,
+                       registeredURL: item.url,
+                       pageURL: targetURL) {
+                calculatedText = PageArchiveStore
+                    .novelTextFingerprint(record)
+                state.novelText = calculatedText
+            }
+            if calculatedHTML != nil
+                || calculatedText != nil {
+                PageArchiveStore.storeContentFingerprints(
                     itemID: item.id,
                     registeredURL: item.url,
-                    url: fetchURL, timeout: timeout,
-                    origin: .autoUpdate)
-            switch outcome {
-            case .saved(let loaded):
-                let exists = recordedNovelLinks(
-                    for: item, pageURL: fetchURL)?
-                    .nextURL != nil
-                    || NovelLinkDetector.nextURL(
-                        fromHTML: loaded.html,
-                        currentURL: loaded.finalURL,
-                        store: self) != nil
-                apply(exists)
-            case .loginPage, .saveFailed, .fetchFailed:
-                break
+                    pageURL: targetURL,
+                    html: calculatedHTML,
+                    novelText: calculatedText)
             }
-            return
+            held = state
         }
+        let recorded = recordedNovelLinks(
+            for: item, pageURL: targetURL)
+        var heldPrevious = recorded?.previousURL
+        var heldNext = recorded?.nextURL
+            ?? knownNextEpisodeURL(
+                for: item, after: targetURL)
+        if recorded == nil {
+            // No save-time record at all (a record
+            // with a nil side means that side truly
+            // has no link, and is trusted as-is): the held text record, then the
+            // held HTML, name the links. This reads
+            // the held page only when no record
+            // answers, never as the comparison.
+            if let record = PageArchiveStore
+                .loadNovelText(
+                    itemID: item.id,
+                    registeredURL: item.url,
+                    pageURL: targetURL) {
+                heldPrevious = heldPrevious
+                    ?? record.previousURL
+                heldNext = heldNext ?? record.nextURL
+            }
+            if (heldPrevious == nil || heldNext == nil),
+               let html = PageArchiveStore.savedHTML(
+                   itemID: item.id,
+                   registeredURL: item.url,
+                   pageURL: targetURL) {
+                let links = NovelLinkDetector.judgeHTML(
+                    html: html, currentURL: targetURL,
+                    item: item, store: self)
+                heldPrevious = heldPrevious
+                    ?? links.previous
+                heldNext = heldNext ?? links.next
+            }
+        }
+
+        let configuredTimeout = TimeInterval(
+            TimeoutSettingsStore.parameters(for: mode)
+                .updateCheckSeconds)
         guard let timeout = UpdateDeadline.timeout(
             configured: configuredTimeout,
-            deadline: deadline) else { return }
-        var request = URLRequest(url: fetchURL)
-        request.cachePolicy = .reloadRevalidatingCacheData
-        request.timeoutInterval = timeout
-        guard let (data, _) = try? await BrowserCookieSession.data(for: request)
-        else { return }
-        let html = String(decoding: data, as: UTF8.self)
-        let exists = NovelLinkDetector.nextURL(
-            fromHTML: html, currentURL: fetchURL,
-            store: self) != nil
-        apply(exists)
+            deadline: deadline) else { return failed }
+        // The one fetch. The archive is captured
+        // unsaved: nothing is overwritten until the
+        // judgement below says the page changed.
+        guard let loaded = await PageSaver.load(
+            itemID: item.id, registeredURL: item.url,
+            url: targetURL, timeout: timeout,
+            save: false, captureArchiveData: true,
+            origin: .autoUpdate,
+            acceptResult: {
+                NovelDomainGate.isLeaseValid(
+                    host: gateHost, token: gateToken)
+                    && !Task.isCancelled
+                    && isCurrentGeneration()
+            })
+        else { return failed }
+        guard !Task.isCancelled else { return failed }
+        if let statusCode = loaded.statusCode,
+           UpdateLinkBrokenJudgement.isErrorStatus(statusCode) {
+            return NovelUpdateCheckOutcome(
+                kind: .failed,
+                isLinkBroken: UpdateLinkBrokenJudgement
+                    .isBroken(statusCode: statusCode))
+        }
+        guard let archiveData = loaded.archiveData,
+              let html = PageArchiveStore
+                  .mainResourceHTML(from: archiveData)
+        else {
+            return NovelUpdateCheckOutcome(
+                kind: .failed, isLinkBroken: false)
+        }
+        // The login judgement first: a login screen
+        // is a failure and overwrites nothing, and
+        // the broken-link mark stays as it was.
+        let loginAssessment = LoginPageDetector.assess(
+            url: loaded.finalURL, html: html)
+        LoginPageDetector.recordDiagnostic(
+            url: loaded.finalURL,
+            assessment: loginAssessment,
+            entrance: PageArchiveStore.SaveOrigin
+                .autoUpdate.rawValue)
+        guard !loginAssessment.isLikelyLoginPage else {
+            return failed
+        }
+
+        let links = NovelLinkDetector.judgeHTML(
+            html: html, currentURL: loaded.finalURL,
+            item: item, store: self)
+        // Compare-only extraction: no contents
+        // record is written for a page that may
+        // turn out unchanged.
+        let compared = await NovelBodyExtractionService
+            .prepare(
+                itemID: item.id,
+                registeredURL: item.url,
+                pageURL: loaded.finalURL,
+                archiveData: archiveData,
+                shouldRecordContentsPage: false)
+        guard !Task.isCancelled else { return failed }
+
+        func sameLink(_ lhs: URL?, _ rhs: URL?) -> Bool {
+            switch (lhs, rhs) {
+            case (nil, nil): return true
+            case let (lhs?, rhs?):
+                return PageArchiveStore
+                    .normalizedURLKey(lhs)
+                    == PageArchiveStore
+                        .normalizedURLKey(rhs)
+            default: return false
+            }
+        }
+        // Changed-or-not, in priority order: the
+        // previous/next links, then the extracted
+        // text as a whole (body, episode title,
+        // chapter heading, image links) by size and
+        // hash, then — only with no held text, or
+        // when this fetch could not be extracted —
+        // the HTML by size and hash. HTML changing
+        // around an unchanged novel body is not a
+        // change. No held page at all is a fetch.
+        let isFresh: Bool
+        if held == nil {
+            isFresh = true
+        } else if !sameLink(heldPrevious, links.previous)
+            || !sameLink(heldNext, links.next) {
+            isFresh = true
+        } else if held?.hasNovelText == true,
+                  let record = compared.record {
+            let candidate = PageArchiveStore
+                .novelTextFingerprint(record)
+            isFresh = candidate == nil
+                || held?.novelText == nil
+                || candidate != held?.novelText
+        } else if held?.hasArchive == true {
+            let candidate = PageArchiveStore
+                .htmlFingerprint(archiveData: archiveData)
+            isFresh = candidate == nil
+                || held?.html == nil
+                || candidate != held?.html
+        } else {
+            isFresh = true
+        }
+
+        func applyNextEpisode() {
+            guard let progress = progress(for: item),
+                  URL(string: progress.urlString).map({
+                      !isContentsURL($0, for: item)
+                  }) ?? false
+            else { return }
+            let checksReadingPage = readingURL.map {
+                PageArchiveStore.normalizedURLKey($0)
+                    == PageArchiveStore
+                        .normalizedURLKey(targetURL)
+            } ?? false
+            let exists: Bool
+            if checksReadingPage {
+                exists = links.next != nil
+            } else if let readingURL {
+                exists = recordedNovelLinks(
+                    for: item, pageURL: readingURL)?
+                    .nextURL != nil
+                    || knownNextEpisodeURL(
+                        for: item, after: readingURL)
+                        != nil
+            } else {
+                exists = links.next != nil
+            }
+            applyNextEpisodeExists(
+                exists, item: item, progress: progress)
+        }
+
+        if !isFresh {
+            guard isCurrentGeneration() else {
+                return failed
+            }
+            recordEpisodeLinks(
+                itemID: item.id,
+                current: loaded.finalURL,
+                previous: links.previous,
+                next: links.next)
+            applyNextEpisode()
+            await NovelBodyExtractionService
+                .extractMissingSavedPages(
+                    item: item, deadline: deadline)
+            PageDiagnostic.record(
+                "小説更新確認 結果=キャッシュ")
+            return NovelUpdateCheckOutcome(
+                kind: .cache, isLinkBroken: false)
+        }
+
+        // Changed: save the fetched page over the
+        // held one. Extraction runs again with
+        // contents recording, exactly as an
+        // ordinary save. When this
+        // fetch could not be extracted but held
+        // text exists, the held text is kept rather
+        // than dropped for a page whose body could
+        // not be read.
+        let prepared = await NovelBodyExtractionService
+            .prepare(
+                itemID: item.id,
+                registeredURL: item.url,
+                pageURL: loaded.finalURL,
+                archiveData: archiveData)
+        guard !Task.isCancelled,
+              isCurrentGeneration(),
+              NovelDomainGate.isLeaseValid(
+                  host: gateHost, token: gateToken)
+        else { return failed }
+        let saved = PageArchiveStore.save(
+            itemID: item.id, registeredURL: item.url,
+            pageURL: loaded.finalURL, data: archiveData,
+            etag: loaded.etag,
+            lastModified: loaded.lastModified,
+            novelExtraction: prepared.record,
+            novelLinkRecord: prepared.linkRecord,
+            discardPageData: prepared.discardPageData,
+            preserveNovelText: prepared.record == nil
+                && held?.hasNovelText == true,
+            origin: .autoUpdate)
+        guard saved,
+              PageArchiveStore.savedPageState(
+                  itemID: item.id,
+                  registeredURL: item.url,
+                  pageURL: loaded.finalURL).isComplete
+        else {
+            return NovelUpdateCheckOutcome(
+                kind: .failed, isLinkBroken: false)
+        }
+        recordEpisodeLinks(
+            itemID: item.id, current: loaded.finalURL,
+            previous: links.previous, next: links.next)
+        noteRememberedTotal(for: item)
+        noteSavedPagesChanged(for: item)
+        applyNextEpisode()
+        await NovelBodyExtractionService
+            .extractMissingSavedPages(
+                item: item, deadline: deadline)
+        PageDiagnostic.record(
+            "小説更新確認 結果=取得")
+        return NovelUpdateCheckOutcome(
+            kind: .fresh, isLinkBroken: false)
     }
 
     private func applyNextEpisodeExists(
@@ -3860,6 +4184,36 @@ final class NovelStore: ObservableObject {
         progressByItem[item.id.uuidString] = updated
     }
 
+}
+
+
+/// What an update response says about the
+/// broken-link mark, one judgement for the screen
+/// update and the background update, novels and
+/// ordinary sites alike: a page that came back
+/// clears the mark, a "no such page" answer sets
+/// it, and a login-required answer says nothing
+/// (the page may well exist behind the login), so
+/// the mark stays. No response at all also says
+/// nothing; callers keep the mark then too.
+enum UpdateLinkBrokenJudgement {
+    /// The one error-status judgement: a response
+    /// of 400 or more is an error page, never a
+    /// page to save, record or show as the work.
+    /// Every entrance (display, unified check,
+    /// prefetch, pending fetch, background check)
+    /// asks here instead of comparing on its own.
+    static func isErrorStatus(_ statusCode: Int) -> Bool {
+        statusCode >= 400
+    }
+
+    static func isBroken(statusCode: Int) -> Bool? {
+        if statusCode == 401 || statusCode == 403
+            || statusCode == 405 {
+            return nil
+        }
+        return isErrorStatus(statusCode)
+    }
 }
 
 // MARK: - Link detection (generic, DOM only; no crawling or prefetching)
@@ -4721,7 +5075,9 @@ final class NovelBrowserController: ObservableObject {
     /// for this reading session. Kept across episode
     /// moves; each new page shows its extracted text
     /// when it has one, and the page itself when not.
-    @Published private(set) var isTextDisplay = false
+    @Published private(set) var isTextDisplay = false {
+        didSet { page?.novelTextPriority = isTextDisplay }
+    }
     /// An unsaved-episode move waiting for the
     /// mobile-data confirmation. The bar presents
     /// it; auto advance waits here instead of
@@ -4746,6 +5102,12 @@ final class NovelBrowserController: ObservableObject {
                 timing: .always, isOnline: true,
                 isWiFi: false)
         }
+    /// Asks the owner to pass this display
+    /// entrance through the one unified update
+    /// check (episode moves, link moves judged
+    /// here). Set by BrowserView; whether it
+    /// fetches is judged inside the check.
+    var displayCheckRequest: (LinkItem) -> Void = { _ in }
     private var pendingTextScrollRatio: Double?
     /// Reading place carried back from body text
     /// to the saved page by ratio, applied by
@@ -4968,25 +5330,12 @@ final class NovelBrowserController: ObservableObject {
     }
 
     /// Title of the page being shown, for
-    /// handing a linked page over to the
+    /// handing the shown page over to the
     /// new-registration screen.
     var currentPageTitle: String {
         (page?.webView.title ?? "")
             .trimmingCharacters(
                 in: .whitespacesAndNewlines)
-    }
-
-    /// The page being shown is another page
-    /// reached through a link, not this novel's
-    /// episode or contents: the link judgement
-    /// has run and counted it as neither. While
-    /// browsing the contents, contents paging
-    /// stays this novel's own page.
-    var isShowingAnotherPage: Bool {
-        isDetermined && !isBrowsingContents
-            && !links.isEpisodePage
-            && !links.isContentsPage
-            && currentPageURL != nil
     }
 
     /// The owner applied a base-page move (or edited the
@@ -5090,6 +5439,7 @@ final class NovelBrowserController: ObservableObject {
         } else {
             isTextDisplay = false
         }
+        displayCheckRequest(updated)
     }
 
     /// Into body-text display for the shown page.
@@ -5373,6 +5723,12 @@ final class NovelBrowserController: ObservableObject {
             .dropFirst()
             .sink { [weak self] _ in self?.wake() }
             .store(in: &pageCancellables)
+        NovelStore.shared.$episodeChainsByItem
+            .dropFirst()
+            .sink { [weak self] _ in
+                self?.mergeRecordedLinks()
+            }
+            .store(in: &pageCancellables)
     }
     private var scannedURL: URL?
     private var restoredURL: URL?
@@ -5410,8 +5766,48 @@ final class NovelBrowserController: ObservableObject {
     private var pendingBaseShift:
         (target: URL, baseEpisode: Int)?
 
+    /// The unified check (or prefetch) recorded
+    /// new previous / next relations behind the
+    /// shown page: adopt them for the episode
+    /// being read, so a newly posted next episode
+    /// becomes tappable without replacing what is
+    /// shown. The recorded relations are the ones
+    /// save time judged; the shown page itself is
+    /// not rescanned or reloaded for this.
+    private func mergeRecordedLinks() {
+        guard let item, let currentURL,
+              isDetermined, links.isEpisodePage,
+              !isBrowsingContents,
+              let recorded = NovelStore.shared
+                  .recordedNovelLinks(
+                      for: item, pageURL: currentURL)
+        else { return }
+        if links.previous != recorded.previousURL
+            || links.next != recorded.nextURL {
+            links.previous = recorded.previousURL
+            links.next = recorded.nextURL
+            updateCurrentEpisode()
+            wake()
+        }
+    }
+
     func start(item: LinkItem, page: WebPage) {
         if self.item?.id == item.id, self.page === page, task != nil {
+            // A retained screen shown again is a
+            // display entrance: the opening
+            // display is re-read and applied to
+            // the page being read, and the one
+            // unified check runs behind it.
+            self.item = item
+            isTextDisplay = NovelStore.shared
+                .openingDisplay(for: item).isText
+            textShowsImages = NovelStore.shared
+                .openingTextShowsImages(for: item)
+            page.novelTextPriority = isTextDisplay
+            if currentURL != nil {
+                applyOpeningDisplayToCurrentPage()
+            }
+            displayCheckRequest(item)
             wake()
             return
         }
@@ -5460,6 +5856,8 @@ final class NovelBrowserController: ObservableObject {
         lastStyleSignature = ""
         lastStyledURL = nil
         observePage(page)
+        page.novelTextPriority = isTextDisplay
+        displayCheckRequest(item)
         task = Task { [weak self] in
             guard let self else { return }
             var iterator = self.wakeStream
@@ -5812,6 +6210,7 @@ final class NovelBrowserController: ObservableObject {
            NovelLinkDetector.isSamePage(currentURL, url),
            links.isEpisodePage {
             applyOpeningDisplayToCurrentPage()
+            displayCheckRequest(item)
             return true
         }
         // Same judgement as every explicit move.
@@ -5847,14 +6246,22 @@ final class NovelBrowserController: ObservableObject {
     private func applyOpeningDisplayToCurrentPage() {
         guard let page, let currentURL else { return }
         if isTextDisplay {
-            if !page.showingNovelText,
-               let record = currentNovelText {
-                pendingTextScrollRatio =
-                    scrollMetrics(page: page).ratio
-                pendingPageScrollRatio = nil
-                page.showNovelText(
-                    record, pageURL: currentURL,
-                    showImages: textShowsImages)
+            if !page.showingNovelText {
+                if let record = currentNovelText {
+                    pendingTextScrollRatio =
+                        scrollMetrics(page: page).ratio
+                    pendingPageScrollRatio = nil
+                    page.showNovelText(
+                        record, pageURL: currentURL,
+                        showImages: textShowsImages)
+                } else {
+                    // No record yet: extraction from
+                    // the saved data decides, under
+                    // the gate, before the page
+                    // shows as the fallback.
+                    page.beginDisplayExtraction(
+                        pageURL: currentURL)
+                }
             }
         } else if page.showingNovelText,
                   !switchToPageDisplay(
@@ -5927,8 +6334,11 @@ final class NovelBrowserController: ObservableObject {
                 if allowUnsavedFetch {
                     page.loadUnsavedPage(url: url)
                 } else {
-                    page.webView.load(request)
+                    page.loadDisplayRequest(request)
                 }
+            }
+            if let item = self.item {
+                self.displayCheckRequest(item)
             }
             self.wake()
         }
@@ -6037,6 +6447,18 @@ final class NovelBrowserController: ObservableObject {
 
     private func scan(page: WebPage, item: LinkItem, currentURL url: URL) async {
         let store = NovelStore.shared
+        if page.showingFailureContent {
+            // The fixed failure content is not a
+            // page of the work: no links are judged
+            // from it and the reading position does
+            // not move to it.
+            links = NovelLinkSet()
+            scannedURL = url
+            currentURL = url
+            isDetermined = true
+            scanAttempts = 0
+            return
+        }
         // Only inspect the page already being displayed; never crawl ahead.
         lastScanAttemptAt = Date()
         let atContents = store.isContentsURL(url, for: item)
@@ -6232,6 +6654,10 @@ final class NovelBrowserController: ObservableObject {
         reloadRestoreY = nil
         countdown = nil
         setRemainingSeconds(nil)
+        // A page reached by a link, back / forward
+        // or a form is a display entrance too: the
+        // one unified check, behind the shown page.
+        displayCheckRequest(item)
     }
 
     /// Re-extracts the shown page's links and adopts
@@ -7218,6 +7644,12 @@ final class NovelPrefetchCoordinator: ObservableObject {
             "先取り", result: "開始",
             counts: "対象=\(novels.count)")
         bodyFailureIDs.subtract(novels.map(\.id))
+        // Cancellation marks from an earlier run do
+        // not carry into this one. A mark set during
+        // this run stays until the run ends, so
+        // stopping a site whose prefetch has not
+        // been reached yet still stops it.
+        cancelledIDs.subtract(novels.map(\.id))
         var hosts: [String] = []
         var byHost: [String: [LinkItem]] = [:]
         for item in novels {
@@ -7302,7 +7734,6 @@ final class NovelPrefetchCoordinator: ObservableObject {
         let settings = store.domainSettings(for: item)
         let count = settings.prefetchCount(for: context)
         guard count > 0, let host = item.url?.host else { return }
-        cancelledIDs.remove(item.id)
         runningIDs.insert(item.id)
         progress[item.id] = NovelPrefetchProgress(done: 0, total: count)
         reportEpisodeProgress(item.id)
@@ -7467,20 +7898,13 @@ final class NovelPrefetchCoordinator: ObservableObject {
     /// "no next": it is judged again on the next run.
     ///
     /// Saved pages are followed through their recorded
-    /// relations and saved copy only, with no change
-    /// check: a saved page whose next page is saved is
-    /// skipped. When a saved copy exists but its next
-    /// link cannot be read from it, that page is the
-    /// last saved page as far as the records tell, so
-    /// with the site setting
-    /// ページが保存してある場合は再取得しない off
-    /// it alone is loaded again with the unchanged
-    /// check bypassed: a 304 would hand back the same
-    /// unreadable saved HTML and prefetching would
-    /// fetch nothing, every time. With the setting
-    /// on, the saved page is not loaded again either,
-    /// and prefetching stops there until a page is
-    /// fetched by hand or a next link is recorded.
+    /// relations and saved copy only: a saved page
+    /// whose next page is saved is skipped. When a
+    /// saved copy exists but its next link cannot be
+    /// read from it, that page is the last saved page
+    /// as far as the records tell, so it alone is
+    /// loaded again to read its next link; the load
+    /// itself is not saved over the held copy.
     private func candidateNext(after base: URL, item: LinkItem, host: String,
                                settings: NovelDomainSettings,
                                mode: UpdateMode,
@@ -7489,7 +7913,6 @@ final class NovelPrefetchCoordinator: ObservableObject {
         if store.isContentsURL(base, for: item) {
             return nil
         }
-        var savedCopyUnreadable = false
         if let recordedNext = store.recordedNovelLinks(
             for: item, pageURL: base)?.nextURL
             ?? store.knownNextEpisodeURL(
@@ -7504,12 +7927,10 @@ final class NovelPrefetchCoordinator: ObservableObject {
                     itemID: item.id, from: base, to: next)
                 return next
             }
-            savedCopyUnreadable = true
         }
         guard let loaded = await fetchPage(
             base, item: item, host: host, settings: settings,
-            mode: mode, deadline: deadline, save: false,
-            bypassUnchangedCheck: savedCopyUnreadable)
+            mode: mode, deadline: deadline, save: false)
         else { return nil }
         guard let next = NovelLinkDetector.nextURL(fromHTML: loaded.html, currentURL: base, item: item, store: store)
         else { return nil }
@@ -7526,18 +7947,36 @@ final class NovelPrefetchCoordinator: ObservableObject {
                         mode: mode, deadline: deadline, save: true)
     }
 
+    /// The held saved copy's HTML under any
+    /// same-URL registration, for handing a skipped
+    /// saved page back without touching the network.
+    private func groupSavedHTML(
+        for item: LinkItem, url: URL
+    ) -> String? {
+        for registration in NovelStore.shared
+            .sameURLRegistrations(for: item) {
+            if let html = PageArchiveStore.savedHTML(
+                itemID: registration.id,
+                registeredURL: registration.url,
+                pageURL: url) {
+                return html
+            }
+        }
+        return nil
+    }
+
     /// One gated load through the shared page saver: the page is
     /// opened in a browser and saved exactly like a page the user
     /// opens, images included. A skipped saved page
     /// (see `NovelStore.isSkippedSavedPage`: before
     /// the last saved page while the site setting
     /// ページが保存してある場合は再取得しない is
-    /// on) is not touched at all — no conditional
-    /// check and no re-fetch; the held copy is handed
-    /// back as unchanged (304), so following its next
-    /// link does not consume the prefetch count. The
-    /// last saved page is checked unchanged or loaded
-    /// again setting on or off. Failures, timeouts and loads that outlive the
+    /// on) is not touched at all; the held copy is
+    /// handed back as unchanged (304), so following
+    /// its next link does not consume the prefetch
+    /// count. The last saved page is loaded again
+    /// setting on or off, to read its next link.
+    /// Failures, timeouts and loads that outlive the
     /// domain lease return nil without saving, so the next update
     /// retries the same page. A login-looking result never
     /// replaces the previous saved body, and a save that did
@@ -7547,14 +7986,13 @@ final class NovelPrefetchCoordinator: ObservableObject {
                            settings: NovelDomainSettings,
                            mode: UpdateMode,
                            deadline: Date,
-                           save: Bool,
-                           bypassUnchangedCheck: Bool = false) async -> PageSaver.LoadedPage? {
+                           save: Bool) async -> PageSaver.LoadedPage? {
         // Skipped saved page: hand back the held copy
         // without taking a domain slot or touching the
         // network at all.
         if NovelStore.shared.isSkippedSavedPage(
             for: item, pageURL: url) {
-            let html = NovelUnchangedCheck.groupSavedHTML(
+            let html = groupSavedHTML(
                 for: item, url: url) ?? ""
             return PageSaver.LoadedPage(
                 html: html, finalURL: url, statusCode: 304)
@@ -7567,49 +8005,9 @@ final class NovelPrefetchCoordinator: ObservableObject {
         if cancelledIDs.contains(item.id) { return nil }
         let configuredTimeout = TimeInterval(
             parameters.prefetchSeconds)
-        guard var timeout = UpdateDeadline.timeout(
+        guard let timeout = UpdateDeadline.timeout(
             configured: configuredTimeout,
             deadline: deadline) else { return nil }
-        // Unchanged check first, so a saved page that has not
-        // changed is not loaded and saved all over again.
-        // Validators may sit under a same-URL registration,
-        // so the group is consulted, not only this site.
-        let validators = NovelUnchangedCheck.groupValidators(for: item, url: url)
-        if !bypassUnchangedCheck,
-           validators.etag != nil || validators.lastModified != nil {
-            if await NovelUnchangedCheck.isUnchanged(
-                url: url, validators: validators,
-                timeout: timeout) {
-                // Unchanged: no body is fetched. A
-                // text-only page (page data discarded
-                // after extraction) has no saved HTML;
-                // its recorded links carry the chain,
-                // so an empty HTML with the 304 is
-                // enough and the page is not fetched
-                // and saved all over again.
-                if let html = NovelUnchangedCheck.groupSavedHTML(
-                    for: item, url: url) {
-                    return PageSaver.LoadedPage(
-                        html: html, finalURL: url,
-                        statusCode: 304)
-                }
-                if NovelUnchangedCheck.groupHasNovelText(for: item, url: url) {
-                    return PageSaver.LoadedPage(
-                        html: "", finalURL: url,
-                        statusCode: 304)
-                }
-            }
-            if cancelledIDs.contains(item.id) { return nil }
-            guard NovelDomainGate.isLeaseValid(host: host, token: token)
-            else { return nil }
-        }
-        // The unchanged check may have used part of the
-        // remaining time; the load itself gets only what
-        // is left, not a fresh per-page timeout.
-        guard let remainingTimeout = UpdateDeadline.timeout(
-            configured: configuredTimeout,
-            deadline: deadline) else { return nil }
-        timeout = remainingTimeout
         if save {
             let outcome = await AutoPageFetcher.fetchAndSave(
                 itemID: item.id, registeredURL: item.url,
@@ -7648,81 +8046,21 @@ final class NovelPrefetchCoordinator: ObservableObject {
     }
 }
 
-/// The one unchanged judgement for a held novel
-/// page, shared by prefetch and the next-episode
-/// update check: validators from the page's
-/// metadata file (under any same-URL registration),
-/// and a conditional request that answers without
-/// fetching the body when nothing changed.
+/// The one conditional request an unchanged
+/// judgement is made with, shared by the screen
+/// site update check (`CheckValidatorStore`):
+/// HEAD first, a conditional GET when HEAD is
+/// refused (405 / 501), `If-None-Match` only when
+/// the ETag is included, `If-Modified-Since`
+/// whenever a Last-Modified is held. The body is
+/// never used; the response alone carries the
+/// judgement and any refreshed validators.
+/// Prefetch does not use it: a saved page is
+/// followed through its records and saved copy,
+/// and the last saved page is loaded again to
+/// read its next link.
 @MainActor
-enum NovelUnchangedCheck {
-    /// ETag / Last-Modified held for this page under any
-    /// same-URL registration.
-    static func groupValidators(
-        for item: LinkItem, url: URL
-    ) -> (etag: String?, lastModified: String?) {
-        for registration in NovelStore.shared
-            .sameURLRegistrations(for: item) {
-            let validators = PageArchiveStore.validators(
-                itemID: registration.id,
-                registeredURL: registration.url, pageURL: url)
-            if validators.etag != nil
-                || validators.lastModified != nil {
-                return validators
-            }
-        }
-        return (nil, nil)
-    }
-
-    static func groupHasNovelText(
-        for item: LinkItem, url: URL
-    ) -> Bool {
-        NovelStore.shared.sameURLRegistrations(for: item)
-            .contains {
-                PageArchiveStore.savedPageState(
-                    itemID: $0.id,
-                    registeredURL: $0.url,
-                    pageURL: url).hasNovelText
-            }
-    }
-
-    static func groupSavedHTML(
-        for item: LinkItem, url: URL
-    ) -> String? {
-        for registration in NovelStore.shared
-            .sameURLRegistrations(for: item) {
-            if let html = PageArchiveStore.savedHTML(
-                itemID: registration.id,
-                registeredURL: registration.url, pageURL: url) {
-                return html
-            }
-        }
-        return nil
-    }
-
-    /// Conditional request judgement, like the update
-    /// check's: HEAD first (GET when HEAD is refused),
-    /// and when both validators are held but the ETag did
-    /// not match, one retry with Last-Modified only,
-    /// because some servers vary the ETag between edge
-    /// copies of an unchanged page.
-    static func isUnchanged(
-        url: URL,
-        validators: (etag: String?, lastModified: String?),
-        timeout: TimeInterval
-    ) async -> Bool {
-        if await conditionalStatus(
-            url: url, validators: validators,
-            includeETag: true, timeout: timeout) == 304 {
-            return true
-        }
-        guard validators.etag != nil,
-              validators.lastModified != nil else { return false }
-        return await conditionalStatus(
-            url: url, validators: validators,
-            includeETag: false, timeout: timeout) == 304
-    }
-
+enum ConditionalPageRequest {
     /// The one conditional request for an unchanged
     /// judgement, shared with the site update check
     /// (`CheckValidatorStore`): HEAD first, a
@@ -7774,17 +8112,6 @@ enum NovelUnchangedCheck {
         return response as? HTTPURLResponse
     }
 
-    static func conditionalStatus(
-        url: URL,
-        validators: (etag: String?, lastModified: String?),
-        includeETag: Bool, timeout: TimeInterval
-    ) async -> Int? {
-        await conditionalResponse(
-            url: url, etag: validators.etag,
-            lastModified: validators.lastModified,
-            includeETag: includeETag,
-            timeout: timeout)?.statusCode
-    }
 }
 
 // MARK: - Novel settings section
