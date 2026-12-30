@@ -3642,26 +3642,23 @@ struct BackupSettingsSection: View {
     /// save anything back over those changes.
     var onCleanupFinished: @MainActor () -> Void = {}
     @ObservedObject private var store = BackupSettingsStore.shared
-    /// One folder picker for both purposes. Two
-    /// fileImporters and a sheet competed for
-    /// presentation inside the settings sheet:
-    /// choosing a sync folder dismissed the whole
-    /// settings sheet back to the list instead of
-    /// showing the name entry. The picker and the
-    /// name-entry push hang off the first row, not
-    /// the section: a presentation modifier on a
-    /// Form section makes SwiftUI treat the whole
+    /// One folder picker per button row, hanging
+    /// off the row that opens it. A single picker
+    /// on the first row never presented when the
+    /// sync-destination row was tapped after
+    /// scrolling, because its host row was off
+    /// screen. The name entry after choosing a
+    /// sync folder is a push, not a sheet, so the
+    /// two pickers no longer compete with a sheet
+    /// presentation. Neither picker hangs off the
+    /// section: a presentation modifier on a Form
+    /// section makes SwiftUI treat the whole
     /// section as one row, which put the header
     /// inside the card, dropped the separators and
     /// centered the buttons.
-    @State private var folderPickerPurpose:
-        FolderPickerPurpose?
+    @State private var showingBackupFolderPicker = false
+    @State private var showingSyncFolderPicker = false
     @State private var pendingSyncFolder: PendingSyncFolder?
-
-    private enum FolderPickerPurpose {
-        case backupFolder
-        case syncDestination
-    }
     @State private var syncEditMode: EditMode = .inactive
     /// Orphan-cleanup count / size for the row below. Loaded
     /// when the row appears (and after a backup finishes), not
@@ -3682,7 +3679,7 @@ struct BackupSettingsSection: View {
     var body: some View {
         Section("バックアップ") {
             Button {
-                folderPickerPurpose = .backupFolder
+                showingBackupFolderPicker = true
             } label: {
                 HStack {
                     Label("保存先フォルダ", systemImage: "folder")
@@ -3693,34 +3690,12 @@ struct BackupSettingsSection: View {
                 .settingsActionRowLabel()
             }
             .fileImporter(
-                isPresented: Binding(
-                    get: { folderPickerPurpose != nil },
-                    set: {
-                        if !$0 { folderPickerPurpose = nil }
-                    }),
+                isPresented: $showingBackupFolderPicker,
                 allowedContentTypes: [.folder]
             ) { result in
-                let purpose = folderPickerPurpose
-                folderPickerPurpose = nil
                 guard case .success(let url) = result
                 else { return }
-                switch purpose {
-                case .backupFolder:
-                    store.setFolder(url)
-                case .syncDestination:
-                    pendingSyncFolder =
-                        PendingSyncFolder(url: url)
-                case nil:
-                    break
-                }
-            }
-            // The name entry is pushed, not sheeted: a
-            // sheet presented right after the folder
-            // picker dismissed the settings sheet
-            // itself back to the list.
-            .navigationDestination(item: $pendingSyncFolder) {
-                pending in
-                SyncDestinationAddView(folderURL: pending.url)
+                store.setFolder(url)
             }
             Picker("世代数", selection: $store.generations) {
                 ForEach(
@@ -3880,12 +3855,33 @@ struct BackupSettingsSection: View {
                 }
                 HStack {
                     Button {
-                        folderPickerPurpose =
-                            .syncDestination
+                        showingSyncFolderPicker = true
                     } label: {
                         Label(
                             "同期コピー先を追加",
                             systemImage: "plus")
+                    }
+                    .fileImporter(
+                        isPresented:
+                            $showingSyncFolderPicker,
+                        allowedContentTypes: [.folder]
+                    ) { result in
+                        guard case .success(let url) =
+                                result
+                        else { return }
+                        pendingSyncFolder =
+                            PendingSyncFolder(url: url)
+                    }
+                    // The name entry is pushed, not
+                    // sheeted: a sheet presented right
+                    // after the folder picker dismissed
+                    // the settings sheet itself back
+                    // to the list.
+                    .navigationDestination(
+                        item: $pendingSyncFolder
+                    ) { pending in
+                        SyncDestinationAddView(
+                            folderURL: pending.url)
                     }
                     Spacer()
                     if store.syncDestinations.count > 1 {
