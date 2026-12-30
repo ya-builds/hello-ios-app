@@ -238,6 +238,24 @@ struct NovelDomainSettings: Codable, Equatable {
     /// the explicit registration button or a reset.
     var contentsPreviousWording: [NovelWording] = []
     var contentsNextWording: [NovelWording] = []
+    /// Wordings naming the link that starts the
+    /// work from its first episode on the contents
+    /// page (「1話目から読む」 and the like), judged
+    /// against the link's text, id and class like
+    /// the other wordings. A contents page may
+    /// show a continue / latest-episode link, or
+    /// the last-read episode, before the episode
+    /// list, so the first episode link in page
+    /// order is not always the first episode;
+    /// a link matching one of these wordings is
+    /// the first episode ahead of page order.
+    /// Optional like the body markers: older data
+    /// decodes as unrecorded, existing domains are
+    /// never filled in automatically, and the
+    /// initial set enters only through the explicit
+    /// registration button or a reset. Empty means
+    /// page order decides, as before.
+    var firstEpisodeWording: [NovelWording]? = nil
     /// Optional patterns a previous/next link target must
     /// match (partial match against path + query). When
     /// several are registered, matching any one is enough;
@@ -312,6 +330,9 @@ struct NovelDomainSettings: Codable, Equatable {
     /// site following its domain uses this value.
     var openingDisplay: String? = nil
 
+    var effectiveFirstEpisodeWording: [NovelWording] {
+        (firstEpisodeWording ?? []).filter { !$0.isEmpty }
+    }
     var effectiveChapterTitleWording: [NovelWording] {
         (chapterTitleWording ?? []).filter { !$0.isEmpty }
     }
@@ -402,6 +423,7 @@ struct NovelDomainSettings: Codable, Equatable {
         settings.contentsPreviousWording =
             initialPreviousWording
         settings.contentsNextWording = initialNextWording
+        settings.firstEpisodeWording = []
         settings.chapterTitleWording = []
         settings.chapterHeadingWording = []
         settings.bodyStartWording = []
@@ -417,6 +439,21 @@ struct NovelDomainSettings: Codable, Equatable {
     /// inside the body, so it is included as written).
     static func kakuyomuInitial() -> NovelDomainSettings {
         var settings = initial()
+        // The work page's fixed read button reads
+        // 「1話目から読む」 until reading starts and
+        // 「続きから読む」 after, and the last-read
+        // episode is shown above the contents, so
+        // page order alone can name a later episode
+        // first. The button wording names the first
+        // episode ahead of page order.
+        settings.firstEpisodeWording = [
+            NovelWording(
+                text: "1話目から読む",
+                matchKind: .contains),
+            NovelWording(
+                text: "1話目を読む",
+                matchKind: .contains),
+        ]
         settings.chapterTitleWording = [
             NovelWording(
                 text: "widget-episodeTitle",
@@ -500,6 +537,11 @@ struct NovelDomainSettings: Codable, Equatable {
             settings.previousWording
         settings.contentsNextWording =
             settings.nextWording
+        // No first-episode wording is confirmed for
+        // this domain yet, so none is registered:
+        // page order decides until one is entered
+        // in the domain settings.
+        settings.firstEpisodeWording = []
         settings.episodeRegexPatterns = [
             #"^https://www\.alphapolis\.co\.jp/novel/[0-9]+/[0-9]+/episode/[0-9]+/?$"#,
         ]
@@ -550,6 +592,7 @@ struct NovelDomainSettings: Codable, Equatable {
             settings.previousWording
         settings.contentsNextWording =
             settings.nextWording
+        settings.firstEpisodeWording = []
         settings.episodeRegexPatterns = [
             #"^https://www\.berrys-cafe\.jp/book/[^/]+/[0-9]+/?$"#,
         ]
@@ -640,7 +683,7 @@ struct NovelDomainSettings: Codable, Equatable {
         }
     }
 
-    enum CodingKeys: String, CodingKey { case maxConcurrent, waitSeconds, prefetchCount, bulkPrefetchCount, individualPrefetchCount, prefetchBasis, autoUpdateIntervalMinutes, previousWording, nextWording, contentsPreviousWording, contentsNextWording, episodeRegexPatterns, chapterTitleWording, chapterHeadingWording, bodyStartWording, bodyEndWording, bodyKeepFurigana, bodyKeepImages, bodyDiscardPageData, bodyExtractionWaitSeconds, openingDisplay }
+    enum CodingKeys: String, CodingKey { case maxConcurrent, waitSeconds, prefetchCount, bulkPrefetchCount, individualPrefetchCount, prefetchBasis, autoUpdateIntervalMinutes, previousWording, nextWording, contentsPreviousWording, contentsNextWording, firstEpisodeWording, episodeRegexPatterns, chapterTitleWording, chapterHeadingWording, bodyStartWording, bodyEndWording, bodyKeepFurigana, bodyKeepImages, bodyDiscardPageData, bodyExtractionWaitSeconds, openingDisplay }
     init(from decoder: Decoder) throws {
         _ = decoder.decodeIssues
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -728,6 +771,10 @@ struct NovelDomainSettings: Codable, Equatable {
             NovelWording.self,
             forKey: .contentsNextWording,
             label: "小説ドメイン別設定（目次次へ文言）")
+        firstEpisodeWording = c.tolerantOptionalArray(
+            NovelWording.self,
+            forKey: .firstEpisodeWording,
+            label: "小説ドメイン別設定（目次1話目文言）")
         episodeRegexPatterns = c.tolerantArray(
             String.self, forKey: .episodeRegexPatterns,
             label: "小説ドメイン別設定（小説ページ正規表現）")
@@ -821,6 +868,10 @@ struct NovelDomainSettings: Codable, Equatable {
             uniqueIdentities(contentsPreviousWording)
         contentsNextWording =
             uniqueIdentities(contentsNextWording)
+        if let firstEpisodeWording {
+            self.firstEpisodeWording =
+                uniqueIdentities(firstEpisodeWording)
+        }
         if let chapterTitleWording {
             self.chapterTitleWording =
                 uniqueIdentities(chapterTitleWording)
@@ -846,6 +897,10 @@ struct NovelDomainSettings: Codable, Equatable {
     mutating func fillUnrecordedBodySettings(
         from current: NovelDomainSettings
     ) {
+        if firstEpisodeWording == nil {
+            firstEpisodeWording =
+                current.firstEpisodeWording
+        }
         if chapterTitleWording == nil {
             chapterTitleWording =
                 current.chapterTitleWording
@@ -1566,6 +1621,235 @@ final class NovelStore: ObservableObject {
         return .implicit(contentsURL: base)
     }
 
+
+    /// The registration as the contents parser
+    /// should see it for one contents page: the
+    /// page itself (and the page it redirected to)
+    /// counted among the contents pages, whether
+    /// or not it was registered as one yet. The
+    /// one shape both the update-time resolution
+    /// and the editor's button judge with.
+    private func contentsParseItem(
+        _ item: LinkItem, contentsURL: URL,
+        pageURL: URL
+    ) -> LinkItem {
+        var parseItem = item
+        var parseContents = contentsURLs(for: item)
+        if !parseContents.contains(where: {
+            NovelLinkDetector.isSamePage(
+                $0, contentsURL)
+        }) {
+            parseContents.insert(contentsURL, at: 0)
+        }
+        if !NovelLinkDetector.isSamePage(
+            pageURL, contentsURL),
+           !parseContents.contains(where: {
+               NovelLinkDetector.isSamePage(
+                   $0, pageURL)
+           }) {
+            parseContents.append(pageURL)
+        }
+        parseItem.setContentsURLStrings(
+            parseContents.map(\.absoluteString))
+        return parseItem
+    }
+
+    /// The first episode one contents page names,
+    /// or nil. The judgement is the contents
+    /// parser's existing one, with an episode
+    /// whose link matches the domain's
+    /// first-episode wordings ahead of page order
+    /// (see `contentsEpisodeURLs`). An implicit
+    /// contents-only candidate needs at least two
+    /// episode links before its base page is
+    /// reinterpreted as the contents page: one
+    /// link under an episode page (a sub-page)
+    /// must not move the base. A known contents
+    /// page — an explicit registration, or the
+    /// editor's button — needs only one.
+    private func firstEpisodeURL(
+        item: LinkItem, contentsURL: URL,
+        pageURL: URL, html: String,
+        settings: NovelDomainSettings,
+        requireMultiple: Bool
+    ) -> URL? {
+        let parseItem = contentsParseItem(
+            item, contentsURL: contentsURL,
+            pageURL: pageURL)
+        let episodeURLs = NovelBodyExtractionService
+            .contentsEpisodeURLs(
+                item: parseItem, pageURL: pageURL,
+                html: html, settings: settings,
+                store: self)
+            .filter {
+                !NovelLinkDetector.isSamePage(
+                    $0, contentsURL)
+                    && !NovelLinkDetector.isSamePage(
+                        $0, pageURL)
+                    && matchesDomain($0)
+                    && !isContentsURL(
+                        $0, for: parseItem)
+            }
+        return requireMultiple
+            ? (episodeURLs.count >= 2
+                ? episodeURLs.first : nil)
+            : episodeURLs.first
+    }
+
+    private enum ContentsPageFetchOutcome {
+        case saved(html: String, finalURL: URL)
+        case failed
+        /// The caller no longer needs the page
+        /// (another entrance resolved the
+        /// registration while waiting for the
+        /// domain slot); nothing was fetched.
+        case abandoned
+    }
+
+    /// Fetches and saves one contents page through
+    /// the shared automatic path, under the
+    /// domain gate: a 400-or-more response and a
+    /// login screen are failures and overwrite
+    /// nothing. The one fetch both the update-time
+    /// resolution and the editor's button use, so
+    /// the page is saved the same way from either
+    /// entrance. `stillValid` is re-checked after
+    /// the domain slot is taken.
+    private func fetchContentsPage(
+        item: LinkItem, registeredURL: URL?,
+        contentsURL: URL, mode: UpdateMode,
+        deadline: Date?,
+        priority: NovelFetchPriority,
+        stillValid: () -> Bool = { true }
+    ) async -> ContentsPageFetchOutcome {
+        guard let host = contentsURL.host else {
+            return .failed
+        }
+        let settings = domainSettings(forHost: host)
+        guard let token = await NovelDomainGate.acquire(
+            host: host, settings: settings,
+            priority: priority, mode: mode,
+            deadline: deadline)
+        else { return .failed }
+        defer {
+            NovelDomainGate.release(
+                host: host, token: token)
+        }
+        guard stillValid() else { return .abandoned }
+        let configuredTimeout = TimeInterval(
+            priority == .prefetch
+                ? TimeoutSettingsStore
+                    .parameters(for: mode)
+                    .prefetchSeconds
+                : TimeoutSettingsStore
+                    .parameters(for: mode)
+                    .updateCheckSeconds)
+        guard let timeout = UpdateDeadline.timeout(
+            configured: configuredTimeout,
+            deadline: deadline)
+        else { return .failed }
+        let outcome = await AutoPageFetcher.fetchAndSave(
+            itemID: item.id,
+            registeredURL: registeredURL,
+            url: contentsURL, timeout: timeout,
+            origin: priority == .prefetch
+                ? .prefetch
+                : (priority == .manual
+                    ? .manual : .autoUpdate),
+            itemOverride: contentsParseItem(
+                item, contentsURL: contentsURL,
+                pageURL: contentsURL),
+            acceptResult: {
+                NovelDomainGate.isLeaseValid(
+                    host: host, token: token)
+                    && !Task.isCancelled
+            })
+        guard case .saved(let loaded) = outcome else {
+            return .failed
+        }
+        return .saved(
+            html: loaded.html,
+            finalURL: loaded.finalURL)
+    }
+
+    /// The editor's 「目次から1話目を設定」 result:
+    /// the first episode to put in the base-page
+    /// field, or why none could be set. The base
+    /// field is never rewritten on failure.
+    enum ContentsFirstEpisodeResult {
+        case found(URL)
+        case failed(String)
+    }
+
+    /// Fetches the first contents page named by
+    /// the editor's draft registration and reads
+    /// its first episode with the same judgement
+    /// the update-time resolution uses. The page
+    /// is saved under the contents URL as the
+    /// registered URL; the editor hands the saved
+    /// pages across to the base page when it
+    /// saves, so cancelling the editor moves
+    /// nothing. Chapter headings and episode
+    /// titles are recorded from the fetched page
+    /// here, as they are when a contents page is
+    /// saved.
+    func fetchFirstEpisodeFromContents(
+        item: LinkItem, contentsURL: URL
+    ) async -> ContentsFirstEpisodeResult {
+        guard let host = contentsURL.host,
+              registeredDomain(forHost: host) != nil
+        else {
+            return .failed(
+                "目次URLのドメインが小説ドメインに"
+                + "登録されていません。"
+                + "設定でドメインを登録してください。")
+        }
+        let settings = domainSettings(forHost: host)
+        let outcome = await fetchContentsPage(
+            item: item, registeredURL: contentsURL,
+            contentsURL: contentsURL, mode: .screen,
+            deadline: nil, priority: .manual)
+        guard case .saved(let html, let finalURL)
+            = outcome else {
+            PageDiagnostic.record(
+                "目次から1話目を設定 結果=取得失敗")
+            return .failed(
+                "目次ページを取得できませんでした。")
+        }
+        guard let first = firstEpisodeURL(
+            item: item, contentsURL: contentsURL,
+            pageURL: finalURL, html: html,
+            settings: settings,
+            requireMultiple: false)
+        else {
+            PageDiagnostic.record(
+                "目次から1話目を設定 結果=1話目なし")
+            return .failed(
+                "目次から1話目が見つかりませんでした。"
+                + "基準ページURLに1話目を"
+                + "登録してください。")
+        }
+        var recorded = item
+        recorded.urlString = first.absoluteString
+        recorded.baseEpisode = 1
+        var contents = contentsURLs(for: item)
+        if !contents.contains(where: {
+            NovelLinkDetector.isSamePage(
+                $0, contentsURL)
+        }) {
+            contents.insert(contentsURL, at: 0)
+        }
+        recorded.setContentsURLStrings(
+            contents.map(\.absoluteString))
+        NovelBodyExtractionService.recordContentsPage(
+            item: recorded, pageURL: finalURL,
+            contentsIndex: 0, html: html,
+            settings: settings, store: self)
+        PageDiagnostic.record(
+            "目次から1話目を設定 結果=1話目解決")
+        return .found(first)
+    }
+
     /// Resolves a contents-only registration at
     /// update time: fetch the contents page (and
     /// save it, like every opened page), read its
@@ -1578,14 +1862,15 @@ final class NovelStore: ObservableObject {
     /// on the first episode exactly as a
     /// registration that named it from the start.
     ///
-    /// No new first-episode definition is used:
-    /// the link judgement is the contents parser's
+    /// The link judgement is the contents parser's
     /// existing one (known episode, under the
     /// contents page's own path, or matching the
-    /// domain's novel-page patterns). The contents
-    /// wordings page inside the contents and the
-    /// episode-title markers name titles; neither
-    /// identifies an episode link.
+    /// domain's novel-page patterns), with the
+    /// domain's first-episode wordings ahead of
+    /// page order. The contents wordings page
+    /// inside the contents and the episode-title
+    /// markers name titles; neither identifies an
+    /// episode link.
     ///
     /// A registration whose base page is already
     /// an episode is returned unchanged and
@@ -1601,7 +1886,7 @@ final class NovelStore: ObservableObject {
         deadline: Date?,
         priority: NovelFetchPriority
     ) async -> ContentsOnlyResolution {
-        var current = registration(for: item.id) ?? item
+        let current = registration(for: item.id) ?? item
         guard let candidate = contentsOnlyCandidate(
             for: current)
         else { return ContentsOnlyResolution(item: current) }
@@ -1611,56 +1896,15 @@ final class NovelStore: ObservableObject {
                 item: current, fetchFailed: true)
         }
         let settings = domainSettings(forHost: host)
-        // The first episode named by one contents
-        // page, judged as the contents page it is
-        // whether or not it was registered as one
-        // yet. An implicit candidate needs at
-        // least two episode links before its base
-        // page is reinterpreted as the contents
-        // page: one link under an episode page (a
-        // sub-page) must not move the base. An
-        // explicit contents-only registration is
-        // known to be the contents page, so one
-        // episode is enough there.
         func firstEpisode(
             html: String, pageURL: URL
         ) -> URL? {
-            var parseItem = current
-            var parseContents = contentsURLs(for: current)
-            if !parseContents.contains(where: {
-                NovelLinkDetector.isSamePage(
-                    $0, contentsURL)
-            }) {
-                parseContents.insert(contentsURL, at: 0)
-            }
-            if !NovelLinkDetector.isSamePage(
-                pageURL, contentsURL),
-               !parseContents.contains(where: {
-                   NovelLinkDetector.isSamePage(
-                       $0, pageURL)
-               }) {
-                parseContents.append(pageURL)
-            }
-            parseItem.setContentsURLStrings(
-                parseContents.map(\.absoluteString))
-            let episodeURLs = NovelBodyExtractionService
-                .contentsEpisodeURLs(
-                    item: parseItem, pageURL: pageURL,
-                    html: html, settings: settings,
-                    store: self)
-                .filter {
-                    !NovelLinkDetector.isSamePage(
-                        $0, contentsURL)
-                        && !NovelLinkDetector.isSamePage(
-                            $0, pageURL)
-                        && matchesDomain($0)
-                        && !isContentsURL(
-                            $0, for: parseItem)
-                }
-            return candidate.isExplicit
-                ? episodeURLs.first
-                : (episodeURLs.count >= 2
-                    ? episodeURLs.first : nil)
+            firstEpisodeURL(
+                item: current,
+                contentsURL: contentsURL,
+                pageURL: pageURL, html: html,
+                settings: settings,
+                requireMultiple: !candidate.isExplicit)
         }
         func finish(
             firstEpisode: URL, html: String,
@@ -1718,57 +1962,28 @@ final class NovelStore: ObservableObject {
             // episode page, not the contents.
             return ContentsOnlyResolution(item: current)
         }
-        guard let token = await NovelDomainGate.acquire(
-            host: host, settings: settings,
-            priority: priority, mode: mode,
-            deadline: deadline)
-        else {
-            return ContentsOnlyResolution(
-                item: current, fetchFailed: true)
-        }
-        defer {
-            NovelDomainGate.release(host: host, token: token)
-        }
         // Another entrance may have resolved this
         // registration while this one waited for
-        // the domain slot.
-        current = registration(for: item.id) ?? current
-        guard let candidate = contentsOnlyCandidate(
-            for: current),
-              NovelLinkDetector.isSamePage(
-                  candidate.contentsURL, contentsURL)
-        else { return ContentsOnlyResolution(item: current) }
-        let configuredTimeout = TimeInterval(
-            priority == .update
-                ? TimeoutSettingsStore
-                    .parameters(for: mode)
-                    .updateCheckSeconds
-                : TimeoutSettingsStore
-                    .parameters(for: mode)
-                    .prefetchSeconds)
-        guard let timeout = UpdateDeadline.timeout(
-            configured: configuredTimeout,
-            deadline: deadline)
-        else {
-            return ContentsOnlyResolution(
-                item: current, fetchFailed: true)
-        }
-        // The contents page is fetched and saved
-        // through the shared automatic path: a
-        // 400-or-more response and a login screen
-        // are failures and overwrite nothing.
-        let outcome = await AutoPageFetcher.fetchAndSave(
-            itemID: current.id,
-            registeredURL: current.url,
-            url: contentsURL, timeout: timeout,
-            origin: priority == .prefetch
-                ? .prefetch : .autoUpdate,
-            acceptResult: {
-                NovelDomainGate.isLeaseValid(
-                    host: host, token: token)
-                    && !Task.isCancelled
+        // the domain slot; the fetch re-checks
+        // before loading anything.
+        let outcome = await fetchContentsPage(
+            item: current, registeredURL: current.url,
+            contentsURL: contentsURL, mode: mode,
+            deadline: deadline, priority: priority,
+            stillValid: { [self] in
+                guard let latest = contentsOnlyCandidate(
+                    for: registration(for: item.id)
+                        ?? current)
+                else { return false }
+                return NovelLinkDetector.isSamePage(
+                    latest.contentsURL, contentsURL)
             })
-        guard case .saved(let loaded) = outcome else {
+        switch outcome {
+        case .abandoned:
+            return ContentsOnlyResolution(
+                item: registration(for: item.id)
+                    ?? current)
+        case .failed:
             PageDiagnostic.record(
                 "目次だけ登録 結果=取得失敗")
             return ContentsOnlyResolution(
@@ -1777,25 +1992,25 @@ final class NovelStore: ObservableObject {
                     ? "目次ページを取得できませんでした。"
                     : nil,
                 fetchFailed: true)
-        }
-        guard let first = firstEpisode(
-            html: loaded.html,
-            pageURL: loaded.finalURL)
-        else {
-            if candidate.isExplicit {
-                PageDiagnostic.record(
-                    "目次だけ登録 結果=1話目なし")
-                return ContentsOnlyResolution(
-                    item: current,
-                    failureMessage:
-                        "目次から1話目が見つかりませんでした。"
-                        + "基準ページURLに1話目を登録してください。")
+        case .saved(let loadedHTML, let loadedURL):
+            guard let first = firstEpisode(
+                html: loadedHTML, pageURL: loadedURL)
+            else {
+                if candidate.isExplicit {
+                    PageDiagnostic.record(
+                        "目次だけ登録 結果=1話目なし")
+                    return ContentsOnlyResolution(
+                        item: current,
+                        failureMessage:
+                            "目次から1話目が見つかりませんでした。"
+                            + "基準ページURLに1話目を登録してください。")
+                }
+                return ContentsOnlyResolution(item: current)
             }
-            return ContentsOnlyResolution(item: current)
+            return finish(
+                firstEpisode: first, html: loadedHTML,
+                pageURL: loadedURL)
         }
-        return finish(
-            firstEpisode: first, html: loaded.html,
-            pageURL: loaded.finalURL)
     }
 
     /// Moves a contents-only registration's base
@@ -8793,7 +9008,7 @@ private enum NovelDomainSettingGroup:
         switch self {
         case .wording: return "前へ・次へ文言"
         case .contentsWording:
-            return "目次前へ・次へ文言"
+            return "目次文言"
         case .bodyText: return "本文テキスト"
         case .regex: return "小説ページ正規表現"
         }
@@ -8813,6 +9028,8 @@ struct NovelDomainSettingsView: View {
     @State private var contentsPreviousWordings:
         [NovelWording] = []
     @State private var contentsNextWordings:
+        [NovelWording] = []
+    @State private var firstEpisodeWordings:
         [NovelWording] = []
     @State private var regexText = ""
     @State private var chapterTitleWordings:
@@ -8858,12 +9075,15 @@ struct NovelDomainSettingsView: View {
                 .filter { !$0.isEmpty }.count
                 + contentsNextWordings
                     .filter { !$0.isEmpty }.count
+                + firstEpisodeWordings
+                    .filter { !$0.isEmpty }.count
         }
         return settings.contentsPreviousWording.filter {
             !$0.isEmpty
         }.count + settings.contentsNextWording.filter {
             !$0.isEmpty
         }.count
+            + settings.effectiveFirstEpisodeWording.count
     }
 
     private var bodyWordingCount: Int {
@@ -8981,6 +9201,9 @@ struct NovelDomainSettingsView: View {
                 || fillable(
                     contentsNextWordings,
                     initial.contentsNextWording)
+                || fillable(
+                    firstEpisodeWordings,
+                    initial.effectiveFirstEpisodeWording)
         case .bodyText:
             return store.initialBodyWording(
                     forDomain: domain) != nil
@@ -9104,6 +9327,10 @@ struct NovelDomainSettingsView: View {
             result.contentsNextWording =
                 initial.contentsNextWording
         }
+        if result.effectiveFirstEpisodeWording.isEmpty {
+            result.firstEpisodeWording =
+                initial.effectiveFirstEpisodeWording
+        }
         if result.episodeRegexPatterns.allSatisfy({
             NovelLinkDetector.trimmedWording($0).isEmpty
         }) {
@@ -9154,6 +9381,10 @@ struct NovelDomainSettingsView: View {
                 + addableWordings(
                     from: source.contentsNextWording,
                     to: contentsNextWordings).count
+                + addableWordings(
+                    from: source
+                        .effectiveFirstEpisodeWording,
+                    to: firstEpisodeWordings).count
         case .bodyText:
             return addableWordings(
                     from: source
@@ -9199,6 +9430,10 @@ struct NovelDomainSettingsView: View {
             contentsNextWordings = mergedWordings(
                 contentsNextWordings,
                 adding: source.contentsNextWording)
+            firstEpisodeWordings = mergedWordings(
+                firstEpisodeWordings,
+                adding: source
+                    .effectiveFirstEpisodeWording)
         case .bodyText:
             chapterTitleWordings = mergedWordings(
                 chapterTitleWordings,
@@ -9260,6 +9495,9 @@ struct NovelDomainSettingsView: View {
             contentsNextWordings = filled(
                 contentsNextWordings,
                 initial.contentsNextWording)
+            firstEpisodeWordings = filled(
+                firstEpisodeWordings,
+                initial.effectiveFirstEpisodeWording)
         case .bodyText:
             chapterTitleWordings = filled(
                 chapterTitleWordings,
@@ -9303,6 +9541,7 @@ struct NovelDomainSettingsView: View {
         case .contentsWording:
             contentsPreviousWordings = []
             contentsNextWordings = []
+            firstEpisodeWordings = []
         case .bodyText:
             chapterTitleWordings = []
             chapterHeadingWordings = []
@@ -9397,7 +9636,7 @@ struct NovelDomainSettingsView: View {
         case .wording:
             return "空になっている前へ文言・次へ文言に、このドメインの初期文言を登録します。すでに登録されている文言はそのまま残ります。登録したあとは自由に編集できます。"
         case .contentsWording:
-            return "空になっている目次前へ文言・目次次へ文言に、このドメインの初期文言を登録します。すでに登録されている文言はそのまま残ります。登録したあとは自由に編集できます。"
+            return "空になっている目次前へ文言・目次次へ文言・目次1話目文言に、このドメインの初期文言を登録します。すでに登録されている文言はそのまま残ります。登録したあとは自由に編集できます。"
         case .bodyText:
             return "空になっている話タイトル目印・章見出し目印・本文開始目印・本文終了目印に、このドメインの初期目印を登録します。本文抽出までの待ち時間が未設定なら、初期値も登録します。すでに登録されている目印と待ち時間はそのまま残ります。登録したあとは自由に編集できます。"
         case .regex:
@@ -9410,13 +9649,13 @@ struct NovelDomainSettingsView: View {
     ) -> String {
         switch group {
         case .wording:
-            return "このドメインの前へ文言と次へ文言を全部空にします。目次前へ・次へ文言、本文目印、小説ページ正規表現は消えません。クリアしたあと、初期を登録したり他のドメインから追加したりできます。"
+            return "このドメインの前へ文言と次へ文言を全部空にします。目次文言、本文目印、小説ページ正規表現は消えません。クリアしたあと、初期を登録したり他のドメインから追加したりできます。"
         case .contentsWording:
-            return "このドメインの目次前へ文言と目次次へ文言を全部空にします。前へ・次へ文言、本文目印、小説ページ正規表現は消えません。クリアしたあと、初期を登録したり他のドメインから追加したりできます。"
+            return "このドメインの目次前へ文言と目次次へ文言と目次1話目文言を全部空にします。前へ・次へ文言、本文目印、小説ページ正規表現は消えません。クリアしたあと、初期を登録したり他のドメインから追加したりできます。"
         case .bodyText:
-            return "このドメインの話タイトル目印・章見出し目印・本文開始目印・本文終了目印を全部空にします。抽出済みの本文テキストと保存ページは消えません。前へ・次へ文言、目次前へ・次へ文言、小説ページ正規表現、ふりがな・画像・待ち時間などの本文テキスト設定も消えません。"
+            return "このドメインの話タイトル目印・章見出し目印・本文開始目印・本文終了目印を全部空にします。抽出済みの本文テキストと保存ページは消えません。前へ・次へ文言、目次文言、小説ページ正規表現、ふりがな・画像・待ち時間などの本文テキスト設定も消えません。"
         case .regex:
-            return "このドメインの小説ページ正規表現を全部空にします。前へ・次へ文言、目次前へ・次へ文言、本文目印は消えません。クリアしたあと、初期を登録したり他のドメインから追加したりできます。"
+            return "このドメインの小説ページ正規表現を全部空にします。前へ・次へ文言、目次文言、本文目印は消えません。クリアしたあと、初期を登録したり他のドメインから追加したりできます。"
         }
     }
 
@@ -9711,14 +9950,17 @@ struct NovelDomainSettingsView: View {
                     title: "目次前へ文言",
                     entries:
                         $contentsPreviousWordings)
+                wordingList(
+                    title: "目次1話目文言",
+                    entries: $firstEpisodeWordings)
                 groupActions(.contentsWording)
             } label: {
                 collapsibleHeading(
-                    "目次前へ・次へ文言",
+                    "目次文言",
                     count: contentsWordingCount)
             }
         } footer: {
-            SettingsExplanationView("目次文言：目次のページ送りの判定に使います。本文の文言とは別に判定し、リンク先はページ内のリンクをそのまま使います。目次用のリンクが見つからないときは、登録した目次ページの順番で切り替えます。")
+            SettingsExplanationView("目次文言：目次前へ・次へ文言は目次のページ送りの判定に使います。本文の文言とは別に判定し、リンク先はページ内のリンクをそのまま使います。目次用のリンクが見つからないときは、登録した目次ページの順番で切り替えます。目次1話目文言は、目次ページから1話目を見つける判定に使います。「1話目から読む」のようなリンクの文言・id・classを登録すると、そのリンク先が目次内の並び順より先に1話目として選ばれます。続きを読む・最新話・前回読んだ話のリンクが話一覧より前に出るサイト用です。登録されていないときは目次内の並び順で最初の話が1話目になります。")
         }
     }
 
@@ -9838,6 +10080,8 @@ struct NovelDomainSettingsView: View {
                     settings.contentsPreviousWording
                 contentsNextWordings =
                     settings.contentsNextWording
+                firstEpisodeWordings =
+                    settings.effectiveFirstEpisodeWording
                 regexText = settings.episodeRegexPatterns
                     .joined(separator: "\n")
                 chapterTitleWordings =
@@ -9955,6 +10199,7 @@ struct NovelDomainSettingsView: View {
         let contentsPrevious =
             cleaned(contentsPreviousWordings)
         let contentsNext = cleaned(contentsNextWordings)
+        let firstEpisode = cleaned(firstEpisodeWordings)
         let patterns = lines(regexText)
         let chapterTitle = cleaned(chapterTitleWordings)
         let chapterHeading =
@@ -9967,6 +10212,9 @@ struct NovelDomainSettingsView: View {
                     != settings.contentsPreviousWording
                 || contentsNext
                     != settings.contentsNextWording
+                || firstEpisode
+                    != settings
+                        .effectiveFirstEpisodeWording
                 || patterns != settings.episodeRegexPatterns
                 || chapterTitle
                     != settings.effectiveChapterTitleWording
@@ -9986,6 +10234,7 @@ struct NovelDomainSettingsView: View {
             updated.contentsPreviousWording =
                 contentsPrevious
             updated.contentsNextWording = contentsNext
+            updated.firstEpisodeWording = firstEpisode
             updated.episodeRegexPatterns = patterns
             updated.chapterTitleWording = chapterTitle
             updated.chapterHeadingWording = chapterHeading

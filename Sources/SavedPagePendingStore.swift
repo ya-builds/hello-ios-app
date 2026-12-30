@@ -321,6 +321,7 @@ enum AutoPageFetcher {
         itemID: UUID, registeredURL: URL?, url: URL,
         timeout: TimeInterval,
         origin: PageArchiveStore.SaveOrigin = .autoUpdate,
+        itemOverride: LinkItem? = nil,
         acceptResult: @escaping () -> Bool = { true }
     ) async -> Outcome {
         let previous = PageArchiveStore.load(
@@ -337,6 +338,7 @@ enum AutoPageFetcher {
             itemID: itemID, registeredURL: registeredURL,
             url: url, timeout: timeout,
             save: true, origin: origin,
+            itemOverride: itemOverride,
             acceptResult: acceptResult)
         else { return .fetchFailed }
         if let status = loaded.statusCode,
@@ -372,7 +374,8 @@ enum AutoPageFetcher {
                             itemID: itemID,
                             registeredURL: registeredURL,
                             pageURL: previous.pageURL,
-                            archiveData: previous.data)
+                            archiveData: previous.data,
+                            itemOverride: itemOverride)
                     PageArchiveStore.save(
                         itemID: itemID, registeredURL: registeredURL,
                         pageURL: previous.pageURL,

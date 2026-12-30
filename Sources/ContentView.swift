@@ -16496,7 +16496,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
-        ("7.113", ["バックアップ欄の表示とタップ範囲を直しました。", "診断画面の表示を見直しました。", "予定一覧の時刻が更新されない問題を直しました。", "小説の大きい文字で折り返し表示を直しました。", "サイトを追加の名前と初期値を見直しました。", "新しいタスクの既定値を見直しました。", "タスクの写真の位置を見直しました。", "目次ページだけの登録から更新を始められるようにしました。", "繰り返し設定の削除の表示を見直しました。", "サイトの長押しメニューを見直しました。"]),
+        ("7.113", ["バックアップ欄の表示とタップ範囲を直しました。", "診断画面の表示を見直しました。", "予定一覧の時刻が更新されない問題を直しました。", "小説の大きい文字で折り返し表示を直しました。", "サイトを追加の名前と初期値を見直しました。", "新しいタスクの既定値を見直しました。", "タスクの写真の位置を見直しました。", "目次ページだけの登録から更新を始められるようにしました。", "繰り返し設定の削除の表示を見直しました。", "サイトの長押しメニューを見直しました。", "目次から1話目を設定できるようにしました。"]),
         ("7.112", ["予定一覧でタグ絞り込みが効くようにし、行のタグ表示を消しました。", "編集画面で実績の開始・終了時刻を直せるようにしました。", "完了した時刻と実績時間の登録を見直しました。", "テーマに合わせて行の背景色が変わるようにし、色見本を直しました。", "水色などの単色テーマと、イベントテーマを追加しました。"]),
         ("7.111", ["予定一覧を追加しました。", "完了した時刻を表示するようにしました。", "お掃除で抽出済みHTMLを消せるようにしました。", "同期コピー先の登録と、設定画面の説明文の開閉を見直しました。", "関係ないファイルの読み込みをエラーにするようにしました。"]),
         ("7.110", ["小説画面からサイトを更新できるようにしました。", "小説の更新確認と表示を見直しました。", "一覧の一括更新で、順番待ちのサイトも分かるようにしました。", "小説画面のメニューから、開いているページを登録できるようにしました。"]),
@@ -18667,6 +18667,23 @@ final class LinkEditDraft: ObservableObject {
     @Published var estimateText: String
     @Published var newTag = ""
     @Published var isFetchingTitle = false
+    /// The site's identity from the start, so a
+    /// contents page fetched by
+    /// 「目次から1話目を設定」 before the site is
+    /// saved is saved as this site's page and
+    /// stays with it on save. An existing site
+    /// keeps its own identity.
+    let siteID: UUID
+    @Published var isSettingFirstEpisode = false
+    /// How 「目次から1話目を設定」 ended, shown in
+    /// the contents section. Failure also goes to
+    /// `errorMessage`; the base-page field is
+    /// never rewritten on failure.
+    @Published var firstEpisodeMessage: String?
+    /// The contents URL the fetched page was
+    /// saved under, handed across to the base
+    /// page when the editor saves.
+    var fetchedContentsURL: URL?
     @Published var errorMessage: String?
     @Published var novelCacheCleared = false
     @Published var savedPageDeleteMode: String
@@ -18692,6 +18709,7 @@ final class LinkEditDraft: ObservableObject {
     init(item: LinkItem?, categories: [String],
          initialTitle: String = "",
          initialURLString: String = "") {
+        siteID = item?.id ?? UUID()
         title = item?.title ?? initialTitle
         memo = item?.memo ?? ""
         urlString = item?.urlString ?? initialURLString
@@ -18999,6 +19017,23 @@ struct LinkEditView: View {
     private var editLinkSection: some View {
         let isNovel = NovelStore.shared
             .isNovelURLString(draft.urlString)
+        // The contents section follows the contents
+        // URL's domain as well as the base page's,
+        // and shows while the base page is still
+        // empty, so a contents page can be entered
+        // first and 「目次から1話目を設定」 can fill
+        // the base page in. Saving with an empty
+        // base page stays impossible.
+        let enteredContentsURLs =
+            normalizedContentsURLs(
+                from: draft.contentsURLStrings
+                    + [draft.newContentsURLString])
+        let showContents = isNovel
+            || enteredContentsURLs.contains {
+                NovelStore.shared.matchesDomain($0)
+            }
+            || draft.urlString.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty
         Section("リンク") {
             labeledLinkField(
                 "名前", placeholder: "名前を入力",
@@ -19068,8 +19103,10 @@ struct LinkEditView: View {
                     draft.isFetchingTitle
                         || normalizedURL == nil)
             }
+        }
+        if showContents {
             Section("目次") {
-                SettingsExplanationView("目次ページだけの登録：小説のトップページ（目次ページ）だけを基準ページURLに入れた場合や、基準ページURLと目次1 URLに同じ目次ページを入れた場合は、更新のときに目次から1話目を見つけて基準ページにし、目次ページは目次として残します。1話目が見つからないときは、別のページを基準にせず更新を失敗にします。")
+                SettingsExplanationView("目次ページだけの登録：目次1 URLを入れて「目次から1話目を設定」を押すと、目次ページを取得して1話目を基準ページURLに入れます。保存前に確認できます。押さずに、目次ページだけを基準ページURLに入れた場合や、基準ページURLと目次1 URLに同じ目次ページを入れた場合も、更新のときに目次から1話目を見つけて基準ページにし、目次ページは目次として残します。1話目が見つからないときは、別のページを基準にせず、理由を表示します。")
                 // Contents pages in registration order:
                 // the order added is 目次1・2・3ページ目.
                 // Each row can be edited, moved or removed.
@@ -19156,19 +19193,99 @@ struct LinkEditView: View {
                     }
                 }
                 Button(
+                    draft.isSettingFirstEpisode
+                        ? "取得中…"
+                        : "目次から1話目を設定"
+                ) {
+                    Task {
+                        await setFirstEpisodeFromContents()
+                    }
+                }
+                .buttonStyle(.borderless)
+                .fixedSize(
+                    horizontal: false, vertical: true)
+                .disabled(
+                    draft.isSettingFirstEpisode
+                        || enteredContentsURLs.isEmpty)
+                if let message =
+                    draft.firstEpisodeMessage {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(
+                            horizontal: false,
+                            vertical: true)
+                }
+                Button(
                     draft.isFetchingTitle
                         ? "取得中…" : "目次から名前を取得"
                 ) {
                     Task {
                         await fetchTitle(
-                            from: normalizedContentsURLs.first)
+                            from: enteredContentsURLs.first)
                     }
                 }
                 .buttonStyle(.borderless)
                 .disabled(
                     draft.isFetchingTitle
-                        || normalizedContentsURLs.isEmpty)
+                        || enteredContentsURLs.isEmpty)
             }
+        }
+    }
+
+    /// 「目次から1話目を設定」: fetch the first
+    /// contents URL as entered (the add field
+    /// counts before 追加 is pressed) and put the
+    /// first episode it names into the base-page
+    /// field as episode 1, for the user to check
+    /// before saving. On failure the field is
+    /// left exactly as it was and the reason is
+    /// shown in the contents section.
+    private func setFirstEpisodeFromContents() async {
+        let entered = normalizedContentsURLs(
+            from: draft.contentsURLStrings
+                + [draft.newContentsURLString])
+        guard let contentsURL = entered.first else {
+            return
+        }
+        draft.isSettingFirstEpisode = true
+        draft.firstEpisodeMessage = nil
+        defer { draft.isSettingFirstEpisode = false }
+        var item = original ?? LinkItem(
+            id: draft.siteID, title: draft.title,
+            urlString: normalizedURL?.absoluteString
+                ?? contentsURL.absoluteString)
+        item.setContentsURLStrings(
+            entered.map(\.absoluteString))
+        let result = await NovelStore.shared
+            .fetchFirstEpisodeFromContents(
+                item: item, contentsURL: contentsURL)
+        switch result {
+        case .found(let firstEpisode):
+            // The contents page stays registered:
+            // a URL typed in the add field joins the
+            // list instead of being left unsaved.
+            if !normalizedContentsURLs.contains(
+                where: {
+                    PageArchiveStore.normalizedURLKey($0)
+                        == PageArchiveStore
+                            .normalizedURLKey(contentsURL)
+                }) {
+                draft.contentsURLStrings.append(
+                    contentsURL.absoluteString)
+                draft.newContentsURLString = ""
+            }
+            draft.urlString =
+                firstEpisode.absoluteString
+            draft.baseEpisodeText = "1"
+            draft.fetchedContentsURL = contentsURL
+            draft.errorMessage = nil
+            draft.firstEpisodeMessage =
+                "1話目を基準ページURLに設定しました。"
+                + "保存前に確認してください。"
+        case .failed(let message):
+            draft.errorMessage = message
+            draft.firstEpisodeMessage = message
         }
     }
 
@@ -19317,8 +19434,20 @@ struct LinkEditView: View {
                         .operationLogicalDay(at: newStart))
             }
         }
+        if let fetchedContentsURL {
+            // The contents page fetched by
+            // 「目次から1話目を設定」 was saved under
+            // the contents URL; hand it across to
+            // the base page being saved, like a
+            // base-page move does. Nothing is
+            // deleted.
+            PageArchiveStore.transferSavedPages(
+                itemID: draft.siteID,
+                fromRegisteredURL: fetchedContentsURL,
+                toRegisteredURL: url)
+        }
         onSave(LinkItem(
-            id: original?.id ?? UUID(),
+            id: draft.siteID,
             title: finalTitle.isEmpty ? (url.host ?? "リンク") : finalTitle,
             urlString: url.absoluteString,
             isPinned: draft.isPinned,

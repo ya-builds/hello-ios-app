@@ -5196,6 +5196,7 @@ enum PageSaver {
                      lastModified: String? = nil,
                      token: PageArchiveStore.SaveToken? = nil,
                      origin: PageArchiveStore.SaveOrigin = .manual,
+                     itemOverride: LinkItem? = nil,
                      acceptResult: () -> Bool = { true }) async -> Bool {
         guard shouldSave(finalURL: pageURL, html: nil) else { return false }
         if let statusCode,
@@ -5211,7 +5212,8 @@ enum PageSaver {
         // leaving or cancelling during the wait does
         // not let this save land over a newer one.
         await NovelBodyExtractionService.waitBeforeSave(
-            itemID: itemID, pageURL: pageURL)
+            itemID: itemID, pageURL: pageURL,
+            itemOverride: itemOverride)
         guard webView.url == pageURL, acceptResult() else {
             PageDiagnostic.record(
                 "保存失敗 入口=\(origin.rawValue)"
@@ -5242,7 +5244,8 @@ enum PageSaver {
         }
         let extraction = await NovelBodyExtractionService.prepare(
             itemID: itemID, registeredURL: registeredURL,
-            pageURL: pageURL, archiveData: data)
+            pageURL: pageURL, archiveData: data,
+            itemOverride: itemOverride)
         return PageArchiveStore.save(
             itemID: itemID, registeredURL: registeredURL,
             pageURL: pageURL, data: data,
@@ -5294,11 +5297,12 @@ enum PageSaver {
                      save: Bool,
                      captureArchiveData: Bool = false,
                      origin: PageArchiveStore.SaveOrigin = .autoUpdate,
+                     itemOverride: LinkItem? = nil,
                      acceptResult: @escaping () -> Bool = { true })
         async -> LoadedPage? {
         let loader = PageLoader(
             itemID: itemID, registeredURL: registeredURL,
-            origin: origin)
+            origin: origin, itemOverride: itemOverride)
         return await loader.load(
             url: url, timeout: timeout, save: save,
             captureArchiveData: captureArchiveData,
@@ -5324,6 +5328,7 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
     private let itemID: UUID
     private let registeredURL: URL?
     private let origin: PageArchiveStore.SaveOrigin
+    private let itemOverride: LinkItem?
     private var webView: WKWebView?
     private var continuation: CheckedContinuation<PageSaver.LoadedPage?, Never>?
     private var statusCode: Int?
@@ -5348,10 +5353,12 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
     private let diagnostic = BackgroundDiagnosticRun.current
 
     init(itemID: UUID, registeredURL: URL?,
-         origin: PageArchiveStore.SaveOrigin) {
+         origin: PageArchiveStore.SaveOrigin,
+         itemOverride: LinkItem? = nil) {
         self.itemID = itemID
         self.registeredURL = registeredURL
         self.origin = origin
+        self.itemOverride = itemOverride
     }
 
     func load(url: URL, timeout: TimeInterval, save: Bool,
@@ -5487,6 +5494,7 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
                         etag: self.etag,
                         lastModified: self.lastModified,
                         token: self.saveToken, origin: self.origin,
+                        itemOverride: self.itemOverride,
                                 acceptResult: { [weak self] in
                                     guard let self,
                                           !self.finished else {
@@ -5506,7 +5514,8 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
                     await NovelBodyExtractionService
                         .waitBeforeSave(
                             itemID: self.itemID,
-                            pageURL: finalURL)
+                            pageURL: finalURL,
+                            itemOverride: self.itemOverride)
                     guard !self.finished,
                           webView.url == finalURL,
                           self.acceptResult() else {

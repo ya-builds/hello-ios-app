@@ -1089,6 +1089,16 @@ enum NovelContentsChapterParser {
         var title: String?
         var contentsIndex: Int
         var contentsOrder: Int
+        /// Whether a link to this episode matched
+        /// the domain's first-episode wordings
+        /// (「1話目から読む」 and the like) anywhere
+        /// on the page. The contents recording
+        /// ignores it; the first-episode judgement
+        /// puts such an episode ahead of page
+        /// order, because a continue / latest /
+        /// last-read link can stand before the
+        /// episode list.
+        var isFirstEpisodeLink = false
     }
 
     static func parse(
@@ -1187,9 +1197,38 @@ enum NovelContentsChapterParser {
             else { continue }
             let key = PageArchiveStore
                 .normalizedURLKey(resolved)
-            guard isEpisodeLink(resolved),
-                  result[key] == nil
+            guard isEpisodeLink(resolved)
             else { continue }
+            // The first-episode wordings judge the
+            // link's text, id and class, like the
+            // previous/next wordings. Every link to
+            // the episode counts: the read-from-the-
+            // first-episode button and the episode's
+            // own contents row name the same address.
+            let firstEpisodeWordings =
+                settings.effectiveFirstEpisodeWording
+            let isFirstEpisodeLink =
+                !firstEpisodeWordings.isEmpty
+                && firstEpisodeWordings.contains {
+                    $0.matches(element.attributes["id"]
+                        ?? "")
+                        || $0.matches(
+                            element.attributes["class"]
+                                ?? "")
+                        || $0.matches(
+                            element.textContent(
+                                keepFurigana:
+                                    settings
+                                        .keepsFurigana))
+                }
+            if var held = result[key] {
+                if isFirstEpisodeLink,
+                   !held.isFirstEpisodeLink {
+                    held.isFirstEpisodeLink = true
+                    result[key] = held
+                }
+                continue
+            }
             result[key] = Assignment(
                 urlString: resolved.absoluteString,
                 chapterHeading: currentHeading,
@@ -1198,7 +1237,8 @@ enum NovelContentsChapterParser {
                     keepFurigana:
                         settings.keepsFurigana),
                 contentsIndex: page.contentsIndex,
-                contentsOrder: order)
+                contentsOrder: order,
+                isFirstEpisodeLink: isFirstEpisodeLink)
             order += 1
         }
         return result
@@ -1284,14 +1324,23 @@ enum NovelBodyExtractionService {
     /// user left meanwhile is not saved over the new
     /// one.
     static func waitBeforeSave(
-        itemID: UUID, pageURL: URL
+        itemID: UUID, pageURL: URL,
+        itemOverride: LinkItem? = nil
     ) async {
         let store = NovelStore.shared
         guard store.settings.enabled,
               store.registeredDomain(
                 forHost: pageURL.host) != nil
         else { return }
-        if let item = store.registration(for: itemID),
+        // A caller fetching a contents page before
+        // it is registered as one (the editor's
+        // button, a contents-only registration)
+        // names the registration as it will stand,
+        // so the contents page is judged as one
+        // here and in `prepare`, never extracted
+        // or discarded as an episode page.
+        if let item = itemOverride
+            ?? store.registration(for: itemID),
            store.isContentsURL(pageURL, for: item) {
             return
         }
@@ -1350,15 +1399,23 @@ enum NovelBodyExtractionService {
     }
 
     /// The episode links one contents page names,
-    /// in the page's own order, judged by the same
-    /// parser that records chapter headings and
-    /// episode titles when the page is saved. A
-    /// contents-only registration reads its first
-    /// episode from here: the first link is the
-    /// first episode, and no separate first-episode
-    /// definition is consulted. The judgement is
-    /// the existing one — a link already known as
-    /// an episode, a link under a registered
+    /// judged by the same parser that records
+    /// chapter headings and episode titles when
+    /// the page is saved. A contents-only
+    /// registration and the editor's
+    /// 「目次から1話目を設定」 button read the first
+    /// episode from here. An episode whose link
+    /// matches the domain's first-episode wordings
+    /// (「1話目から読む」 and the like) comes first,
+    /// ahead of page order: a contents page can
+    /// show a continue / latest-episode link, or
+    /// the last-read episode, before the episode
+    /// list, so the first link in page order is
+    /// not always the first episode. With no such
+    /// wording registered, page order decides, as
+    /// before. The episode-link judgement itself
+    /// is the existing one — a link already known
+    /// as an episode, a link under a registered
     /// contents page's own path, or a link matching
     /// the domain's novel-page patterns.
     static func contentsEpisodeURLs(
@@ -1378,7 +1435,12 @@ enum NovelBodyExtractionService {
                 initialHeading: nil)
         return assignments.values
             .sorted {
-                $0.contentsOrder < $1.contentsOrder
+                if $0.isFirstEpisodeLink
+                    != $1.isFirstEpisodeLink {
+                    return $0.isFirstEpisodeLink
+                }
+                return $0.contentsOrder
+                    < $1.contentsOrder
             }
             .compactMap { URL(string: $0.urlString) }
     }
@@ -1436,14 +1498,16 @@ enum NovelBodyExtractionService {
     static func prepare(
         itemID: UUID, registeredURL: URL?,
         pageURL: URL, archiveData: Data,
-        shouldRecordContentsPage: Bool = true
+        shouldRecordContentsPage: Bool = true,
+        itemOverride: LinkItem? = nil
     ) async -> Prepared {
         let store = NovelStore.shared
         guard store.settings.enabled,
               store.registeredDomain(
                 forHost: pageURL.host) != nil
         else { return Prepared() }
-        let item = store.registration(for: itemID)
+        let item = itemOverride
+            ?? store.registration(for: itemID)
         guard let html = PageArchiveStore
             .mainResourceHTML(from: archiveData)
         else { return Prepared() }
