@@ -337,13 +337,17 @@ enum NovelTextExtractor {
     /// carried for it. An image the saved data holds
     /// is used as it is; one it does not hold is
     /// left out of the text and never fetched again.
-    @MainActor
+    /// `links` is the previous/next judgement the
+    /// caller already made for this same HTML,
+    /// carried in as a value: extraction itself
+    /// judges no links and reads no store, so it
+    /// runs off the main actor and the same HTML
+    /// is never judged twice for one save.
     static func extract(
         html: String, pageURL: URL,
         settings: NovelDomainSettings,
-        item: LinkItem?,
         imageResources: [String: (data: Data, mimeType: String?)] = [:],
-        store: NovelStore
+        links: (previous: URL?, next: URL?)? = nil
     ) -> NovelExtractedPage? {
         let startWordings = settings.effectiveBodyStartWording
         let endWordings = settings.effectiveBodyEndWording
@@ -408,15 +412,13 @@ enum NovelTextExtractor {
             pageURLString: pageURL.absoluteString,
             blocks: blocks).hasBodyText
         else { return nil }
-        let links = NovelLinkDetector.judgeHTML(
-            html: html, currentURL: pageURL, item: item,
-            store: store)
         return NovelExtractedPage(
             pageURLString: pageURL.absoluteString,
             title: chapterTitle,
             chapterHeading: chapterHeading,
-            previousURLString: links.previous?.absoluteString,
-            nextURLString: links.next?.absoluteString,
+            previousURLString:
+                links?.previous?.absoluteString,
+            nextURLString: links?.next?.absoluteString,
             blocks: blocks)
     }
 }
@@ -1301,12 +1303,84 @@ enum NovelContentsChapterParser {
 /// Novel sites only: an unregistered domain, novel
 /// mode off, or the contents page extracts nothing
 /// and records no links.
-@MainActor
+///
+/// The store is read once on the main actor into
+/// plain values (settings, registration, contents
+/// position); everything after that — HTML
+/// reading, login judgement, body extraction,
+/// contents parsing, catalogue reading and the
+/// save writing the caller does with the result —
+/// runs off the main actor. The one judgement
+/// still made on the main actor is the
+/// previous/next link judgement, whose only
+/// entrance (`NovelLinkDetector.judgeHTML`)
+/// takes the main-actor store; it is made once
+/// per HTML here and carried into the extraction
+/// as a value, never judged again inside it.
 enum NovelBodyExtractionService {
     struct Prepared {
         var record: NovelExtractedPage?
         var linkRecord: PageArchiveStore.RecordedNovelLinks?
         var discardPageData = false
+        /// A contents page prepared without
+        /// recording it (the unified update's
+        /// comparison): everything recording it
+        /// later needs, carried with the result so
+        /// the save side reuses this preparation
+        /// instead of preparing the same HTML
+        /// again. Nil for an episode page and for
+        /// a contents page already recorded.
+        var contentsRecording: ContentsRecording? = nil
+    }
+
+    /// What recording one contents page needs,
+    /// as values: the registration as it stood
+    /// at preparation, the page, its contents
+    /// position, its HTML and the domain
+    /// settings of that moment.
+    struct ContentsRecording {
+        var item: LinkItem
+        var pageURL: URL
+        var contentsIndex: Int
+        var html: String
+        var settings: NovelDomainSettings
+    }
+
+    /// The store values one preparation judges
+    /// from, read on the main actor in one pass.
+    private struct Snapshot {
+        var enabled: Bool
+        var registeredDomain: String?
+        var item: LinkItem?
+        var settings: NovelDomainSettings
+        var contentsIndex: Int?
+    }
+
+    @MainActor
+    private static func snapshot(
+        itemID: UUID, pageURL: URL,
+        itemOverride: LinkItem?
+    ) -> Snapshot {
+        let store = NovelStore.shared
+        // A caller fetching a contents page before
+        // it is registered as one (the editor's
+        // button, a contents-only registration)
+        // names the registration as it will stand,
+        // so the contents page is judged as one
+        // here and in `prepare`, never extracted
+        // or discarded as an episode page.
+        let item = itemOverride
+            ?? store.registration(for: itemID)
+        return Snapshot(
+            enabled: store.settings.enabled,
+            registeredDomain: store.registeredDomain(
+                forHost: pageURL.host),
+            item: item,
+            settings: store.domainSettings(
+                forHost: pageURL.host),
+            contentsIndex: item.flatMap {
+                store.contentsIndex(of: pageURL, for: $0)
+            })
     }
 
     /// Waits the domain's body-extraction wait after
@@ -1327,51 +1401,29 @@ enum NovelBodyExtractionService {
         itemID: UUID, pageURL: URL,
         itemOverride: LinkItem? = nil
     ) async {
-        let store = NovelStore.shared
-        guard store.settings.enabled,
-              store.registeredDomain(
-                forHost: pageURL.host) != nil
-        else { return }
-        // A caller fetching a contents page before
-        // it is registered as one (the editor's
-        // button, a contents-only registration)
-        // names the registration as it will stand,
-        // so the contents page is judged as one
-        // here and in `prepare`, never extracted
-        // or discarded as an episode page.
-        if let item = itemOverride
-            ?? store.registration(for: itemID),
-           store.isContentsURL(pageURL, for: item) {
-            return
+        let seconds = await MainActor.run {
+            let snapshot = snapshot(
+                itemID: itemID, pageURL: pageURL,
+                itemOverride: itemOverride)
+            guard snapshot.enabled,
+                  snapshot.registeredDomain != nil,
+                  snapshot.contentsIndex == nil
+            else { return 0 }
+            return snapshot.settings
+                .effectiveBodyExtractionWaitSeconds
         }
-        let seconds = store.domainSettings(
-            forHost: pageURL.host)
-            .effectiveBodyExtractionWaitSeconds
         guard seconds > 0 else { return }
         try? await Task.sleep(for: .seconds(seconds))
     }
 
-    /// Reads one contents page being saved and
-    /// records every episode it names (title and
-    /// the chapter heading it belongs to) in the
-    /// database. The heading a chapter started
-    /// under on an earlier contents page carries
-    /// over from those pages' records, so saving
-    /// the contents pages in order records the
-    /// whole work; a contents page saved before
-    /// the earlier ones records its own headings
-    /// and leaves the carried heading to be filled
-    /// when the earlier page is saved.
     /// Episode addresses already known for this
-    /// work, from every record that names one: the
-    /// remembered list, the previous/next chains,
-    /// the saved-page catalogue and earlier
-    /// contents records. The one set both the
-    /// contents recording and the contents-only
-    /// first-episode judgement read, so a link
-    /// known as an episode in one place is known
-    /// in the other too.
-    private static func knownEpisodeKeys(
+    /// work from the store alone (the remembered
+    /// list and the previous/next chains), read
+    /// on the main actor. The catalogue and
+    /// contents-record addresses are added off
+    /// the main actor in `knownEpisodeKeys`.
+    @MainActor
+    private static func storeKnownEpisodeKeys(
         item: LinkItem, store: NovelStore
     ) -> Set<String> {
         var knownKeys = Set(
@@ -1387,12 +1439,27 @@ enum NovelBodyExtractionService {
                 }
             }
         }
+        return knownKeys
+    }
+
+    /// Every episode address already known for
+    /// this work: the store's, the saved-page
+    /// catalogue's (this registration's rows
+    /// alone) and earlier contents records'. The
+    /// one set both the contents recording and
+    /// the contents-only first-episode judgement
+    /// read, so a link known as an episode in
+    /// one place is known in the other too.
+    private static func knownEpisodeKeys(
+        itemID: UUID, storeKeys: Set<String>
+    ) -> Set<String> {
+        var knownKeys = storeKeys
         for entry in CoreDatabase.savedPageCatalog(
-            siteID: item.id) {
+            siteID: itemID) {
             knownKeys.insert(entry.normalizedURL)
         }
         for record in CoreDatabase
-            .loadNovelContentsRecords(siteID: item.id) {
+            .loadNovelContentsRecords(siteID: itemID) {
             knownKeys.insert(record.normalizedURL)
         }
         return knownKeys
@@ -1418,6 +1485,12 @@ enum NovelBodyExtractionService {
     /// as an episode, a link under a registered
     /// contents page's own path, or a link matching
     /// the domain's novel-page patterns.
+    ///
+    /// Synchronous for its caller, so the parse
+    /// stands on the main actor here; the values
+    /// it judges from are already plain values,
+    /// so an async caller could move it off.
+    @MainActor
     static func contentsEpisodeURLs(
         item: LinkItem, pageURL: URL, html: String,
         settings: NovelDomainSettings,
@@ -1429,7 +1502,9 @@ enum NovelBodyExtractionService {
                        contentsIndex: 0),
                 settings: settings,
                 knownEpisodeKeys: knownEpisodeKeys(
-                    item: item, store: store),
+                    itemID: item.id,
+                    storeKeys: storeKnownEpisodeKeys(
+                        item: item, store: store)),
                 contentsURLs:
                     store.contentsURLs(for: item),
                 initialHeading: nil)
@@ -1445,20 +1520,24 @@ enum NovelBodyExtractionService {
             .compactMap { URL(string: $0.urlString) }
     }
 
-    static func recordContentsPage(
-        item: LinkItem, pageURL: URL,
-        contentsIndex: Int, html: String,
-        settings: NovelDomainSettings,
-        store: NovelStore
+    /// Records one contents page from plain
+    /// values: parses the episodes it names and
+    /// merges their records into the database.
+    /// Runs wherever the caller runs it; the
+    /// async entrances run it off the main actor.
+    private static func recordContentsPage(
+        _ recording: ContentsRecording,
+        storeKeys: Set<String>, contentsURLs: [URL]
     ) {
+        let item = recording.item
         let knownKeys = knownEpisodeKeys(
-            item: item, store: store)
+            itemID: item.id, storeKeys: storeKeys)
         let held = CoreDatabase
             .loadNovelContentsRecords(siteID: item.id)
         let initialHeading = held
             .filter {
                 ($0.contentsIndex ?? Int.max)
-                    < contentsIndex
+                    < recording.contentsIndex
                     && $0.chapterHeading != nil
             }
             .max {
@@ -1469,12 +1548,13 @@ enum NovelBodyExtractionService {
             }?.chapterHeading
         let assignments = NovelContentsChapterParser
             .parse(
-                page: (html: html, pageURL: pageURL,
-                       contentsIndex: contentsIndex),
-                settings: settings,
+                page: (html: recording.html,
+                       pageURL: recording.pageURL,
+                       contentsIndex:
+                           recording.contentsIndex),
+                settings: recording.settings,
                 knownEpisodeKeys: knownKeys,
-                contentsURLs:
-                    store.contentsURLs(for: item),
+                contentsURLs: contentsURLs,
                 initialHeading: initialHeading)
         let records = assignments
             .sorted { $0.value.contentsOrder
@@ -1495,29 +1575,123 @@ enum NovelBodyExtractionService {
             siteID: item.id, records: records)
     }
 
+    /// Records a contents page off the main
+    /// actor: the store values are read on the
+    /// main actor, the parse and the database
+    /// merge run detached.
+    private static func recordContentsPageOffMain(
+        _ recording: ContentsRecording
+    ) async {
+        let values = await MainActor.run {
+            let store = NovelStore.shared
+            return (
+                storeKeys: storeKnownEpisodeKeys(
+                    item: recording.item, store: store),
+                contentsURLs: store.contentsURLs(
+                    for: recording.item))
+        }
+        await Task.detached(priority: .userInitiated) {
+            recordContentsPage(
+                recording, storeKeys: values.storeKeys,
+                contentsURLs: values.contentsURLs)
+        }.value
+    }
+
+    /// Reads one contents page being saved and
+    /// records every episode it names (title and
+    /// the chapter heading it belongs to) in the
+    /// database. The heading a chapter started
+    /// under on an earlier contents page carries
+    /// over from those pages' records, so saving
+    /// the contents pages in order records the
+    /// whole work; a contents page saved before
+    /// the earlier ones records its own headings
+    /// and leaves the carried heading to be filled
+    /// when the earlier page is saved.
+    ///
+    /// Synchronous for its caller, so the parse
+    /// stands on the main actor here.
+    @MainActor
+    static func recordContentsPage(
+        item: LinkItem, pageURL: URL,
+        contentsIndex: Int, html: String,
+        settings: NovelDomainSettings,
+        store: NovelStore
+    ) {
+        recordContentsPage(
+            ContentsRecording(
+                item: item, pageURL: pageURL,
+                contentsIndex: contentsIndex,
+                html: html, settings: settings),
+            storeKeys: storeKnownEpisodeKeys(
+                item: item, store: store),
+            contentsURLs: store.contentsURLs(for: item))
+    }
+
+    /// Records the contents page a comparison
+    /// preparation carried, when the page turned
+    /// out changed and is being saved: the save
+    /// side of the unified update reuses the
+    /// comparison's `Prepared` whole (record,
+    /// link record, discard judgement and this
+    /// recording) instead of preparing the same
+    /// HTML a second time. An episode page's
+    /// preparation carries no recording and this
+    /// does nothing.
+    static func recordContentsPage(
+        from prepared: Prepared
+    ) async {
+        guard let recording = prepared.contentsRecording
+        else { return }
+        await recordContentsPageOffMain(recording)
+    }
+
+    /// `judgedLinks` is the previous/next
+    /// judgement the caller already made for
+    /// this same HTML (the unified update judges
+    /// the fetched page before comparing it):
+    /// carried in, the HTML is not judged again
+    /// here.
     static func prepare(
         itemID: UUID, registeredURL: URL?,
         pageURL: URL, archiveData: Data,
         shouldRecordContentsPage: Bool = true,
-        itemOverride: LinkItem? = nil
+        itemOverride: LinkItem? = nil,
+        judgedLinks: (previous: URL?, next: URL?)? = nil
     ) async -> Prepared {
-        let store = NovelStore.shared
-        guard store.settings.enabled,
-              store.registeredDomain(
-                forHost: pageURL.host) != nil
+        _ = registeredURL
+        let snapshot = await MainActor.run {
+            snapshot(
+                itemID: itemID, pageURL: pageURL,
+                itemOverride: itemOverride)
+        }
+        guard snapshot.enabled,
+              snapshot.registeredDomain != nil
         else { return Prepared() }
-        let item = itemOverride
-            ?? store.registration(for: itemID)
-        guard let html = PageArchiveStore
-            .mainResourceHTML(from: archiveData)
+        let item = snapshot.item
+        let settings = snapshot.settings
+        // Reading the HTML out of the archive and
+        // the login judgement over it are plain
+        // computation on values: off the main
+        // actor.
+        let judged = await Task.detached(
+            priority: .userInitiated
+        ) { () -> (html: String?,
+                    login: LoginPageDetector.Assessment?) in
+            guard let html = PageArchiveStore
+                .mainResourceHTML(from: archiveData)
+            else { return (nil, nil) }
+            return (html, LoginPageDetector.assess(
+                url: pageURL, html: html))
+        }.value
+        guard let html = judged.html,
+              let loginAssessment = judged.login
         else { return Prepared() }
         // A page the login judgement catches is not
         // body text: it is neither extracted nor a
         // reason to discard page data. Saving the
         // page itself (opened by hand) is unchanged;
         // only extraction and discarding stop here.
-        let loginAssessment = LoginPageDetector.assess(
-            url: pageURL, html: html)
         if loginAssessment.isLikelyLoginPage {
             LoginPageDetector.recordDiagnostic(
                 url: pageURL,
@@ -1525,8 +1699,6 @@ enum NovelBodyExtractionService {
                 entrance: "本文抽出")
             return Prepared()
         }
-        let settings = store.domainSettings(
-            forHost: pageURL.host)
         // A contents page extracts no body text.
         // Saving it is the one moment its chapter
         // headings and episode titles are read and
@@ -1534,47 +1706,68 @@ enum NovelBodyExtractionService {
         // contents later reads records alone and
         // never this page again.
         if let item,
-           let contentsIndex = store.contentsIndex(
-               of: pageURL, for: item) {
+           let contentsIndex = snapshot.contentsIndex {
+            let recording = ContentsRecording(
+                item: item, pageURL: pageURL,
+                contentsIndex: contentsIndex,
+                html: html, settings: settings)
             // The unified novel update prepares a
             // fetched page only to compare it; a
             // page judged unchanged is not saved,
             // so its contents records must not be
-            // written either. Saving prepares again
-            // with recording on.
+            // written either. The recording is
+            // carried with the result, so saving
+            // the changed page records it from
+            // this same preparation.
             guard shouldRecordContentsPage else {
-                return Prepared()
+                return Prepared(
+                    contentsRecording: recording)
             }
-            recordContentsPage(
-                item: item, pageURL: pageURL,
-                contentsIndex: contentsIndex,
-                html: html, settings: settings,
-                store: store)
+            await recordContentsPageOffMain(recording)
             return Prepared()
         }
-        let links = NovelLinkDetector.judgeHTML(
-            html: html, currentURL: pageURL,
-            item: item, store: store)
+        // The previous/next judgement, once for
+        // this HTML: its only entrance takes the
+        // main-actor store, so it stands on the
+        // main actor, and the result is carried
+        // into the extraction below as a value.
+        let links: (previous: URL?, next: URL?)
+        if let judgedLinks {
+            links = judgedLinks
+        } else {
+            let judged = await MainActor.run {
+                NovelLinkDetector.judgeHTML(
+                    html: html, currentURL: pageURL,
+                    item: item, store: NovelStore.shared)
+            }
+            links = (previous: judged.previous,
+                     next: judged.next)
+        }
         var record: NovelExtractedPage?
         if settings.canExtractBodyText {
-            record = NovelTextExtractor.extract(
-                html: html, pageURL: pageURL,
-                settings: settings, item: item,
-                imageResources: settings.keepsBodyImages
-                    ? PageArchiveStore
-                        .archiveImageResources(
-                            from: archiveData)
-                    : [:],
-                store: store)
-        }
-        if var extracted = record,
-           settings.keepsBodyImages {
-            // Images come from the saved data
-            // alone; one it does not hold was
-            // left out of the blocks above and
-            // is never fetched again.
-            extracted.assignImageFileNames()
-            record = extracted
+            record = await Task.detached(
+                priority: .userInitiated
+            ) { () -> NovelExtractedPage? in
+                var extracted = NovelTextExtractor.extract(
+                    html: html, pageURL: pageURL,
+                    settings: settings,
+                    imageResources: settings.keepsBodyImages
+                        ? PageArchiveStore
+                            .archiveImageResources(
+                                from: archiveData)
+                        : [:],
+                    links: (previous: links.previous,
+                            next: links.next))
+                if extracted != nil,
+                   settings.keepsBodyImages {
+                    // Images come from the saved data
+                    // alone; one it does not hold was
+                    // left out of the blocks above and
+                    // is never fetched again.
+                    extracted?.assignImageFileNames()
+                }
+                return extracted
+            }.value
         }
         let title = record?.title
         let chapterHeading = record?.chapterHeading
@@ -1612,8 +1805,9 @@ enum NovelBodyExtractionService {
     static func sample(
         item: LinkItem, pageURL: URL
     ) async -> Sample {
-        let store = NovelStore.shared
-        let settings = store.domainSettings(for: item)
+        let settings = await MainActor.run {
+            NovelStore.shared.domainSettings(for: item)
+        }
         guard settings.canExtractBodyText else {
             return Sample(
                 record: nil,
@@ -1621,12 +1815,22 @@ enum NovelBodyExtractionService {
                     + "本文開始目印と本文終了目印が登録されていません。"
                     + "小説ドメイン設定で登録してください。")
         }
-        guard let saved = PageArchiveStore.load(
-            itemID: item.id, registeredURL: item.url,
-            expectedURL: pageURL) else {
-            if let held = PageArchiveStore.loadNovelText(
+        let saved = await Task.detached(
+            priority: .userInitiated
+        ) {
+            PageArchiveStore.load(
                 itemID: item.id, registeredURL: item.url,
-                pageURL: pageURL) {
+                expectedURL: pageURL)
+        }.value
+        guard let saved else {
+            let held = await Task.detached(
+                priority: .userInitiated
+            ) {
+                PageArchiveStore.loadNovelText(
+                    itemID: item.id, registeredURL: item.url,
+                    pageURL: pageURL)
+            }.value
+            if let held {
                 return Sample(
                     record: held,
                     message: "ページデータは残っていないため、"
@@ -1637,31 +1841,47 @@ enum NovelBodyExtractionService {
                 message: "このページの保存ページがありません。"
                     + "ページを開いて保存してから確認してください。")
         }
-        guard let html = PageArchiveStore
-            .mainResourceHTML(from: saved.data) else {
+        let html = await Task.detached(
+            priority: .userInitiated
+        ) {
+            PageArchiveStore.mainResourceHTML(
+                from: saved.data)
+        }.value
+        guard let html else {
             return Sample(
                 record: nil,
                 message: "保存ページから本文を取り出せませんでした。")
         }
-        let record = NovelTextExtractor.extract(
-            html: html, pageURL: pageURL,
-            settings: settings, item: item,
-            imageResources: settings.keepsBodyImages
-                ? PageArchiveStore.archiveImageResources(
-                    from: saved.data)
-                : [:],
-            store: store)
-        guard var record else {
+        let links = await MainActor.run {
+            NovelLinkDetector.judgeHTML(
+                html: html, currentURL: pageURL,
+                item: item, store: NovelStore.shared)
+        }
+        let record = await Task.detached(
+            priority: .userInitiated
+        ) { () -> NovelExtractedPage? in
+            var extracted = NovelTextExtractor.extract(
+                html: html, pageURL: pageURL,
+                settings: settings,
+                imageResources: settings.keepsBodyImages
+                    ? PageArchiveStore.archiveImageResources(
+                        from: saved.data)
+                    : [:],
+                links: (previous: links.previous,
+                        next: links.next))
+            // Re-extraction works on the held saved page
+            // alone: images come from the saved data,
+            // never fetched again for a sample.
+            extracted?.assignImageFileNames()
+            return extracted
+        }.value
+        guard let record else {
             return Sample(
                 record: nil,
                 message: "本文開始目印と本文終了目印に合う本文が"
                     + "見つかりませんでした。"
                     + "保存ページはそのまま表示されます。")
         }
-        // Re-extraction works on the held saved page
-        // alone: images come from the saved data,
-        // never fetched again for a sample.
-        record.assignImageFileNames()
         return Sample(record: record, message: nil)
     }
 
@@ -1677,19 +1897,28 @@ enum NovelBodyExtractionService {
     static func reextractSavedPage(
         item: LinkItem, pageURL: URL
     ) async -> Bool {
-        guard let saved = PageArchiveStore.load(
-            itemID: item.id, registeredURL: item.url,
-            expectedURL: pageURL)
-        else { return false }
+        let saved = await Task.detached(
+            priority: .userInitiated
+        ) {
+            PageArchiveStore.load(
+                itemID: item.id, registeredURL: item.url,
+                expectedURL: pageURL)
+        }.value
+        guard let saved else { return false }
         let prepared = await prepare(
             itemID: item.id, registeredURL: item.url,
             pageURL: pageURL, archiveData: saved.data)
         guard let record = prepared.record
         else { return false }
-        return PageArchiveStore.replaceNovelText(
-            itemID: item.id, registeredURL: item.url,
-            pageURL: pageURL, record: record,
-            linkRecord: prepared.linkRecord)
+        let linkRecord = prepared.linkRecord
+        return await Task.detached(
+            priority: .userInitiated
+        ) {
+            PageArchiveStore.replaceNovelText(
+                itemID: item.id, registeredURL: item.url,
+                pageURL: pageURL, record: record,
+                linkRecord: linkRecord)
+        }.value
     }
 
     /// Extracts every saved episode page of this
@@ -1708,23 +1937,76 @@ enum NovelBodyExtractionService {
     /// update; without one, pages are yielded
     /// between so the screen stays responsive.
     /// Returns how many pages gained text.
+    ///
+    /// The candidates are the catalogue rows of
+    /// this registration holding page data and no
+    /// body text, read once: no saved-episode
+    /// list is built and no page is state-checked
+    /// just to be passed over. Each candidate's
+    /// own files are still verified (page data
+    /// standing, no text file) before it is
+    /// extracted. A registration with no
+    /// catalogue rows at all falls back to the
+    /// saved-episode list, as before the
+    /// catalogue.
     @discardableResult
     static func extractMissingSavedPages(
         item: LinkItem, deadline: Date? = nil
     ) async -> Int {
-        let store = NovelStore.shared
-        guard store.settings.enabled,
-              store.isNovel(item),
-              store.domainSettings(for: item)
-                .canExtractBodyText
-        else { return 0 }
+        let values = await MainActor.run {
+            () -> (applies: Bool, contentsKeys: Set<String>) in
+            let store = NovelStore.shared
+            let applies = store.settings.enabled
+                && store.isNovel(item)
+                && store.domainSettings(for: item)
+                    .canExtractBodyText
+            let contentsKeys = Set(
+                store.sameURLRegistrations(for: item)
+                    .flatMap {
+                        store.contentsURLs(for: $0).map(
+                            PageArchiveStore
+                                .normalizedURLKey)
+                    })
+            return (applies, contentsKeys)
+        }
+        guard values.applies else { return 0 }
+        let entries = await Task.detached(
+            priority: .userInitiated
+        ) {
+            CoreDatabase.savedPageCatalog(siteID: item.id)
+        }.value
+        let candidateURLs: [URL]
+        if entries.isEmpty {
+            candidateURLs = await MainActor.run {
+                NovelStore.shared.savedEpisodeURLs(
+                    for: item)
+            }
+        } else {
+            candidateURLs = entries.compactMap { entry in
+                guard entry.hasArchive == true
+                        || (entry.hasArchive == nil
+                            && entry.byteCount > 0),
+                      !entry.hasNovelText,
+                      let url = URL(string: entry.urlString),
+                      !values.contentsKeys.contains(
+                          PageArchiveStore
+                              .normalizedURLKey(url))
+                else { return nil }
+                return url
+            }
+        }
         var extracted = 0
-        for pageURL in store.savedEpisodeURLs(for: item) {
+        for pageURL in candidateURLs {
             if Task.isCancelled { break }
             if let deadline, Date() >= deadline { break }
-            let state = PageArchiveStore.savedPageState(
-                itemID: item.id, registeredURL: item.url,
-                pageURL: pageURL)
+            let state = await Task.detached(
+                priority: .userInitiated
+            ) {
+                PageArchiveStore.savedPageState(
+                    itemID: item.id,
+                    registeredURL: item.url,
+                    pageURL: pageURL)
+            }.value
             guard state.hasArchive,
                   !state.hasNovelText
             else { continue }
@@ -1736,7 +2018,6 @@ enum NovelBodyExtractionService {
         }
         return extracted
     }
-
 }
 
 /// Site-menu sample sheet: the re-extraction result

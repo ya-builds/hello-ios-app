@@ -365,8 +365,20 @@ enum PageArchiveStore {
                 || CoreDatabase.legacyDataExists)
     }
 
-    private static func diagnostic(_ line: String) {
-        PageDiagnostic.record(line)
+    /// Whether page diagnostics are recorded at
+    /// all. Every diagnostic state below is
+    /// calculated only while this is on: with
+    /// recording off, a save or deletion pays
+    /// nothing for a log line nobody will see.
+    private static var diagnosticEnabled: Bool {
+        DiagnosticRecordingStore.isEnabled
+    }
+
+    private static func diagnostic(
+        _ line: @autoclosure () -> String
+    ) {
+        guard diagnosticEnabled else { return }
+        PageDiagnostic.record(line())
     }
 
     private static func shortHash(forKey key: String) -> String {
@@ -459,15 +471,59 @@ enum PageArchiveStore {
                 == protected.resolvingSymlinksInPath().path
     }
 
+    /// Diagnostic state of one page, calculated
+    /// only while diagnostic recording is on (the
+    /// callers check). The catalogue is read for
+    /// this registration's group alone, never for
+    /// every site, and the page's files are the
+    /// specific ones its catalogue row names. A
+    /// page with no catalogue row at all falls
+    /// back to scanning the group's folders, as
+    /// before the catalogue existed.
     private static func diagnosticStateLocked(
-        context: Context, key: String
+        context: Context, key: String,
+        catalogEntries: [SavedPageCatalogEntry]? = nil
     ) -> DiagnosticState {
         var state = DiagnosticState()
+        if let storageDir = context.storageDirectory {
+            state.ownersExists = FileManager.default
+                .fileExists(
+                    atPath: ownersURL(in: storageDir).path)
+        }
+        let entries = catalogEntries
+            ?? catalogEntriesLocked(context)
+        let matching = entries.filter {
+            catalogKey(of: $0) == key
+        }
+        state.catalogCount = matching.count
+        state.catalogBytes =
+            matching.map(\.byteCount).max() ?? 0
+        if let entry = matching.first,
+           let layout = catalogLayoutLocked(
+               context: context, entry: entry) {
+            state.archiveExists = FileManager.default
+                .fileExists(atPath: layout.archiveURL.path)
+            state.archiveBytes = state.archiveExists
+                ? fileBytes(layout.archiveURL) : 0
+            state.metadataExists = FileManager.default
+                .fileExists(atPath: layout.metadataURL.path)
+            state.metadataBytes = state.metadataExists
+                ? fileBytes(layout.metadataURL) : 0
+            state.novelTextExists = FileManager.default
+                .fileExists(atPath: layout.novelTextURL.path)
+            state.novelTextBytes = state.novelTextExists
+                ? fileBytes(layout.novelTextURL) : 0
+            state.completeCount =
+                state.metadataExists
+                && (state.archiveExists
+                    || state.novelTextExists) ? 1 : 0
+            return state
+        }
+        guard entries.isEmpty || !matching.isEmpty
+        else { return state }
         var directories: [URL] = []
         if let storageDir = context.storageDirectory {
             directories.append(storageDir)
-            state.ownersExists = FileManager.default.fileExists(
-                atPath: ownersURL(in: storageDir).path)
             // The page folder is found by its metadata,
             // never guessed from the URL: its name is a
             // save-order number.
@@ -495,25 +551,12 @@ enum PageArchiveStore {
         for directory in directories {
             for page in pagesInDirectoryLocked(directory)
             where normalizedURLKey(page.pageURL) == key {
-                // A page's identity is its metadata
-                // file, which always exists; its page
-                // data may have been discarded after
-                // extraction, so the archive path
-                // cannot identify it.
                 completeKeys.insert(
                     page.metadataURL
                         .resolvingSymlinksInPath().path)
             }
         }
         state.completeCount = completeKeys.count
-        let entries = CoreDatabase.savedPageCatalog().filter {
-            context.siblingIDs.contains($0.siteID)
-                && ($0.normalizedURL == key
-                    || URL(string: $0.urlString).map(
-                        normalizedURLKey) == key)
-        }
-        state.catalogCount = entries.count
-        state.catalogBytes = entries.map(\.byteCount).max() ?? 0
         return state
     }
 
@@ -566,8 +609,6 @@ enum PageArchiveStore {
     ) throws {
         let fileManager = FileManager.default
         let pageDirectory = destinationMetadata
-            .deletingLastPathComponent()
-        let siteDirectory = pageDirectory
             .deletingLastPathComponent()
         let base = pageDirectory.lastPathComponent
         let layout = pageLayout(
@@ -626,38 +667,36 @@ enum PageArchiveStore {
                 at: stagedMetadata,
                 to: destinationMetadata)
             stage = "保存後確認"
-            let installed = pagesInDirectoryLocked(
-                siteDirectory).first {
-                    normalizedURLKey($0.pageURL)
-                        == expectedKey
-                }
-            guard let installed else {
+            // The installed page is verified by its
+            // own files alone: the metadata just
+            // placed must read back as this page,
+            // and the page data / extracted text
+            // must stand as staged. No folder scan:
+            // the destination folder is already
+            // known, and a scan could only find a
+            // duplicate copy of the same page in
+            // another folder and judge that instead.
+            let installedMetadata = readMetadata(
+                at: destinationMetadata)
+            let installedKeyMatches = installedMetadata
+                .flatMap { URL(string: $0.url) }
+                .map(normalizedURLKey) == expectedKey
+            let hasArchive = fileManager.fileExists(
+                atPath: destinationArchive.path)
+            let hasNovelText = fileManager.fileExists(
+                atPath: layout.novelTextURL.path)
+            guard installedMetadata != nil,
+                  installedKeyMatches,
+                  hasArchive || hasNovelText
+            else {
                 throw SaveWriteFailure(
                     diagnosticText: "段階=保存後確認"
-                        + " 判定[置いたページ=見つからない]")
-            }
-            // The same file, judged by standardised
-            // path like every other save check: the
-            // raw URL strings can differ in form for
-            // one and the same file, and judging by
-            // them alone failed every save and deleted
-            // the page just installed.
-            let rawURLEqual = installed.metadataURL
-                == destinationMetadata
-            let standardPathEqual =
-                standardizedPath(installed.metadataURL)
-                == standardizedPath(destinationMetadata)
-            let sameFile = isSameFile(
-                installed.metadataURL,
-                protected: destinationMetadata,
-                base: base)
-            guard sameFile else {
-                throw SaveWriteFailure(
-                    diagnosticText: "段階=保存後確認"
-                        + " 判定[置いたページ=見つかった"
-                        + " 記録の場所URL文字列一致=\(rawURLEqual)"
-                        + " 記録の場所標準パス一致=\(standardPathEqual)"
-                        + " 記録の場所同一ファイル=\(sameFile)]")
+                        + " 判定[置いたページ="
+                        + "\(installedMetadata != nil)"
+                        + " 記録のページ一致="
+                        + "\(installedKeyMatches)"
+                        + " 本文あり=\(hasArchive)"
+                        + " 本文テキストあり=\(hasNovelText)]")
             }
             if stagedArchive != nil {
                 let actualBytes =
@@ -665,42 +704,41 @@ enum PageArchiveStore {
                 let bytesMatch =
                     expectedArchiveBytes == nil
                     || actualBytes == expectedArchiveBytes
-                guard installed.hasArchive, bytesMatch
+                guard hasArchive, bytesMatch
                 else {
                     throw SaveWriteFailure(
                         diagnosticText: "段階=保存後確認"
-                            + " 判定[本文あり=\(installed.hasArchive)"
+                            + " 判定[本文あり=\(hasArchive)"
                             + " 本文バイト=\(actualBytes)"
                             + " 期待バイト="
                             + "\(expectedArchiveBytes.map(String.init) ?? "なし")"
                             + " バイト一致=\(bytesMatch)]")
                 }
             } else {
-                guard !installed.hasArchive,
-                      installed.hasNovelText
+                guard !hasArchive, hasNovelText
                 else {
                     throw SaveWriteFailure(
                         diagnosticText: "段階=保存後確認"
                             + " 判定[本文破棄のはず"
-                            + " 本文あり=\(installed.hasArchive)"
-                            + " 本文テキストあり=\(installed.hasNovelText)]")
+                            + " 本文あり=\(hasArchive)"
+                            + " 本文テキストあり=\(hasNovelText)]")
                 }
             }
             if stagedTextDirectory != nil {
-                guard installed.hasNovelText
+                guard hasNovelText
                 else {
                     throw SaveWriteFailure(
                         diagnosticText: "段階=保存後確認"
                             + " 判定[本文テキスト配置のはず"
-                            + " 本文テキストあり=\(installed.hasNovelText)]")
+                            + " 本文テキストあり=\(hasNovelText)]")
                 }
             } else if removeNovelText {
-                guard !installed.hasNovelText
+                guard !hasNovelText
                 else {
                     throw SaveWriteFailure(
                         diagnosticText: "段階=保存後確認"
                             + " 判定[本文テキスト削除のはず"
-                            + " 本文テキストあり=\(installed.hasNovelText)]")
+                            + " 本文テキストあり=\(hasNovelText)]")
                 }
             }
             for entry in backups {
@@ -734,8 +772,19 @@ enum PageArchiveStore {
     /// page) never makes its number reusable, even
     /// in a site folder from before the record
     /// existed. Caller must hold the lock.
+    /// `catalogEntries` are the group's catalogue
+    /// rows as read before the removal, when the
+    /// caller already holds them: the neighbours'
+    /// chain links are then repaired from those
+    /// rows and the neighbours' own metadata
+    /// files alone. Without them (whole-folder
+    /// work: migration, transfer, deletion) the
+    /// folder is scanned, as before, so a page
+    /// the catalogue does not name still has its
+    /// links repaired.
     private static func removePageFilesLocked(
-        _ page: SavedPage
+        _ page: SavedPage,
+        catalogEntries: [SavedPageCatalogEntry]? = nil
     ) -> (succeeded: Bool, bytes: Int64) {
         let siteDirectory = page.pageDirectoryURL
             .deletingLastPathComponent()
@@ -743,14 +792,21 @@ enum PageArchiveStore {
             recordLastPageFolderNumberLocked(
                 number, in: siteDirectory)
         }
-        let before = pagesInDirectoryLocked(siteDirectory)
+        let before = catalogEntries == nil
+            ? pagesInDirectoryLocked(siteDirectory) : []
         let bytes = directoryBytes(page.pageDirectoryURL)
         let removal = removeFileLocked(
             page.pageDirectoryURL)
         if removal.succeeded {
-            repairChainLinksLocked(
-                in: siteDirectory, before: before,
-                removedFolderNames: [page.folderName])
+            if let catalogEntries {
+                repairChainLinksLocked(
+                    in: siteDirectory, removed: page,
+                    catalogEntries: catalogEntries)
+            } else {
+                repairChainLinksLocked(
+                    in: siteDirectory, before: before,
+                    removedFolderNames: [page.folderName])
+            }
         }
         return (removal.succeeded, bytes)
     }
@@ -862,25 +918,56 @@ enum PageArchiveStore {
     private static func makeContext(
         itemID: UUID, registeredURL provided: URL?
     ) -> Context {
-        let bySite = CoreDatabase.databaseExists
-            ? CoreDatabase.siteRegisteredURLs() : [:]
+        // Targeted reads only: this registration's
+        // row when the URL was not provided, and
+        // same-URL siblings through the normalised
+        // key index. The whole registration list is
+        // no longer read or parsed here.
         let registered = provided
-            ?? bySite[itemID].flatMap { URL(string: $0) }
+            ?? CoreDatabase.loadSites(ids: [itemID])
+                .first.flatMap { URL(string: $0.urlString) }
         guard let registered else {
             return Context(
                 itemID: itemID, registeredURL: nil,
                 normalizedRegisteredKey: nil,
                 siblingIDs: [itemID],
-                registeredURLsBySite: bySite)
+                registeredURLsBySite: [:])
         }
         let key = normalizedRegisteredURLKey(registered)
-        var siblings = bySite.compactMap { id, urlString -> UUID? in
-            guard let url = URL(string: urlString),
-                  normalizedRegisteredURLKey(url) == key
-            else { return nil }
-            return id
+        var siblings = CoreDatabase.sameURLSiteIDs(
+            forRegisteredURL: registered.absoluteString)
+        if siblings.isEmpty {
+            // No index hit (unfilled keys or no
+            // readable database): fall back to the
+            // previous whole-list scan so sharing is
+            // judged exactly as before.
+            let bySite = CoreDatabase.databaseExists
+                ? CoreDatabase.siteRegisteredURLs() : [:]
+            siblings = bySite.compactMap {
+                id, urlString -> UUID? in
+                guard let url = URL(string: urlString),
+                      normalizedRegisteredURLKey(url) == key
+                else { return nil }
+                return id
+            }
+            if !siblings.contains(itemID) {
+                siblings.append(itemID)
+            }
+            return Context(
+                itemID: itemID, registeredURL: registered,
+                normalizedRegisteredKey: key,
+                siblingIDs: siblings.sorted {
+                    $0.uuidString < $1.uuidString
+                },
+                registeredURLsBySite: bySite)
         }
-        if !siblings.contains(itemID) { siblings.append(itemID) }
+        if !siblings.contains(itemID) {
+            siblings.append(itemID)
+        }
+        var bySite: [UUID: String] = [:]
+        for id in siblings {
+            bySite[id] = registered.absoluteString
+        }
         return Context(
             itemID: itemID, registeredURL: registered,
             normalizedRegisteredKey: key,
@@ -926,6 +1013,29 @@ enum PageArchiveStore {
         } catch {
             return false
         }
+    }
+
+    /// Records the owners only when the record
+    /// does not already name this group under
+    /// this registered URL, instead of rewriting
+    /// the owners file on every read and save.
+    /// Caller must hold the lock.
+    @discardableResult
+    private static func recordOwnersIfNeededLocked(
+        in directory: URL, registeredURL: URL,
+        adding siteIDs: [UUID]
+    ) -> Bool {
+        let owners = readOwners(in: directory)
+        let recorded = Set(owners?.siteIDs ?? [])
+        guard owners?.registeredURL
+                != registeredURL.absoluteString
+            || !siteIDs.allSatisfy({
+                recorded.contains($0.uuidString)
+            })
+        else { return true }
+        return recordOwnersLocked(
+            in: directory, registeredURL: registeredURL,
+            adding: siteIDs)
     }
 
     /// Every shared directory with its owners record.
@@ -1212,6 +1322,116 @@ enum PageArchiveStore {
             novelTextHash: page.novelTextFingerprint?.hash)
     }
 
+    /// The page folder name a catalogue row
+    /// names: its file name is the page data file
+    /// (`<folder>.webarchive`) in every row this
+    /// app writes, so the folder is that name
+    /// without the extension. Nil for a row whose
+    /// file name is not a page folder name (a row
+    /// from before the page-unit layout): such a
+    /// row cannot name a folder and its page is
+    /// found by scanning instead.
+    private static func catalogFolderName(
+        of entry: SavedPageCatalogEntry
+    ) -> String? {
+        let base = (entry.fileName as NSString)
+            .deletingPathExtension
+        return isPageFolderName(base) ? base : nil
+    }
+
+    /// Identity key of a catalogue row under the
+    /// current normalisation, recomputed from its
+    /// page URL so a row stored under an older
+    /// normalisation still matches its page.
+    private static func catalogKey(
+        of entry: SavedPageCatalogEntry
+    ) -> String {
+        URL(string: entry.urlString)
+            .map(normalizedURLKey) ?? entry.normalizedURL
+    }
+
+    /// One held page read from its own metadata
+    /// file alone, in a known folder. Nil when
+    /// the metadata cannot be read, names a
+    /// different page than `expectedKey`, or the
+    /// page holds neither page data nor extracted
+    /// text (not a complete saved page, exactly
+    /// as the folder scan judges).
+    private static func savedPageLocked(
+        siteDirectory: URL, folderName: String,
+        expectedKey: String? = nil
+    ) -> SavedPage? {
+        let layout = pageLayout(
+            siteDirectory: siteDirectory, base: folderName)
+        guard let metadata = readMetadata(
+                at: layout.metadataURL),
+              let pageURL = URL(string: metadata.url),
+              expectedKey == nil
+                || normalizedURLKey(pageURL) == expectedKey
+        else { return nil }
+        let hasArchive = FileManager.default
+            .fileExists(atPath: layout.archiveURL.path)
+        let hasNovelText = FileManager.default
+            .fileExists(atPath: layout.novelTextURL.path)
+        guard hasArchive || hasNovelText else { return nil }
+        return savedPage(
+            layout: layout, metadata: metadata,
+            pageURL: pageURL, hasArchive: hasArchive,
+            hasNovelText: hasNovelText)
+    }
+
+    /// A held page from its layout and metadata:
+    /// the one construction the folder scan, the
+    /// catalogue lookup and an install all share.
+    private static func savedPage(
+        layout: PageLayout, metadata: Metadata,
+        pageURL: URL, hasArchive: Bool,
+        hasNovelText: Bool
+    ) -> SavedPage {
+        SavedPage(
+            pageDirectoryURL: layout.pageDirectory,
+            textDataDirectoryURL:
+                layout.textDataDirectory,
+            archiveURL: layout.archiveURL,
+            metadataURL: layout.metadataURL,
+            novelTextURL: layout.novelTextURL,
+            hasArchive: hasArchive,
+            hasNovelText: hasNovelText,
+            pageURL: pageURL,
+            firstSavedAt: metadata.firstSavedAt
+                ?? metadata.savedAt,
+            savedAt: metadata.savedAt,
+            etag: metadata.etag,
+            lastModified: metadata.lastModified,
+            novelTitle: metadata.novelTitle,
+            novelChapterHeading:
+                metadata.novelChapterHeading,
+            novelPreviousURL: metadata.novelPreviousURL,
+            novelNextURL: metadata.novelNextURL,
+            previousPageFolder:
+                metadata.previousPageFolder,
+            nextPageFolder: metadata.nextPageFolder,
+            sourceURL: metadata.sourceURL
+                ?? metadata.url,
+            htmlFingerprint: metadata.htmlByteCount
+                .flatMap { byteCount in
+                    metadata.htmlHash.map {
+                        ContentFingerprint(
+                            byteCount: byteCount,
+                            hash: $0)
+                    }
+                },
+            novelTextFingerprint:
+                metadata.novelTextByteCount
+                .flatMap { byteCount in
+                    metadata.novelTextHash.map {
+                        ContentFingerprint(
+                            byteCount: byteCount,
+                            hash: $0)
+                    }
+                })
+    }
+
     /// Fills in the chain links of one installed page
     /// and its neighbours: the page's own previous /
     /// next folder names from its recorded URLs, the
@@ -1222,27 +1442,73 @@ enum PageArchiveStore {
     /// rewrites two. A neighbour that is not held yet
     /// leaves that side empty until it is saved.
     /// Caller must hold the lock.
+    /// With the group's catalogue rows in hand
+    /// (`catalogEntries`, read before this page
+    /// was installed) the neighbours are found
+    /// from those rows and their own metadata
+    /// files alone; a neighbour with no row is
+    /// not held yet, as far as the catalogue
+    /// knows. Without rows, or with none at all
+    /// (a first save, a folder from before the
+    /// catalogue), the folder is scanned, as
+    /// before.
     private static func updateChainLinksLocked(
-        in siteDirectory: URL, folderName: String
+        in siteDirectory: URL, folderName: String,
+        catalogEntries: [SavedPageCatalogEntry]? = nil
     ) {
-        let pages = pagesInDirectoryLocked(siteDirectory)
-        guard let page = pages.first(where: {
-            $0.folderName == folderName
-        }) else { return }
+        let scanned = catalogEntries?.isEmpty == false
+            ? [] : pagesInDirectoryLocked(siteDirectory)
+        guard let page = scanned.first(where: {
+                  $0.folderName == folderName
+              }) ?? savedPageLocked(
+                  siteDirectory: siteDirectory,
+                  folderName: folderName)
+        else { return }
         func neighbour(
-            _ urlString: String?
+            _ urlString: String?,
+            heldFolder: String?
         ) -> SavedPage? {
             guard let urlString,
                   let url = URL(string: urlString)
             else { return nil }
             let key = normalizedURLKey(url)
-            return pages.first {
+            if let catalogEntries,
+               !catalogEntries.isEmpty {
+                if let entry = catalogEntries.first(
+                    where: { catalogKey(of: $0) == key }),
+                   let base = catalogFolderName(of: entry),
+                   base != folderName,
+                   let neighbour = savedPageLocked(
+                       siteDirectory: siteDirectory,
+                       folderName: base,
+                       expectedKey: key) {
+                    return neighbour
+                }
+                // A held link from before the
+                // catalogue row existed still
+                // names the neighbour folder; it
+                // is used only when that folder's
+                // metadata really is this page.
+                if let heldFolder,
+                   heldFolder != folderName {
+                    return savedPageLocked(
+                        siteDirectory: siteDirectory,
+                        folderName: heldFolder,
+                        expectedKey: key)
+                }
+                return nil
+            }
+            return scanned.first {
                 $0.folderName != folderName
                     && normalizedURLKey($0.pageURL) == key
             }
         }
-        let previous = neighbour(page.novelPreviousURL)
-        let next = neighbour(page.novelNextURL)
+        let previous = neighbour(
+            page.novelPreviousURL,
+            heldFolder: page.previousPageFolder)
+        let next = neighbour(
+            page.novelNextURL,
+            heldFolder: page.nextPageFolder)
         var own = metadata(of: page)
         own.previousPageFolder = previous?.folderName
         own.nextPageFolder = next?.folderName
@@ -1405,6 +1671,97 @@ enum PageArchiveStore {
                 updated.nextPageFolder = resolved(
                     next, forward: true,
                     removedPage: removedByFolder[next])
+            }
+            if updated.previousPageFolder
+                != page.previousPageFolder
+                || updated.nextPageFolder
+                    != page.nextPageFolder {
+                writeMetadataLocked(
+                    updated, to: page.metadataURL)
+            }
+        }
+    }
+
+    /// Chain repair after one page's removal,
+    /// from the group's catalogue rows as read
+    /// before the removal: only the removed
+    /// page's neighbours can point at its
+    /// folder, and they are the rows naming it
+    /// as previous / next (or named by it). Each
+    /// neighbour's own metadata is read and
+    /// verified before it is rewritten, so a
+    /// stale row rewrites nothing. A surviving
+    /// duplicate of the removed page (its row
+    /// naming another folder) takes the links
+    /// over, as in the scanning repair.
+    private static func repairChainLinksLocked(
+        in siteDirectory: URL, removed: SavedPage,
+        catalogEntries: [SavedPageCatalogEntry]
+    ) {
+        let removedKey = normalizedURLKey(removed.pageURL)
+        let survivorFolder = catalogEntries.first {
+            catalogKey(of: $0) == removedKey
+                && catalogFolderName(of: $0)
+                    != removed.folderName
+        }.flatMap(catalogFolderName(of:))
+        func resolved(
+            _ folder: String?, forward: Bool
+        ) -> String? {
+            if let survivorFolder {
+                return survivorFolder
+            }
+            let target = forward
+                ? removed.nextPageFolder
+                : removed.previousPageFolder
+            guard let target,
+                  target != removed.folderName,
+                  savedPageLocked(
+                      siteDirectory: siteDirectory,
+                      folderName: target) != nil
+            else { return nil }
+            _ = folder
+            return target
+        }
+        var neighbourFolders: Set<String> = []
+        for entry in catalogEntries {
+            let key = catalogKey(of: entry)
+            let namesRemoved =
+                [entry.novelPreviousURL,
+                 entry.novelNextURL]
+                .compactMap { $0 }
+                .compactMap { URL(string: $0) }
+                .contains {
+                    normalizedURLKey($0) == removedKey
+                }
+            let namedByRemoved =
+                [removed.novelPreviousURL,
+                 removed.novelNextURL]
+                .compactMap { $0 }
+                .compactMap { URL(string: $0) }
+                .contains {
+                    normalizedURLKey($0) == key
+                }
+            guard namesRemoved || namedByRemoved,
+                  let base = catalogFolderName(of: entry),
+                  base != removed.folderName
+            else { continue }
+            neighbourFolders.insert(base)
+        }
+        for folder in neighbourFolders {
+            guard let page = savedPageLocked(
+                siteDirectory: siteDirectory,
+                folderName: folder)
+            else { continue }
+            var updated = metadata(of: page)
+            if page.previousPageFolder
+                == removed.folderName {
+                updated.previousPageFolder = resolved(
+                    page.previousPageFolder,
+                    forward: false)
+            }
+            if page.nextPageFolder == removed.folderName {
+                updated.nextPageFolder = resolved(
+                    page.nextPageFolder, forward: true)
             }
             if updated.previousPageFolder
                 != page.previousPageFolder
@@ -1761,13 +2118,16 @@ enum PageArchiveStore {
                 request.expectedArchiveBytes)
         updateChainLinksLocked(
             in: siteDirectory, folderName: base)
-        let installed = pagesInDirectoryLocked(
-            siteDirectory).first {
-                $0.folderName == base
-                    && normalizedURLKey($0.pageURL)
-                        == normalizedURLKey(request.pageURL)
-            }
-        guard let installed else {
+        // Read back from the installed folder's
+        // own metadata alone (the chain update may
+        // have rewritten its folder links); no
+        // scan of the whole site folder.
+        guard let installed = savedPageLocked(
+            siteDirectory: siteDirectory,
+            folderName: base,
+            expectedKey: normalizedURLKey(
+                request.pageURL))
+        else {
             throw CocoaError(.fileWriteUnknown)
         }
         return installed
@@ -1814,48 +2174,10 @@ enum PageArchiveStore {
             // extracted novel text that replaced it.
             guard hasArchive || hasNovelText
             else { continue }
-            pages.append(SavedPage(
-                pageDirectoryURL: entry,
-                textDataDirectoryURL:
-                    layout.textDataDirectory,
-                archiveURL: layout.archiveURL,
-                metadataURL: layout.metadataURL,
-                novelTextURL: layout.novelTextURL,
-                hasArchive: hasArchive,
-                hasNovelText: hasNovelText,
-                pageURL: pageURL,
-                firstSavedAt: metadata.firstSavedAt
-                    ?? metadata.savedAt,
-                savedAt: metadata.savedAt,
-                etag: metadata.etag,
-                lastModified: metadata.lastModified,
-                novelTitle: metadata.novelTitle,
-                novelChapterHeading:
-                    metadata.novelChapterHeading,
-                novelPreviousURL: metadata.novelPreviousURL,
-                novelNextURL: metadata.novelNextURL,
-                previousPageFolder:
-                    metadata.previousPageFolder,
-                nextPageFolder: metadata.nextPageFolder,
-                sourceURL: metadata.sourceURL
-                    ?? metadata.url,
-                htmlFingerprint: metadata.htmlByteCount
-                    .flatMap { byteCount in
-                        metadata.htmlHash.map {
-                            ContentFingerprint(
-                                byteCount: byteCount,
-                                hash: $0)
-                        }
-                    },
-                novelTextFingerprint:
-                    metadata.novelTextByteCount
-                    .flatMap { byteCount in
-                        metadata.novelTextHash.map {
-                            ContentFingerprint(
-                                byteCount: byteCount,
-                                hash: $0)
-                        }
-                    }))
+            pages.append(savedPage(
+                layout: layout, metadata: metadata,
+                pageURL: pageURL, hasArchive: hasArchive,
+                hasNovelText: hasNovelText))
         }
         return pages
     }
@@ -1975,14 +2297,55 @@ enum PageArchiveStore {
     /// Runs on the ordinary read/write paths for the site,
     /// and not while the startup check protects the sites
     /// unit (reads then merge both layouts without moving
-    /// anything). Caller must hold the lock.
-    private static func migrateToSharedLocked(_ context: Context) {
+    /// anything). Returns whether any page moved or
+    /// was deleted, so a caller reading the catalogue
+    /// knows it may lag the files when the catalogue
+    /// could not be synced. Caller must hold the lock.
+    @discardableResult
+    private static func migrateToSharedLocked(
+        _ context: Context
+    ) -> Bool {
         guard context.isShared,
               let registeredURL = context.registeredURL,
               let sharedDir = context.storageDirectory,
               !StartupGuard.isProtected("sites")
-        else { return }
+        else { return false }
         let fileManager = FileManager.default
+        // The ordinary case once migration has
+        // happened: no per-site folder holds a
+        // page folder any more. Judged from those
+        // folders' own listings alone, without
+        // scanning the shared pages; the owners
+        // record is still healed for a registration
+        // that joined the group since, and a
+        // per-site folder holding only its number
+        // record still goes, exactly as the full
+        // migration below leaves it.
+        var hasLegacyPages = false
+        for siteID in context.siblingIDs {
+            guard let legacyDir = siteDirectory(for: siteID),
+                  fileManager.fileExists(atPath: legacyDir.path)
+            else { continue }
+            let names = (try? fileManager
+                .contentsOfDirectory(atPath: legacyDir.path))
+                ?? []
+            if names.contains(where: isPageFolderName) {
+                hasLegacyPages = true
+            } else if names.allSatisfy({
+                $0 == lastPageFolderNumberFileName
+            }) {
+                try? fileManager.removeItem(at: legacyDir)
+            }
+        }
+        if !hasLegacyPages {
+            if fileManager.fileExists(atPath: sharedDir.path) {
+                recordOwnersIfNeededLocked(
+                    in: sharedDir,
+                    registeredURL: registeredURL,
+                    adding: context.siblingIDs)
+            }
+            return false
+        }
         var changed = false
         var moved = 0
         var deleted = 0
@@ -2080,7 +2443,7 @@ enum PageArchiveStore {
             }
         }
         if fileManager.fileExists(atPath: sharedDir.path) {
-            recordOwnersLocked(
+            recordOwnersIfNeededLocked(
                 in: sharedDir, registeredURL: registeredURL,
                 adding: context.siblingIDs)
         }
@@ -2099,6 +2462,97 @@ enum PageArchiveStore {
         if changed {
             notifySavedPagesChanged(Set(context.siblingIDs))
         }
+        return changed
+    }
+
+    /// The catalogue row for one held page under
+    /// one registration: the one construction
+    /// every catalogue write of a held page uses,
+    /// so a row never differs by entrance.
+    /// `byteCount` and the novel fields may be
+    /// overridden by a save that knows them
+    /// before the installed page is read back.
+    private static func catalogEntry(
+        siteID: UUID, page: SavedPage,
+        byteCount: Int64? = nil,
+        novelTitle: String?? = nil,
+        novelChapterHeading: String?? = nil,
+        novelPreviousURL: String?? = nil,
+        novelNextURL: String?? = nil,
+        hasNovelText: Bool? = nil,
+        hasArchive: Bool? = nil,
+        htmlFingerprint: ContentFingerprint?? = nil,
+        novelTextFingerprint: ContentFingerprint?? = nil
+    ) -> SavedPageCatalogEntry {
+        SavedPageCatalogEntry(
+            siteID: siteID,
+            urlString: page.pageURL.absoluteString,
+            normalizedURL: normalizedURLKey(page.pageURL),
+            fileName: page.archiveURL.lastPathComponent,
+            savedAt: page.savedAt,
+            firstSavedAt: page.firstSavedAt,
+            etag: page.etag,
+            lastModified: page.lastModified,
+            byteCount: byteCount
+                ?? fileByteCount(page.archiveURL),
+            extractedByteCount: page.novelBytes,
+            novelTitle: novelTitle ?? page.novelTitle,
+            novelChapterHeading: novelChapterHeading
+                ?? page.novelChapterHeading,
+            novelPreviousURL: novelPreviousURL
+                ?? page.novelPreviousURL,
+            novelNextURL: novelNextURL
+                ?? page.novelNextURL,
+            hasNovelText: hasNovelText ?? page.hasNovelText,
+            hasArchive: hasArchive ?? page.hasArchive,
+            sourceURLString: page.sourceURL,
+            htmlByteCount: (htmlFingerprint
+                ?? page.htmlFingerprint)?.byteCount,
+            htmlHash: (htmlFingerprint
+                ?? page.htmlFingerprint)?.hash,
+            novelTextByteCount: (novelTextFingerprint
+                ?? page.novelTextFingerprint)?.byteCount,
+            novelTextHash: (novelTextFingerprint
+                ?? page.novelTextFingerprint)?.hash)
+    }
+
+    /// Writes one held page's catalogue rows for
+    /// every registration sharing it. Returns
+    /// whether every row was written. Caller must
+    /// hold the lock and have checked
+    /// `canSyncCatalog`.
+    @discardableResult
+    private static func upsertCatalogLocked(
+        context: Context, page: SavedPage,
+        byteCount: Int64? = nil,
+        novelTitle: String?? = nil,
+        novelChapterHeading: String?? = nil,
+        novelPreviousURL: String?? = nil,
+        novelNextURL: String?? = nil,
+        hasNovelText: Bool? = nil,
+        hasArchive: Bool? = nil,
+        htmlFingerprint: ContentFingerprint?? = nil,
+        novelTextFingerprint: ContentFingerprint?? = nil
+    ) -> Bool {
+        var succeeded = true
+        for siteID in context.siblingIDs {
+            let ok = CoreDatabase.upsertSavedPageCatalog(
+                catalogEntry(
+                    siteID: siteID, page: page,
+                    byteCount: byteCount,
+                    novelTitle: novelTitle,
+                    novelChapterHeading:
+                        novelChapterHeading,
+                    novelPreviousURL: novelPreviousURL,
+                    novelNextURL: novelNextURL,
+                    hasNovelText: hasNovelText,
+                    hasArchive: hasArchive,
+                    htmlFingerprint: htmlFingerprint,
+                    novelTextFingerprint:
+                        novelTextFingerprint))
+            succeeded = succeeded && ok
+        }
+        return succeeded
     }
 
     /// Catalogue rows for every registration sharing these
@@ -2108,37 +2562,232 @@ enum PageArchiveStore {
         context: Context, pages: [SavedPage]
     ) {
         for page in pages {
-            let byteCount = fileByteCount(page.archiveURL)
-            for siteID in context.siblingIDs {
-                CoreDatabase.upsertSavedPageCatalog(
-                    SavedPageCatalogEntry(
-                        siteID: siteID,
-                        urlString: page.pageURL.absoluteString,
-                        normalizedURL: normalizedURLKey(
-                            page.pageURL),
-                        fileName: page.archiveURL
-                            .lastPathComponent,
-                        savedAt: page.savedAt,
-                        firstSavedAt: page.firstSavedAt,
-                        etag: page.etag,
-                        lastModified: page.lastModified,
-                        byteCount: byteCount,
-                        extractedByteCount: page.novelBytes,
-                        novelTitle: page.novelTitle,
-                        novelChapterHeading:
-                            page.novelChapterHeading,
-                        novelPreviousURL:
-                            page.novelPreviousURL,
-                        novelNextURL: page.novelNextURL,
-                        hasNovelText: page.hasNovelText))
-            }
+            upsertCatalogLocked(context: context, page: page)
         }
     }
 
-    /// All saved pages of a registration, in first-saved
-    /// order, without reading the archive bodies. Merges
-    /// the shared directory with any per-site pages not yet
-    /// migrated. Caller must hold the lock.
+    // MARK: - Catalogue lookup (the daily entrances)
+
+    /// The group's catalogue rows, one per page,
+    /// in first-saved order: read for this
+    /// registration and the registrations sharing
+    /// its pages alone, never for every site.
+    /// Same-URL registrations each hold a row for
+    /// a shared page; this registration's row
+    /// wins, then the newest save, and the
+    /// first-saved date is the earliest any row
+    /// holds, as the folder scan's deduplication
+    /// judges duplicates.
+    private static func catalogEntriesLocked(
+        _ context: Context
+    ) -> [SavedPageCatalogEntry] {
+        var byKey: [String: SavedPageCatalogEntry] = [:]
+        for siteID in context.siblingIDs {
+            for entry in CoreDatabase.savedPageCatalog(
+                siteID: siteID) {
+                let key = catalogKey(of: entry)
+                guard let held = byKey[key] else {
+                    byKey[key] = entry
+                    continue
+                }
+                var winner: SavedPageCatalogEntry
+                if entry.siteID == context.itemID,
+                   held.siteID != context.itemID {
+                    winner = entry
+                } else if held.siteID == context.itemID,
+                          entry.siteID != context.itemID {
+                    winner = held
+                } else {
+                    winner = entry.savedAt > held.savedAt
+                        ? entry : held
+                }
+                winner.firstSavedAt = min(
+                    entry.firstSavedAt, held.firstSavedAt)
+                if winner.etag == nil {
+                    winner.etag = entry.etag ?? held.etag
+                }
+                if winner.lastModified == nil {
+                    winner.lastModified =
+                        entry.lastModified
+                        ?? held.lastModified
+                }
+                byKey[key] = winner
+            }
+        }
+        return byKey.values.sorted {
+            if $0.firstSavedAt != $1.firstSavedAt {
+                return $0.firstSavedAt < $1.firstSavedAt
+            }
+            return $0.urlString < $1.urlString
+        }
+    }
+
+    /// The files a catalogue row names, in the
+    /// group's storage folder. Nil when the row
+    /// names no page folder (see
+    /// `catalogFolderName`).
+    private static func catalogLayoutLocked(
+        context: Context, entry: SavedPageCatalogEntry
+    ) -> PageLayout? {
+        guard let directory = context.storageDirectory,
+              let base = catalogFolderName(of: entry)
+        else { return nil }
+        return pageLayout(
+            siteDirectory: directory, base: base)
+    }
+
+    /// One held page from its catalogue row,
+    /// verifying only that row's own files: the
+    /// metadata file stands, and the page data or
+    /// the extracted text stands with it. With
+    /// `readingMetadata` the page's own metadata
+    /// file is read too (the folder links live
+    /// only there, and a row from before the
+    /// fetched-from address and size/hash records
+    /// were catalogued carries neither) and must
+    /// name this page; without it the row's
+    /// fields stand as they are. Nil when the
+    /// row's files do not
+    /// stand as a complete page: the caller then
+    /// falls back to scanning, where a duplicate
+    /// copy may still hold the page.
+    private static func savedPageLocked(
+        context: Context, entry: SavedPageCatalogEntry,
+        readingMetadata: Bool
+    ) -> SavedPage? {
+        guard let layout = catalogLayoutLocked(
+                context: context, entry: entry),
+              let pageURL = URL(string: entry.urlString)
+        else { return nil }
+        let hasArchive = FileManager.default
+            .fileExists(atPath: layout.archiveURL.path)
+        let hasNovelText = FileManager.default
+            .fileExists(atPath: layout.novelTextURL.path)
+        guard FileManager.default.fileExists(
+                atPath: layout.metadataURL.path),
+              hasArchive || hasNovelText
+        else { return nil }
+        if readingMetadata {
+            return savedPageLocked(
+                siteDirectory: layout.pageDirectory
+                    .deletingLastPathComponent(),
+                folderName: layout.pageDirectory
+                    .lastPathComponent,
+                expectedKey: catalogKey(of: entry))
+        }
+        return SavedPage(
+            pageDirectoryURL: layout.pageDirectory,
+            textDataDirectoryURL:
+                layout.textDataDirectory,
+            archiveURL: layout.archiveURL,
+            metadataURL: layout.metadataURL,
+            novelTextURL: layout.novelTextURL,
+            hasArchive: hasArchive,
+            hasNovelText: hasNovelText,
+            pageURL: pageURL,
+            firstSavedAt: entry.firstSavedAt,
+            savedAt: entry.savedAt,
+            etag: entry.etag,
+            lastModified: entry.lastModified,
+            novelTitle: entry.novelTitle,
+            novelChapterHeading:
+                entry.novelChapterHeading,
+            novelPreviousURL: entry.novelPreviousURL,
+            novelNextURL: entry.novelNextURL,
+            sourceURL: entry.sourceURLString,
+            htmlFingerprint: entry.htmlByteCount
+                .flatMap { byteCount in
+                    entry.htmlHash.map {
+                        ContentFingerprint(
+                            byteCount: byteCount, hash: $0)
+                    }
+                },
+            novelTextFingerprint:
+                entry.novelTextByteCount
+                .flatMap { byteCount in
+                    entry.novelTextHash.map {
+                        ContentFingerprint(
+                            byteCount: byteCount, hash: $0)
+                    }
+                })
+    }
+
+    /// One held page by its identity key, through
+    /// the catalogue: the daily entrances (load,
+    /// state, recorded links, re-extraction) read
+    /// a page this way instead of scanning the
+    /// group's folders. A page with no row in a
+    /// group that holds rows is not held, as far
+    /// as the catalogue knows; a group with no
+    /// rows at all (before the catalogue, or the
+    /// database unreadable), a row whose files
+    /// do not stand, and pages a migration just
+    /// moved without a catalogue sync all fall
+    /// back to the folder scan, exactly as
+    /// before. Caller must hold the lock.
+    private static func savedPageLocked(
+        context: Context, key: String,
+        readingMetadata: Bool = false,
+        catalogEntries: [SavedPageCatalogEntry]? = nil
+    ) -> SavedPage? {
+        let migrated = migrateToSharedLocked(context)
+        let entries = catalogEntries
+            ?? catalogEntriesLocked(context)
+        if let entry = entries.first(
+            where: { catalogKey(of: $0) == key }) {
+            if let page = savedPageLocked(
+                context: context, entry: entry,
+                readingMetadata: readingMetadata) {
+                return page
+            }
+        } else if !entries.isEmpty,
+                  !(migrated && !canSyncCatalog) {
+            return nil
+        }
+        return savedPagesLocked(context).first {
+            normalizedURLKey($0.pageURL) == key
+        }
+    }
+
+    /// Every held page of the group through the
+    /// catalogue, in first-saved order, each
+    /// row's own files verified. The same
+    /// fallback as the single-page lookup: no
+    /// rows at all, a row whose files do not
+    /// stand (a duplicate copy may hold that
+    /// page), or an unsynced migration scans the
+    /// folders instead. Caller must hold the
+    /// lock.
+    private static func savedPagesCatalogLocked(
+        _ context: Context
+    ) -> [SavedPage] {
+        let migrated = migrateToSharedLocked(context)
+        let entries = catalogEntriesLocked(context)
+        guard !entries.isEmpty,
+              !(migrated && !canSyncCatalog)
+        else { return savedPagesLocked(context) }
+        var pages: [SavedPage] = []
+        for entry in entries {
+            guard let page = savedPageLocked(
+                context: context, entry: entry,
+                readingMetadata: false)
+            else { return savedPagesLocked(context) }
+            pages.append(page)
+        }
+        return pages
+    }
+
+    /// All saved pages of a registration by
+    /// scanning the folders, in first-saved
+    /// order, without reading the archive bodies.
+    /// Merges the shared directory with any
+    /// per-site pages not yet migrated. This is
+    /// the whole-folder reading: backup, cleanup,
+    /// capacity, restore, migration, recovery and
+    /// deletion judgements, and the fallback when
+    /// the catalogue cannot answer. The daily
+    /// entrances read through the catalogue
+    /// above instead. Caller must hold the lock.
     private static func savedPagesLocked(
         _ context: Context
     ) -> [SavedPage] {
@@ -2150,9 +2799,6 @@ enum PageArchiveStore {
                 pages += pagesInDirectoryLocked(
                     siteDirectory(for: siteID))
             }
-        } else {
-            pages = pagesInDirectoryLocked(
-                context.storageDirectory)
         }
         return deduplicated(pages)
     }
@@ -2203,14 +2849,27 @@ enum PageArchiveStore {
         let hash = shortHash(forKey: key)
         let context = makeContext(
             itemID: itemID, registeredURL: registeredURL)
-        let before = diagnosticStateLocked(
-            context: context, key: key)
+        // The diagnostic state is calculated only
+        // while recording is on; the catalogue
+        // rows read for it are the same rows the
+        // save itself then judges from.
+        var catalogEntries: [SavedPageCatalogEntry]?
+        var before: DiagnosticState?
+        if diagnosticEnabled {
+            let entries = catalogEntriesLocked(context)
+            catalogEntries = entries
+            before = diagnosticStateLocked(
+                context: context, key: key,
+                catalogEntries: entries)
+        }
         func fail(_ reason: String) -> Bool {
-            let after = diagnosticStateLocked(
-                context: context, key: key)
-            diagnostic(
-                "保存失敗 入口=\(origin.rawValue) host=\(host) hash=\(hash)"
-                    + " 理由=\(reason) 前[\(before.text)] 後[\(after.text)]")
+            if diagnosticEnabled {
+                let after = diagnosticStateLocked(
+                    context: context, key: key)
+                diagnostic(
+                    "保存失敗 入口=\(origin.rawValue) host=\(host) hash=\(hash)"
+                        + " 理由=\(reason) 前[\(before?.text ?? "-")] 後[\(after.text)]")
+            }
             return false
         }
         guard let directory = context.storageDirectory else {
@@ -2223,10 +2882,38 @@ enum PageArchiveStore {
         guard !data.isEmpty, data.count <= maxBytes else {
             return fail("本文容量")
         }
-        migrateToSharedLocked(context)
-        let heldPages = pagesInDirectoryLocked(directory)
-        let existing = heldPages
-            .first { normalizedURLKey($0.pageURL) == key }
+        let migrated = migrateToSharedLocked(context)
+        if catalogEntries == nil || migrated {
+            catalogEntries = catalogEntriesLocked(context)
+        }
+        let entries = catalogEntries ?? []
+        // The held copy of this page, through the
+        // catalogue and its own metadata file. A
+        // group with no rows, a row whose files do
+        // not stand, and an unsynced migration
+        // fall back to scanning the storage
+        // folder, as before; `heldPages` then also
+        // answers the neighbour lookup below.
+        var heldPages: [SavedPage]?
+        var existing: SavedPage?
+        if let entry = entries.first(
+            where: { catalogKey(of: $0) == key }) {
+            existing = savedPageLocked(
+                context: context, entry: entry,
+                readingMetadata: true)
+            if existing == nil {
+                heldPages = pagesInDirectoryLocked(directory)
+                existing = heldPages?.first {
+                    normalizedURLKey($0.pageURL) == key
+                }
+            }
+        } else if entries.isEmpty
+            || (migrated && !canSyncCatalog) {
+            heldPages = pagesInDirectoryLocked(directory)
+            existing = heldPages?.first {
+                normalizedURLKey($0.pageURL) == key
+            }
+        }
         // The page's folder: its held save-order
         // number, or the next number in this site
         // folder for a page first saved here.
@@ -2252,16 +2939,39 @@ enum PageArchiveStore {
                   let url = URL(string: urlString)
             else { return nil }
             let neighbourKey = normalizedURLKey(url)
-            if let neighbour = heldPages.first(where: {
-                normalizedURLKey($0.pageURL)
-                    == neighbourKey
-                    && $0.folderName != base
-            }) {
+            if let heldPages,
+               let neighbour = heldPages.first(where: {
+                   normalizedURLKey($0.pageURL)
+                       == neighbourKey
+                       && $0.folderName != base
+               }) {
                 return neighbour.folderName
             }
+            if heldPages == nil,
+               let entry = entries.first(where: {
+                   catalogKey(of: $0) == neighbourKey
+               }),
+               let neighbourBase =
+                   catalogFolderName(of: entry),
+               neighbourBase != base,
+               savedPageLocked(
+                   siteDirectory: directory,
+                   folderName: neighbourBase,
+                   expectedKey: neighbourKey) != nil {
+                return neighbourBase
+            }
             // Neighbour not held here yet: keep a held
-            // link only when it still names this URL.
-            return preserveNovelText ? held : nil
+            // link only when it still names this URL,
+            // verified against that folder's own
+            // metadata rather than trusted blindly.
+            guard preserveNovelText, let held,
+                  held != base,
+                  savedPageLocked(
+                      siteDirectory: directory,
+                      folderName: held,
+                      expectedKey: neighbourKey) != nil
+            else { return nil }
+            return held
         }
         let savedHTMLFingerprint =
             htmlFingerprint(archiveData: data)
@@ -2394,19 +3104,57 @@ enum PageArchiveStore {
         // example a copy in a per-site folder). The
         // page just installed is protected by its
         // standardised path, so a duplicate judgement
-        // can never delete the new save.
-        var candidateDirectories: [(URL, Bool)] = [(directory, false)]
-        if context.isShared {
-            candidateDirectories += context.siblingIDs.compactMap {
-                siteDirectory(for: $0).map { ($0, true) }
-            }
-        }
+        // can never delete the new save. Candidates
+        // come from the catalogue row read before
+        // the install (a row naming a different
+        // folder than the one just installed),
+        // verified against that folder's own
+        // metadata before anything is deleted:
+        // deletion is never judged by the
+        // catalogue alone. Per-site copies were
+        // already moved or deleted by the sharing
+        // migration above when a per-site page
+        // folder stood. A group with no rows, an
+        // unsynced migration, and the startup
+        // check protecting the sites unit (when
+        // migration does not run) scan the folders
+        // for candidates, as before. A duplicate
+        // folder no row names is left for the
+        // cleanup confirmation, like other
+        // uncatalogued files.
         var candidates: [(page: SavedPage, perSite: Bool)] = []
-        for (candidateDirectory, perSite) in candidateDirectories {
-            for page in pagesInDirectoryLocked(candidateDirectory)
-            where normalizedURLKey(page.pageURL) == key {
-                candidates.append((page, perSite))
+        var candidateCount = 1
+        if entries.isEmpty
+            || (migrated && !canSyncCatalog)
+            || StartupGuard.isProtected("sites") {
+            var candidateDirectories: [(URL, Bool)] =
+                [(directory, false)]
+            if context.isShared {
+                candidateDirectories +=
+                    context.siblingIDs.compactMap {
+                        siteDirectory(for: $0)
+                            .map { ($0, true) }
+                    }
             }
+            for (candidateDirectory, perSite)
+                in candidateDirectories {
+                for page in pagesInDirectoryLocked(
+                    candidateDirectory)
+                where normalizedURLKey(page.pageURL) == key {
+                    candidates.append((page, perSite))
+                }
+            }
+            candidateCount = candidates.count
+        } else if let entry = entries.first(
+                      where: { catalogKey(of: $0) == key }),
+                  let entryBase = catalogFolderName(of: entry),
+                  entryBase != base,
+                  let duplicate = savedPageLocked(
+                      siteDirectory: directory,
+                      folderName: entryBase,
+                      expectedKey: key) {
+            candidates = [(duplicate, false)]
+            candidateCount = candidates.count + 1
         }
         var duplicateDeleted = 0
         var duplicateBytes: Int64 = 0
@@ -2438,13 +3186,16 @@ enum PageArchiveStore {
                     && sameBase && urlEqual && pathEqual) {
                 diagnostic(
                     "重複除外 入口=\(origin.rawValue) host=\(host) hash=\(hash)"
-                        + " 候補=\(candidates.count) 同名=\(sameArchiveName || sameMetadataName)"
+                        + " 候補=\(candidateCount) 同名=\(sameArchiveName || sameMetadataName)"
                         + " 同base=\(sameBase) URL等価=\(urlEqual)"
                         + " 標準パス等価=\(pathEqual) 削除=なし")
                 }
                 continue
             }
-            let removal = removePageFilesLocked(page)
+            let removal = removePageFilesLocked(
+                page,
+                catalogEntries: entries.isEmpty
+                    ? nil : entries)
             if removal.succeeded {
                 duplicateDeleted += 1
                 duplicateBytes += removal.bytes
@@ -2453,7 +3204,7 @@ enum PageArchiveStore {
             }
             diagnostic(
                 "重複削除 入口=\(origin.rawValue) host=\(host) hash=\(hash)"
-                    + " 候補=\(candidates.count) 同名=\(sameArchiveName || sameMetadataName)"
+                    + " 候補=\(candidateCount) 同名=\(sameArchiveName || sameMetadataName)"
                     + " 同base=\(sameBase) URL等価=\(urlEqual)"
                     + " 標準パス等価=\(pathEqual)"
                     + " 削除=\(removal.succeeded)/\(removal.bytes)"
@@ -2472,8 +3223,14 @@ enum PageArchiveStore {
         // in form for one and the same page folder,
         // which failed every such save after the text
         // and metadata had in fact been installed.
-        let installed = pagesInDirectoryLocked(directory)
-            .first { normalizedURLKey($0.pageURL) == key }
+        // Verified from the installed folder's own
+        // metadata alone, never by scanning for a
+        // page of this key: a duplicate copy in
+        // another folder must not stand in for
+        // (or fail) the page just installed.
+        let installed = savedPageLocked(
+            siteDirectory: directory, folderName: base,
+            expectedKey: key)
         let sameInstalledPage = installed.map {
             isSameFile(
                 $0.metadataURL, protected: metadataURL,
@@ -2505,53 +3262,41 @@ enum PageArchiveStore {
         // next and the next page's previous with its
         // own metadata.
         updateChainLinksLocked(
-            in: directory, folderName: base)
+            in: directory, folderName: base,
+            catalogEntries: entries)
         var ownersSucceeded = true
         if context.isShared,
            let registeredURL = context.registeredURL {
-            ownersSucceeded = recordOwnersLocked(
-                in: directory, registeredURL: registeredURL,
+            ownersSucceeded = recordOwnersIfNeededLocked(
+                in: directory,
+                registeredURL: registeredURL,
                 adding: context.siblingIDs)
         }
         var catalogAttempted = false
         var catalogSucceeded = false
         if canSyncCatalog {
             catalogAttempted = true
-            catalogSucceeded = true
-            for sibling in context.siblingIDs {
-                let ok = CoreDatabase.upsertSavedPageCatalog(
-                    SavedPageCatalogEntry(
-                        siteID: sibling,
-                        urlString: pageURL.absoluteString,
-                        normalizedURL: key,
-                        fileName: archiveURL.lastPathComponent,
-                        savedAt: now,
-                        firstSavedAt: metadata.firstSavedAt ?? now,
-                        etag: etag,
-                        lastModified: lastModified,
-                        byteCount: discarding
-                            ? 0 : Int64(data.count),
-                        extractedByteCount:
-                            installed.novelBytes,
-                        novelTitle: metadata.novelTitle,
-                        novelChapterHeading:
-                            metadata.novelChapterHeading,
-                        novelPreviousURL:
-                            metadata.novelPreviousURL,
-                        novelNextURL: metadata.novelNextURL,
-                        hasNovelText:
-                            installed.hasNovelText))
-                catalogSucceeded = catalogSucceeded && ok
-            }
+            catalogSucceeded = upsertCatalogLocked(
+                context: context, page: installed,
+                byteCount: discarding
+                    ? 0 : Int64(data.count),
+                novelTitle: metadata.novelTitle,
+                novelChapterHeading:
+                    metadata.novelChapterHeading,
+                novelPreviousURL: metadata.novelPreviousURL,
+                novelNextURL: metadata.novelNextURL,
+                hasNovelText: installed.hasNovelText)
         }
-        let after = diagnosticStateLocked(
-            context: context, key: key)
-        diagnostic(
-            "保存成功 入口=\(origin.rawValue) host=\(host) hash=\(hash)"
-                + " 前[\(before.text)] 後[\(after.text)]"
-                + " 重複候補=\(candidates.count) 重複削除=\(duplicateDeleted)/\(duplicateBytes)"
-                + " 重複失敗=\(duplicateFailed) owners=\(ownersSucceeded)"
-                + " 目録更新=\(catalogAttempted)/\(catalogSucceeded)")
+        if diagnosticEnabled {
+            let after = diagnosticStateLocked(
+                context: context, key: key)
+            diagnostic(
+                "保存成功 入口=\(origin.rawValue) host=\(host) hash=\(hash)"
+                    + " 前[\(before?.text ?? "-")] 後[\(after.text)]"
+                    + " 重複候補=\(candidateCount) 重複削除=\(duplicateDeleted)/\(duplicateBytes)"
+                    + " 重複失敗=\(duplicateFailed) owners=\(ownersSucceeded)"
+                    + " 目録更新=\(catalogAttempted)/\(catalogSucceeded)")
+        }
         notifySavedPagesChanged(
             Set(context.siblingIDs),
             increasedSiteIDs: existing == nil
@@ -2577,7 +3322,7 @@ enum PageArchiveStore {
     ) -> [URL] {
         lock.lock()
         defer { lock.unlock() }
-        return savedPagesLocked(
+        return savedPagesCatalogLocked(
             makeContext(itemID: itemID, registeredURL: registeredURL)
         ).map(\.pageURL)
     }
@@ -2602,25 +3347,8 @@ enum PageArchiveStore {
             let context = makeContext(
                 itemID: siteID, registeredURL: nil)
             for page in savedPagesLocked(context) {
-                let byteCount = fileByteCount(page.archiveURL)
-                entries.append(SavedPageCatalogEntry(
-                    siteID: siteID,
-                    urlString: page.pageURL.absoluteString,
-                    normalizedURL: normalizedURLKey(
-                        page.pageURL),
-                    fileName: page.archiveURL.lastPathComponent,
-                    savedAt: page.savedAt,
-                    firstSavedAt: page.firstSavedAt,
-                    etag: page.etag,
-                    lastModified: page.lastModified,
-                    byteCount: byteCount,
-                    extractedByteCount: page.novelBytes,
-                    novelTitle: page.novelTitle,
-                    novelChapterHeading:
-                        page.novelChapterHeading,
-                    novelPreviousURL: page.novelPreviousURL,
-                    novelNextURL: page.novelNextURL,
-                    hasNovelText: page.hasNovelText))
+                entries.append(catalogEntry(
+                    siteID: siteID, page: page))
             }
         }
         return entries.sorted {
@@ -3091,7 +3819,23 @@ enum PageArchiveStore {
                             novelPreviousURL:
                                 page.novelPreviousURL,
                             novelNextURL: page.novelNextURL,
-                            hasNovelText: hasNovelText))
+                            hasNovelText: hasNovelText,
+                            hasArchive:
+                                page.stagedArchiveURL != nil,
+                            sourceURLString:
+                                page.sourceURL?
+                                .absoluteString,
+                            htmlByteCount:
+                                page.htmlFingerprint?
+                                .byteCount,
+                            htmlHash:
+                                page.htmlFingerprint?.hash,
+                            novelTextByteCount:
+                                page.novelTextFingerprint?
+                                .byteCount,
+                            novelTextHash:
+                                page.novelTextFingerprint?
+                                .hash))
                 }
             }
         }
@@ -3252,7 +3996,22 @@ enum PageArchiveStore {
                                 page.novelPreviousURL,
                             novelNextURL: page.novelNextURL,
                             hasNovelText:
-                                installed.hasNovelText))
+                                installed.hasNovelText,
+                            hasArchive: installed.hasArchive,
+                            sourceURLString:
+                                page.sourceURL?
+                                .absoluteString,
+                            htmlByteCount:
+                                page.htmlFingerprint?
+                                .byteCount,
+                            htmlHash:
+                                page.htmlFingerprint?.hash,
+                            novelTextByteCount:
+                                page.novelTextFingerprint?
+                                .byteCount,
+                            novelTextHash:
+                                page.novelTextFingerprint?
+                                .hash))
                 }
             }
         }
@@ -3278,10 +4037,8 @@ enum PageArchiveStore {
         let context = makeContext(
             itemID: itemID, registeredURL: registeredURL)
         let expectedKey = normalizedURLKey(expectedURL)
-        guard let match = savedPagesLocked(context).first(
-            where: {
-                normalizedURLKey($0.pageURL) == expectedKey
-            }),
+        guard let match = savedPageLocked(
+                context: context, key: expectedKey),
             let data = try? Data(contentsOf: match.archiveURL),
             !data.isEmpty
         else { return nil }
@@ -3304,9 +4061,8 @@ enum PageArchiveStore {
         let context = makeContext(
             itemID: itemID, registeredURL: registeredURL)
         let key = normalizedURLKey(pageURL)
-        return savedPagesLocked(context).contains {
-            normalizedURLKey($0.pageURL) == key
-        }
+        return savedPageLocked(
+            context: context, key: key) != nil
     }
 
     /// Complete-file state for one page. A catalogue row
@@ -3321,9 +4077,9 @@ enum PageArchiveStore {
         let context = makeContext(
             itemID: itemID, registeredURL: registeredURL)
         let key = normalizedURLKey(pageURL)
-        guard let page = savedPagesLocked(context).first(where: {
-            normalizedURLKey($0.pageURL) == key
-        }) else { return SavedPageState() }
+        guard let page = savedPageLocked(
+            context: context, key: key)
+        else { return SavedPageState() }
         return SavedPageState(
             isComplete: true,
             savedAt: page.savedAt,
@@ -3356,12 +4112,21 @@ enum PageArchiveStore {
         let context = makeContext(
             itemID: itemID, registeredURL: registeredURL)
         let key = normalizedURLKey(pageURL)
-        guard let page = savedPagesLocked(context).first(
-            where: {
-                normalizedURLKey($0.pageURL) == key
-            })
+        // The fetched-from address stands in the
+        // catalogue row; a row from before it was
+        // catalogued carries none, and that page's
+        // own metadata file is read instead.
+        guard let page = savedPageLocked(
+            context: context, key: key)
         else { return pageURL }
-        return page.sourceURL.flatMap { URL(string: $0) }
+        if let source = page.sourceURL {
+            return URL(string: source) ?? page.pageURL
+        }
+        let recorded = savedPageLocked(
+            context: context, key: key,
+            readingMetadata: true)
+        return recorded?.sourceURL
+            .flatMap { URL(string: $0) }
             ?? page.pageURL
     }
 
@@ -3386,9 +4151,22 @@ enum PageArchiveStore {
         let context = makeContext(
             itemID: itemID, registeredURL: registeredURL)
         let key = normalizedURLKey(pageURL)
-        guard let page = savedPagesLocked(context).first(
-            where: { normalizedURLKey($0.pageURL) == key })
+        // The size/hash records stand in the
+        // catalogue row; a row from before they
+        // were catalogued carries neither, and
+        // that page's own metadata file is read
+        // instead.
+        guard var page = savedPageLocked(
+            context: context, key: key)
         else { return nil }
+        if (page.hasArchive && page.htmlFingerprint == nil)
+            || (page.hasNovelText
+                && page.novelTextFingerprint == nil),
+           let recorded = savedPageLocked(
+               context: context, key: key,
+               readingMetadata: true) {
+            page = recorded
+        }
         return ContentFingerprintState(
             hasArchive: page.hasArchive,
             hasNovelText: page.hasNovelText,
@@ -3417,8 +4195,9 @@ enum PageArchiveStore {
         let context = makeContext(
             itemID: itemID, registeredURL: registeredURL)
         let key = normalizedURLKey(pageURL)
-        guard let page = savedPagesLocked(context).first(
-            where: { normalizedURLKey($0.pageURL) == key })
+        guard let page = savedPageLocked(
+            context: context, key: key,
+            readingMetadata: true)
         else { return false }
         var metadata = metadata(of: page)
         if let html {
@@ -3430,8 +4209,31 @@ enum PageArchiveStore {
                 novelText.byteCount
             metadata.novelTextHash = novelText.hash
         }
-        return writeMetadataLocked(
+        guard writeMetadataLocked(
             metadata, to: page.metadataURL)
+        else { return false }
+        if canSyncCatalog {
+            upsertCatalogLocked(
+                context: context, page: page,
+                htmlFingerprint: metadata.htmlByteCount
+                    .flatMap { byteCount in
+                        metadata.htmlHash.map {
+                            ContentFingerprint(
+                                byteCount: byteCount,
+                                hash: $0)
+                        }
+                    },
+                novelTextFingerprint:
+                    metadata.novelTextByteCount
+                    .flatMap { byteCount in
+                        metadata.novelTextHash.map {
+                            ContentFingerprint(
+                                byteCount: byteCount,
+                                hash: $0)
+                        }
+                    })
+        }
+        return true
     }
 
     /// Main-resource HTML of a saved page, for next-link lookup and
@@ -3549,10 +4351,8 @@ enum PageArchiveStore {
         let context = makeContext(
             itemID: itemID, registeredURL: registeredURL)
         let key = normalizedURLKey(pageURL)
-        guard let page = savedPagesLocked(context).first(
-            where: {
-                normalizedURLKey($0.pageURL) == key
-            }),
+        guard let page = savedPageLocked(
+                context: context, key: key),
             page.hasNovelText,
             let data = try? Data(
                 contentsOf: page.novelTextURL),
@@ -3635,13 +4435,25 @@ enum PageArchiveStore {
         defer { lock.unlock() }
         let context = makeContext(
             itemID: itemID, registeredURL: registeredURL)
+        // Candidates come from the catalogue rows
+        // read once, but each page is verified
+        // against its own metadata file and the
+        // standing page data / extracted text
+        // before anything is deleted: deletion is
+        // never judged by the catalogue alone. A
+        // group with no rows falls back to the
+        // folder scan inside the lookup.
+        migrateToSharedLocked(context)
+        let entries = catalogEntriesLocked(context)
         var result = RemovalResult()
+        var changedPages: [SavedPage] = []
         for pageURL in pageURLs {
             let key = normalizedURLKey(pageURL)
-            guard let page = savedPagesLocked(context)
-                .first(where: {
-                    normalizedURLKey($0.pageURL) == key
-                }), page.hasArchive, page.hasNovelText
+            guard let page = savedPageLocked(
+                    context: context, key: key,
+                    readingMetadata: true,
+                    catalogEntries: entries),
+                  page.hasArchive, page.hasNovelText
             else { continue }
             let savedDataDirectory = page.archiveURL
                 .deletingLastPathComponent()
@@ -3654,6 +4466,7 @@ enum PageArchiveStore {
             if removal.succeeded {
                 result.removedBytes += bytes
                 result.removedFileCount += 1
+                changedPages.append(page)
             }
             diagnostic(
                 "保存データだけ削除 呼び出し元=\(caller)"
@@ -3661,10 +4474,16 @@ enum PageArchiveStore {
                     + " hash=\(shortHash(forKey: key))"
                     + " 削除=\(removal.succeeded)/\(bytes)")
         }
-        if result.removedFileCount > 0, canSyncCatalog {
-            syncCatalogLocked(
-                context: context,
-                pages: savedPagesLocked(context))
+        if !changedPages.isEmpty, canSyncCatalog {
+            // Only the changed pages' rows move
+            // (page data bytes to none); syncing
+            // every page here scanned the whole
+            // site folder on each cleanup.
+            for page in changedPages {
+                upsertCatalogLocked(
+                    context: context, page: page,
+                    byteCount: 0, hasArchive: false)
+            }
         }
         notifySavedPagesChanged(Set(context.siblingIDs))
         return result
@@ -3690,10 +4509,12 @@ enum PageArchiveStore {
         let context = makeContext(
             itemID: itemID, registeredURL: registeredURL)
         let key = normalizedURLKey(pageURL)
-        guard let page = savedPagesLocked(context).first(
-            where: {
-                normalizedURLKey($0.pageURL) == key
-            }),
+        migrateToSharedLocked(context)
+        let entries = catalogEntriesLocked(context)
+        guard let page = savedPageLocked(
+                context: context, key: key,
+                readingMetadata: true,
+                catalogEntries: entries),
             let siteDirectory = context.storageDirectory
         else { return false }
         let base = page.pageDirectoryURL
@@ -3769,36 +4590,23 @@ enum PageArchiveStore {
         // neighbours (an inserted page): point them
         // back at this page.
         updateChainLinksLocked(
-            in: siteDirectory, folderName: base)
+            in: siteDirectory, folderName: base,
+            catalogEntries: entries)
         if canSyncCatalog {
             // Only this page's catalogue row changes;
             // syncing every page here scanned the whole
             // site folder on each extraction.
-            for siteID in context.siblingIDs {
-                CoreDatabase.upsertSavedPageCatalog(
-                    SavedPageCatalogEntry(
-                        siteID: siteID,
-                        urlString: page.pageURL
-                            .absoluteString,
-                        normalizedURL: key,
-                        fileName: page.archiveURL
-                            .lastPathComponent,
-                        savedAt: page.savedAt,
-                        firstSavedAt: page.firstSavedAt,
-                        etag: page.etag,
-                        lastModified: page.lastModified,
-                        byteCount: page.hasArchive
-                            ? fileBytes(page.archiveURL) : 0,
-                        extractedByteCount:
-                            page.novelBytes,
-                        novelTitle: metadata.novelTitle,
-                        novelChapterHeading:
-                            metadata.novelChapterHeading,
-                        novelPreviousURL:
-                            metadata.novelPreviousURL,
-                        novelNextURL: metadata.novelNextURL,
-                        hasNovelText: true))
-            }
+            upsertCatalogLocked(
+                context: context, page: page,
+                byteCount: page.hasArchive
+                    ? fileBytes(page.archiveURL) : 0,
+                novelTitle: metadata.novelTitle,
+                novelChapterHeading:
+                    metadata.novelChapterHeading,
+                novelPreviousURL: metadata.novelPreviousURL,
+                novelNextURL: metadata.novelNextURL,
+                hasNovelText: true,
+                novelTextFingerprint: fingerprint)
         }
         notifySavedPagesChanged(Set(context.siblingIDs))
         return true
@@ -3817,10 +4625,8 @@ enum PageArchiveStore {
         let context = makeContext(
             itemID: itemID, registeredURL: registeredURL)
         let key = normalizedURLKey(pageURL)
-        guard let page = savedPagesLocked(context).first(
-            where: {
-                normalizedURLKey($0.pageURL) == key
-            }),
+        guard let page = savedPageLocked(
+                context: context, key: key),
             page.novelTitle != nil
                 || page.novelChapterHeading != nil
                 || page.novelPreviousURL != nil
@@ -3854,7 +4660,7 @@ enum PageArchiveStore {
         defer { lock.unlock() }
         let context = makeContext(
             itemID: itemID, registeredURL: registeredURL)
-        return savedPagesLocked(context).map { page in
+        return savedPagesCatalogLocked(context).map { page in
             RecordedNovelLinks(
                 pageURL: page.pageURL,
                 title: page.novelTitle,
@@ -3975,33 +4781,8 @@ enum PageArchiveStore {
                     normalizedURLKey($0.pageURL)
                 })
         }
-        for page in moved + copied {
-            let byteCount = page.hasArchive
-                ? fileBytes(page.archiveURL) : 0
-            for siteID in destination.siblingIDs {
-                CoreDatabase.upsertSavedPageCatalog(
-                    SavedPageCatalogEntry(
-                        siteID: siteID,
-                        urlString: page.pageURL.absoluteString,
-                        normalizedURL: normalizedURLKey(
-                            page.pageURL),
-                        fileName: page.archiveURL
-                            .lastPathComponent,
-                        savedAt: page.savedAt,
-                        firstSavedAt: page.firstSavedAt,
-                        etag: page.etag,
-                        lastModified: page.lastModified,
-                        byteCount: byteCount,
-                        extractedByteCount: page.novelBytes,
-                        novelTitle: page.novelTitle,
-                        novelChapterHeading:
-                            page.novelChapterHeading,
-                        novelPreviousURL:
-                            page.novelPreviousURL,
-                        novelNextURL: page.novelNextURL,
-                        hasNovelText: page.hasNovelText))
-            }
-        }
+        syncCatalogLocked(
+            context: destination, pages: moved + copied)
         notifySavedPagesChanged(
             Set([sourceID, destinationID]))
     }
@@ -4230,14 +5011,26 @@ enum PageArchiveStore {
             ? context.siblingIDs : [itemID]
         var result = RemovalResult()
         var allCatalogSucceeded = true
+        // Catalogue rows read once for the
+        // expected-state judgement and the
+        // diagnostic state; the deletion itself
+        // below still scans the folders, so a
+        // page no row names is deleted too and
+        // nothing is deleted by the catalogue
+        // alone.
+        migrateToSharedLocked(context)
+        let entries = catalogEntriesLocked(context)
         for pageURL in pageURLs {
             let key = normalizedURLKey(pageURL)
-            let before = diagnosticStateLocked(
-                context: context, key: key)
+            let before = diagnosticEnabled
+                ? diagnosticStateLocked(
+                    context: context, key: key,
+                    catalogEntries: entries)
+                : nil
             if let expectedState {
-                let current = savedPagesLocked(context).first {
-                    normalizedURLKey($0.pageURL) == key
-                }
+                let current = savedPageLocked(
+                    context: context, key: key,
+                    catalogEntries: entries)
                 let unchanged = current.map {
                     $0.savedAt == expectedState.savedAt
                         && fileBytes($0.archiveURL)
@@ -4250,7 +5043,7 @@ enum PageArchiveStore {
                     diagnostic(
                         "削除見送り 呼び出し元=\(caller)"
                             + " host=\(pageURL.host ?? "-") hash=\(shortHash(forKey: key))"
-                            + " 理由=保存版が変わった 前[\(before.text)]"
+                            + " 理由=保存版が変わった 前[\(before?.text ?? "-")]"
                             + " sibling=\(context.siblingIDs.count)")
                     continue
                 }
@@ -4314,15 +5107,17 @@ enum PageArchiveStore {
             result.catalogRemovalSucceeded =
                 result.catalogRemovalAttempted
                 && allCatalogSucceeded
-            let after = diagnosticStateLocked(
-                context: context, key: key)
-            diagnostic(
-                "削除 呼び出し元=\(caller) host=\(pageURL.host ?? "-")"
-                    + " hash=\(shortHash(forKey: key)) 前[\(before.text)] 後[\(after.text)]"
-                    + " ファイル削除=\(result.fileRemovalSucceeded)"
-                    + " 目録削除=\(catalogAttempted)/\(catalogSucceeded)"
-                    + " sibling=\(context.siblingIDs.count)"
-                    + " 範囲=\(deletesBody ? "全登録" : "切り離し")")
+            if diagnosticEnabled {
+                let after = diagnosticStateLocked(
+                    context: context, key: key)
+                diagnostic(
+                    "削除 呼び出し元=\(caller) host=\(pageURL.host ?? "-")"
+                        + " hash=\(shortHash(forKey: key)) 前[\(before?.text ?? "-")] 後[\(after.text)]"
+                        + " ファイル削除=\(result.fileRemovalSucceeded)"
+                        + " 目録削除=\(catalogAttempted)/\(catalogSucceeded)"
+                        + " sibling=\(context.siblingIDs.count)"
+                        + " 範囲=\(deletesBody ? "全登録" : "切り離し")")
+            }
         }
         notifySavedPagesChanged(Set(context.siblingIDs))
         return result
@@ -4367,9 +5162,14 @@ enum PageArchiveStore {
         bumpClearGenerationLocked()
         let context = makeContext(
             itemID: itemID, registeredURL: registeredURL)
-        let beforePages = savedPagesLocked(context).count
-        let beforeCatalog = CoreDatabase
-            .savedPageCatalog(siteID: itemID).count
+        // Counts for the diagnostic line alone,
+        // calculated only while recording is on.
+        let beforePages = diagnosticEnabled
+            ? savedPagesLocked(context).count : 0
+        let beforeCatalog = diagnosticEnabled
+            ? CoreDatabase
+                .savedPageCatalog(siteID: itemID).count
+            : 0
         // Owners recorded beside the shared pages count
         // for a delete-for-all too: a registration that
         // is already gone from the database may still
@@ -4408,9 +5208,12 @@ enum PageArchiveStore {
             SavedPagePendingStore.removeForSites(
                 Set(allOwnerIDs))
         }
-        let afterPages = savedPagesLocked(context).count
-        let afterCatalog = CoreDatabase
-            .savedPageCatalog(siteID: itemID).count
+        let afterPages = diagnosticEnabled
+            ? savedPagesLocked(context).count : 0
+        let afterCatalog = diagnosticEnabled
+            ? CoreDatabase
+                .savedPageCatalog(siteID: itemID).count
+            : 0
         diagnostic(
             "削除 呼び出し元=\(caller)"
                 + " host=\(registeredURL?.host ?? "-")"
@@ -4637,10 +5440,19 @@ enum PageArchiveStore {
         let otherSiblings = context.siblingIDs.filter {
             $0 != context.itemID
         }
+        // Existence of a recorded owner is checked
+        // against its own row, not the sibling map:
+        // an owner whose URL changed since is still
+        // an owner. No readable database keeps the
+        // pages, as before.
+        let existingRecorded: Set<UUID> =
+            CoreDatabase.databaseExists
+            ? Set(CoreDatabase.loadSites(
+                ids: Set(recordedOwners)).map(\.id))
+            : Set(recordedOwners)
         let otherRecorded = recordedOwners.filter {
             $0 != context.itemID
-                && (context.registeredURLsBySite.isEmpty
-                    || context.registeredURLsBySite[$0] != nil)
+                && existingRecorded.contains($0)
         }
         if otherSiblings.isEmpty, otherRecorded.isEmpty {
             removeSiteFolder(
@@ -4910,7 +5722,8 @@ enum PageArchiveStore {
         bumpClearGenerationLocked()
         var result = RemovalResult()
         let beforeBytes = totalBytes()
-        let beforeCatalog = CoreDatabase.savedPageCatalog().count
+        let beforeCatalog = diagnosticEnabled
+            ? CoreDatabase.savedPageCatalog().count : 0
         guard let directory = Self.directory else {
             result.fileRemovalSucceeded = false
             return result
@@ -5007,7 +5820,8 @@ enum PageArchiveStore {
         // rows for files that are still there.
         result.fileRemovalSucceeded = removedFiles
             && !removalFailed
-        result.removedBytes = max(0, beforeBytes - totalBytes())
+        let afterBytes = totalBytes()
+        result.removedBytes = max(0, beforeBytes - afterBytes)
         if removedFiles, canSyncCatalog {
             result.catalogRemovalAttempted = true
             result.catalogRemovalSucceeded = CoreDatabase
@@ -5024,7 +5838,7 @@ enum PageArchiveStore {
         diagnostic(
             "削除 呼び出し元=\(caller) 対象=全部"
                 + " 前[容量=\(beforeBytes) 目録=\(beforeCatalog)]"
-                + " 後[容量=\(totalBytes()) 目録=\(CoreDatabase.savedPageCatalog().count)]"
+                + " 後[容量=\(afterBytes) 目録=\(diagnosticEnabled ? CoreDatabase.savedPageCatalog().count : 0)]"
                 + " ファイル削除=\(result.fileRemovalSucceeded)"
                 + " 目録削除=\(result.catalogRemovalAttempted)/\(result.catalogRemovalSucceeded)"
                 + " 残す=\(keptItemIDs.count)")
@@ -5229,7 +6043,15 @@ private final class BrowserCookieRedirectCapture:
 /// and other subresources included, via the web archive) is the
 /// same either way. If login-page handling is ever added, it
 /// belongs in `shouldSave` below and nowhere else.
-@MainActor
+///
+/// Only the web-view work is main-actor work:
+/// waiting, creating the archive and checking
+/// the shown page. Extraction and the save
+/// writing run off the main actor, with the
+/// shown-page / accept check repeated on the
+/// main actor immediately before the write is
+/// handed over, and the clear generation still
+/// judged inside the save itself.
 enum PageSaver {
     /// Whether this loaded page may be saved. Login pages are
     /// not treated specially today: an opened page is always
@@ -5245,6 +6067,7 @@ enum PageSaver {
     /// discards this save instead of resurrecting the page.
     /// `etag` / `lastModified` are the main response's
     /// validators when the caller saw them.
+    @MainActor
     static func save(webView: WKWebView, itemID: UUID,
                      registeredURL: URL?,
                      pageURL: URL, statusCode: Int?,
@@ -5302,16 +6125,32 @@ enum PageSaver {
             itemID: itemID, registeredURL: registeredURL,
             pageURL: pageURL, archiveData: data,
             itemOverride: itemOverride)
-        return PageArchiveStore.save(
-            itemID: itemID, registeredURL: registeredURL,
-            pageURL: pageURL, data: data,
-            etag: etag, lastModified: lastModified,
-            novelExtraction: extraction.record,
-            novelLinkRecord: extraction.linkRecord,
-            discardPageData: extraction.discardPageData,
-            token: token, origin: origin)
+        // Extraction ran off the main actor, so
+        // the page may have been left meanwhile:
+        // the shown-page and accept checks stand
+        // again immediately before the write, on
+        // the main actor, exactly as after the
+        // wait above. The clear generation in
+        // `token` is judged inside the save.
+        guard webView.url == pageURL, acceptResult() else {
+            PageDiagnostic.record(
+                "保存失敗 入口=\(origin.rawValue)"
+                    + " host=\(pageURL.host ?? "-") 理由=抽出中の離脱")
+            return false
+        }
+        return await Task.detached(priority: .userInitiated) {
+            PageArchiveStore.save(
+                itemID: itemID, registeredURL: registeredURL,
+                pageURL: pageURL, data: data,
+                etag: etag, lastModified: lastModified,
+                novelExtraction: extraction.record,
+                novelLinkRecord: extraction.linkRecord,
+                discardPageData: extraction.discardPageData,
+                token: token, origin: origin)
+        }.value
     }
 
+    @MainActor
     @discardableResult
     static func save(webView: WKWebView, itemID: UUID,
                      pageURL: URL, statusCode: Int?,
@@ -5348,6 +6187,7 @@ enum PageSaver {
     /// the next update retries it. `acceptResult` is checked
     /// after the load and before saving, so a caller whose
     /// domain lease expired mid-load can discard the result.
+    @MainActor
     static func load(itemID: UUID, registeredURL: URL?,
                      url: URL, timeout: TimeInterval,
                      save: Bool,
@@ -5365,6 +6205,7 @@ enum PageSaver {
             acceptResult: acceptResult)
     }
 
+    @MainActor
     static func load(itemID: UUID, url: URL, timeout: TimeInterval,
                      save: Bool,
                      origin: PageArchiveStore.SaveOrigin = .autoUpdate,
@@ -5594,10 +6435,20 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
                     }
                 }
                 if self.save, saveSucceeded {
-                    savedState = PageArchiveStore.savedPageState(
-                        itemID: self.itemID,
-                        registeredURL: self.registeredURL,
-                        pageURL: finalURL)
+                    // The state check reads the
+                    // catalogue and the page's own
+                    // files; off the main actor, like
+                    // the save writing itself.
+                    let itemID = self.itemID
+                    let registeredURL = self.registeredURL
+                    savedState = await Task.detached(
+                        priority: .userInitiated
+                    ) {
+                        PageArchiveStore.savedPageState(
+                            itemID: itemID,
+                            registeredURL: registeredURL,
+                            pageURL: finalURL)
+                    }.value
                     saveSucceeded = savedState?.isComplete == true
                 }
                 self.finish(PageSaver.LoadedPage(

@@ -1384,7 +1384,10 @@ final class NovelStore: ObservableObject {
     static let shared = NovelStore()
 
     @Published private(set) var settings: NovelSettings {
-        didSet { saveSettings() }
+        didSet {
+            saveSettings()
+            judgementStateVersion += 1
+        }
     }
     /// Reading positions. Not @Published: while
     /// reading, the scroll position is saved every
@@ -1398,7 +1401,10 @@ final class NovelStore: ObservableObject {
     /// is written to storage silently.
     private var progressStorage:
         [String: NovelProgress] = [:] {
-        didSet { saveProgress() }
+        didSet {
+            noteNovelDataChanged(
+                old: oldValue, new: progressStorage)
+        }
     }
     private(set) var progressByItem:
         [String: NovelProgress] {
@@ -1438,22 +1444,39 @@ final class NovelStore: ObservableObject {
         return false
     }
     @Published private(set) var episodeListsByItem: [String: [String]] {
-        didSet { saveEpisodeLists() }
+        didSet {
+            if !noteNovelDataChanged(
+                old: oldValue, new: episodeListsByItem
+            ).isEmpty {
+                parsedEpisodeListCache = [:]
+            }
+        }
     }
     /// Previous/next relations as ordered segments, with
     /// the pages known to have no previous / no next.
     /// Saved together with position and episode lists.
     @Published private(set) var episodeChainsByItem:
         [String: [[String]]] {
-        didSet { saveEpisodeLists() }
+        didSet {
+            noteNovelDataChanged(
+                old: oldValue, new: episodeChainsByItem)
+        }
     }
     @Published private(set) var episodeChainStartsByItem:
         [String: [String]] {
-        didSet { saveEpisodeLists() }
+        didSet {
+            noteNovelDataChanged(
+                old: oldValue,
+                new: episodeChainStartsByItem)
+        }
     }
     @Published private(set) var episodeChainEndsByItem:
         [String: [String]] {
-        didSet { saveEpisodeLists() }
+        didSet {
+            noteNovelDataChanged(
+                old: oldValue,
+                new: episodeChainEndsByItem)
+        }
     }
     /// Bumped whenever saved episode pages change through
     /// fetching (prefetch), so list / card rows recompute
@@ -1483,6 +1506,76 @@ final class NovelStore: ObservableObject {
     /// this has not moved, so a manual move during an
     /// update is never overwritten by the restore.
     private var manualPositionRevisionByItem: [String: Int] = [:]
+    /// Bumped whenever the material a previous/next
+    /// judgement reads besides the page itself and
+    /// the settings changes (reading position,
+    /// episode list, previous/next chains and their
+    /// start/end marks). The HTML judgement cache
+    /// keys on it, so a cached judgement is only
+    /// reused while that material stands still.
+    private(set) var judgementStateVersion = 0
+    /// Episode-numbers refresh requests not yet
+    /// counted, by registration ID. Requests for
+    /// one site coalesce here and are counted once
+    /// when the site's current piece of work (one
+    /// fetched episode, one update check) ends, or
+    /// on the next main-actor turn for entrances
+    /// with no such scope, instead of recounting
+    /// after every step of that work. The
+    /// page-increase material each request carries
+    /// is merged, never dropped, while it waits.
+    private var pendingEpisodeNumbersRefreshes:
+        [UUID: PendingEpisodeNumbersRefresh] = [:]
+    /// Page-increase stamps for ordinary sites,
+    /// waiting with the refresh requests above so
+    /// one saved page stamps and counts together.
+    /// The date is the moment the increase was
+    /// learned, not the moment of the flush.
+    private var pendingOrdinaryPageIncreaseStamps:
+        [UUID: Date] = [:]
+    /// Depth of `beginEpisodeNumbersBatch` scopes
+    /// per site: while a site is inside one, its
+    /// refresh requests wait for the scope's end
+    /// instead of flushing on the next turn in the
+    /// middle of fetching that episode.
+    private var episodeNumbersBatchDepthByItem:
+        [UUID: Int] = [:]
+    private var pendingWorkFlushScheduled = false
+    /// Registrations whose novel data (position,
+    /// episode list, chains) changed in memory and
+    /// has not been written yet, by the dictionary
+    /// key those records are held under. A save
+    /// with nothing dirty writes nothing at all.
+    private var novelDataDirtyKeys: Set<String> = []
+    /// Held episode numbers changed in memory and
+    /// not yet written, by registration ID; a nil
+    /// value removes the row. Written together at
+    /// the end of a refresh, before any
+    /// page-increase stamp that refresh earns.
+    private var pendingEpisodeNumberWrites:
+        [UUID: NovelEpisodeNumbersRecord?] = [:]
+    /// Same-URL index over the `groupCache`
+    /// snapshot: registrations by ID and IDs by
+    /// normalised registered-URL key, in snapshot
+    /// order. Built once per snapshot instead of
+    /// parsing every registered URL on every
+    /// same-URL lookup.
+    private var registrationIndex: (
+        snapshotAt: Date,
+        itemsByID: [UUID: LinkItem],
+        idsBySameURLKey: [String: [UUID]])?
+    /// Normalised registered-URL key per
+    /// registration, remembered against the exact
+    /// URL string it was parsed from, so finding
+    /// same-URL siblings from the database's
+    /// current rows parses only URLs that changed.
+    private var parsedRegisteredURLKeys:
+        [UUID: (urlString: String, key: String?)] = [:]
+    /// Parsed episode lists by registration ID,
+    /// cleared when any list changes or the
+    /// registration snapshot is reloaded.
+    private var parsedEpisodeListCache:
+        [String: [URL]] = [:]
     /// Running unified update checks by site and
     /// checked page, so the same episode is never
     /// checked twice at once: a second entrance
@@ -2143,7 +2236,7 @@ final class NovelStore: ObservableObject {
     /// registration to another (duplication). Saved
     /// pages are shared, so they are not copied.
     func duplicateProgress(from sourceID: UUID, to targetID: UUID) {
-        updateNovelData {
+        updateNovelData(siteIDs: [targetID]) {
             progressByItem[targetID.uuidString] =
                 progressByItem[sourceID.uuidString]
             episodeListsByItem[targetID.uuidString] =
@@ -2187,6 +2280,44 @@ final class NovelStore: ObservableObject {
         case none
         case numbersChange
         case savedPageIncrease(Set<UUID>)
+
+        /// The stronger of two requests waiting for
+        /// the same counting: a first-save signal is
+        /// never weakened by a plain numbers-change
+        /// request that coalesces with it, and the
+        /// first-saved site IDs accumulate.
+        func merged(
+            with other: PageIncreaseRecord
+        ) -> PageIncreaseRecord {
+            switch (self, other) {
+            case (.savedPageIncrease(let lhs),
+                  .savedPageIncrease(let rhs)):
+                return .savedPageIncrease(
+                    lhs.union(rhs))
+            case (.savedPageIncrease, _):
+                return self
+            case (_, .savedPageIncrease):
+                return other
+            case (.numbersChange, _), (_, .numbersChange):
+                return .numbersChange
+            case (.none, .none):
+                return .none
+            }
+        }
+    }
+
+    /// One waiting refresh request. `item` is the
+    /// registration as the caller holds it (a
+    /// just-edited base page is counted as passed,
+    /// not read back); nil loads the current row
+    /// by ID when the request is counted.
+    /// `requestedAt` is when the change was
+    /// learned, which is the date a page increase
+    /// earned here is stamped with.
+    private struct PendingEpisodeNumbersRefresh {
+        var item: LinkItem?
+        var record: PageIncreaseRecord
+        var requestedAt: Date
     }
 
     func noteSavedPagesChanged(for item: LinkItem? = nil) {
@@ -2203,11 +2334,270 @@ final class NovelStore: ObservableObject {
     /// scrolling the list never counts, never reads
     /// the database and never touches saved-page
     /// files. Nil until a save, a read or another
-    /// change writes the row.
+    /// change writes the row. A refresh request
+    /// still waiting to be counted is not forced
+    /// here, so drawing never writes; it lands at
+    /// the end of the work that asked for it, or on
+    /// the next main-actor turn.
     func heldEpisodeNumbers(
         for item: LinkItem
     ) -> NovelEpisodeNumbersRecord? {
         episodeNumbersByItem[item.id.uuidString]
+    }
+
+    /// Opens a scope in which one site's refresh
+    /// requests, novel-data saves and numbers
+    /// writes wait and are settled together at
+    /// `endEpisodeNumbersBatch`: one fetched
+    /// episode (its relation records, its save
+    /// signal, its remembered-total note) counts
+    /// and writes once, at the end, instead of
+    /// after every step. Scopes nest per site;
+    /// other sites keep flushing on their own.
+    /// Every scope must end on every path,
+    /// failure included, so the numbers and the
+    /// page-increase stamp a failed fetch still
+    /// earned are settled rather than left waiting.
+    func beginEpisodeNumbersBatch(itemID: UUID) {
+        episodeNumbersBatchDepthByItem[itemID, default: 0]
+            += 1
+    }
+
+    func endEpisodeNumbersBatch(itemID: UUID) {
+        let depth =
+            (episodeNumbersBatchDepthByItem[itemID] ?? 1)
+            - 1
+        if depth > 0 {
+            episodeNumbersBatchDepthByItem[itemID] = depth
+            return
+        }
+        episodeNumbersBatchDepthByItem[itemID] = nil
+        flushPendingEpisodeNumbers(for: itemID)
+        // Work for other sites that waited behind
+        // this scope's novel-data save goes now too.
+        schedulePendingWorkFlush()
+    }
+
+    private func isInEpisodeNumbersBatch(
+        _ itemID: UUID
+    ) -> Bool {
+        (episodeNumbersBatchDepthByItem[itemID] ?? 0) > 0
+    }
+
+    /// Asks for the waiting work to settle on the
+    /// next main-actor turn: refresh requests
+    /// outside a batch scope, dirty novel data and
+    /// unwritten numbers. A burst of requests in
+    /// one turn (a relation record, a
+    /// remembered-total note and a saved-pages
+    /// note for the same page) therefore counts
+    /// and writes once. The flush is an
+    /// unstructured task, so cancelling the work
+    /// that asked does not cancel the settling.
+    private func schedulePendingWorkFlush() {
+        guard !pendingWorkFlushScheduled else { return }
+        let hasRefresh =
+            pendingEpisodeNumbersRefreshes.keys.contains {
+                !isInEpisodeNumbersBatch($0)
+            }
+            || pendingOrdinaryPageIncreaseStamps.keys
+                .contains {
+                    !isInEpisodeNumbersBatch($0)
+                }
+        let hasNovelData = !novelDataDirtyKeys.isEmpty
+            && episodeNumbersBatchDepthByItem.isEmpty
+        let hasNumberWrites =
+            !pendingEpisodeNumberWrites.isEmpty
+            && episodeNumbersBatchDepthByItem.isEmpty
+        guard hasRefresh || hasNovelData
+            || hasNumberWrites else { return }
+        pendingWorkFlushScheduled = true
+        Task { @MainActor in
+            self.pendingWorkFlushScheduled = false
+            self.flushPendingWork()
+        }
+    }
+
+    /// Settles waiting work that no batch scope is
+    /// holding: counts the waiting refreshes, then
+    /// writes the dirty novel data and any numbers
+    /// still unwritten.
+    private func flushPendingWork() {
+        flushPendingEpisodeNumbers()
+        if episodeNumbersBatchDepthByItem.isEmpty {
+            saveNovelData()
+            flushEpisodeNumberWrites()
+        }
+    }
+
+    /// Counts waiting refresh requests now: the
+    /// named site's (with its same-URL
+    /// registrations, whose waiting requests merge
+    /// into the same counting), or every site's
+    /// that no batch scope holds. `force` counts
+    /// even inside a batch scope, for the entrances
+    /// that replace the underlying data (a reload,
+    /// an import, a full recount) and must not
+    /// leave a first-save stamp behind.
+    func flushPendingEpisodeNumbers(
+        for itemID: UUID? = nil, force: Bool = false
+    ) {
+        let entryIDs: Set<UUID>
+        if let itemID {
+            entryIDs = [itemID]
+        } else if force {
+            entryIDs = Set(
+                pendingEpisodeNumbersRefreshes.keys)
+                .union(
+                    pendingOrdinaryPageIncreaseStamps.keys)
+        } else {
+            entryIDs = Set(
+                pendingEpisodeNumbersRefreshes.keys
+                    .filter {
+                        !isInEpisodeNumbersBatch($0)
+                    })
+                .union(
+                    pendingOrdinaryPageIncreaseStamps.keys
+                        .filter {
+                            !isInEpisodeNumbersBatch($0)
+                        })
+        }
+        guard !entryIDs.isEmpty else { return }
+        var entries:
+            [UUID: PendingEpisodeNumbersRefresh] = [:]
+        for id in entryIDs {
+            if let entry =
+                pendingEpisodeNumbersRefreshes
+                    .removeValue(forKey: id) {
+                entries[id] = entry
+            }
+        }
+        var ordinaryStamps: [UUID: Date] = [:]
+        for id in entryIDs {
+            if let date =
+                pendingOrdinaryPageIncreaseStamps
+                    .removeValue(forKey: id) {
+                ordinaryStamps[id] = date
+            }
+        }
+        // Expand each request to its same-URL
+        // cluster. A waiting request for a sibling
+        // joins the same counting with its record
+        // merged in, so the cluster counts once
+        // however many of its registrations asked.
+        var clusters:
+            [String: (items: [LinkItem],
+                      record: PageIncreaseRecord,
+                      requestedAt: Date)] = [:]
+        var clusterOrder: [String] = []
+        for id in entryIDs {
+            let entry = entries[id]
+            let item = entry?.item
+                ?? CoreDatabase.loadSites(ids: [id]).first
+            guard let item else {
+                // No such registration any more
+                // (deleted): its held numbers go
+                // with it, and there is no row left
+                // to stamp.
+                storeEpisodeNumbers(nil, for: id)
+                ordinaryStamps[id] = nil
+                continue
+            }
+            var group = [item]
+            if let key = SameURLSiteGroup.key(for: item) {
+                let siblingIDs = siblingSiteIDs(
+                    forSameURLKeys: [key],
+                    excluding: [item.id])
+                group += CoreDatabase.loadSites(
+                    ids: siblingIDs)
+            }
+            let clusterKey = SameURLSiteGroup.key(for: item)
+                ?? "id:" + item.id.uuidString
+            var record = entry?.record ?? .none
+            var requestedAt = entry?.requestedAt ?? Date()
+            for registration in group
+            where registration.id != id {
+                if let siblingEntry =
+                    pendingEpisodeNumbersRefreshes
+                        .removeValue(
+                            forKey: registration.id) {
+                    record = record.merged(
+                        with: siblingEntry.record)
+                    requestedAt = max(
+                        requestedAt,
+                        siblingEntry.requestedAt)
+                }
+                if let stampDate =
+                    pendingOrdinaryPageIncreaseStamps
+                        .removeValue(
+                            forKey: registration.id),
+                   ordinaryStamps[registration.id] == nil {
+                    ordinaryStamps[registration.id] =
+                        stampDate
+                }
+            }
+            if var cluster = clusters[clusterKey] {
+                let known = Set(cluster.items.map(\.id))
+                cluster.items += group.filter {
+                    !known.contains($0.id)
+                }
+                cluster.record = cluster.record.merged(
+                    with: record)
+                cluster.requestedAt = max(
+                    cluster.requestedAt, requestedAt)
+                clusters[clusterKey] = cluster
+            } else {
+                clusters[clusterKey] = (
+                    items: group, record: record,
+                    requestedAt: requestedAt)
+                clusterOrder.append(clusterKey)
+            }
+        }
+        // Ordinary sites stamp from the first-save
+        // signal alone; novel sites stamp inside
+        // the counting below, only when a figure
+        // actually rose.
+        var stampsByDate: [Date: Set<UUID>] = [:]
+        for (id, date) in ordinaryStamps {
+            stampsByDate[date, default: []].insert(id)
+        }
+        for (date, ids) in stampsByDate {
+            stampPageIncrease(ids: ids, at: date)
+        }
+        for clusterKey in clusterOrder {
+            guard let cluster = clusters[clusterKey]
+            else { continue }
+            refreshEpisodeNumbers(
+                group: cluster.items,
+                record: cluster.record,
+                requestedAt: cluster.requestedAt)
+        }
+        flushEpisodeNumberWrites()
+        if episodeNumbersBatchDepthByItem.isEmpty {
+            saveNovelData()
+        }
+    }
+
+    private func scheduleEpisodeNumbersRefresh(
+        item: LinkItem?, itemID: UUID,
+        record: PageIncreaseRecord
+    ) {
+        if var pending =
+            pendingEpisodeNumbersRefreshes[itemID] {
+            if let item { pending.item = item }
+            pending.record = pending.record.merged(
+                with: record)
+            pending.requestedAt = max(
+                pending.requestedAt, Date())
+            pendingEpisodeNumbersRefreshes[itemID] =
+                pending
+        } else {
+            pendingEpisodeNumbersRefreshes[itemID] =
+                PendingEpisodeNumbersRefresh(
+                    item: item, record: record,
+                    requestedAt: Date())
+        }
+        schedulePendingWorkFlush()
     }
 
     /// The archive store's change signal: only the
@@ -2218,7 +2608,9 @@ final class NovelStore: ObservableObject {
     /// changed (all-pages clear, replace restore).
     /// Each saved page signals separately, so during
     /// prefetch the row's total / furthest saved /
-    /// difference move one episode at a time.
+    /// difference move one episode at a time: the
+    /// request waits only for the rest of that
+    /// episode's own steps, never for later pages.
     func handleSavedPagesChanged(
         _ ids: Set<UUID>?,
         increasedSiteIDs: Set<UUID> = [],
@@ -2229,64 +2621,60 @@ final class NovelStore: ObservableObject {
             refreshAllEpisodeNumbers()
             return
         }
-        let items = registrationsExpandingSameURL(ids)
-        let known = Set(items.map(\.id))
-        for id in ids where !known.contains(id) {
-            // No such registration any more (deleted):
-            // its held numbers go with it.
-            storeEpisodeNumbers(nil, for: id)
-        }
-        if recordsPageIncrease {
-            // An ordinary site has no total / furthest
-            // figures: a newly fetched page first
-            // saved is its page increase. A novel
-            // site stamps inside the numbers refresh
-            // below, only when its total or furthest
-            // saved episode actually rose, so saving
-            // a contents page alone does not count.
-            let ordinaryIncreased = Set(items.filter {
-                increasedSiteIDs.contains($0.id)
-                    && !isNovel($0)
-            }.map(\.id))
-            if !ordinaryIncreased.isEmpty {
-                stampPageIncrease(
-                    ids: ordinaryIncreased, at: Date())
+        if recordsPageIncrease,
+           !increasedSiteIDs.isEmpty {
+            // An ordinary site has no total /
+            // furthest figures: a newly fetched
+            // page first saved is its page
+            // increase. Which of the increased
+            // sites are ordinary is judged from
+            // their current rows here, as before;
+            // a novel site stamps inside the
+            // counting, only when its total or
+            // furthest saved episode actually rose,
+            // so saving a contents page alone does
+            // not count.
+            let increasedItems = CoreDatabase.loadSites(
+                ids: increasedSiteIDs)
+            let now = Date()
+            for item in increasedItems
+            where !isNovel(item) {
+                pendingOrdinaryPageIncreaseStamps[item.id]
+                    = max(
+                        pendingOrdinaryPageIncreaseStamps[
+                            item.id] ?? .distantPast,
+                        now)
             }
         }
-        refreshEpisodeNumbers(
-            clustersOf: items,
-            record: recordsPageIncrease
-                ? .savedPageIncrease(increasedSiteIDs)
-                : .none)
+        for id in ids {
+            scheduleEpisodeNumbersRefresh(
+                item: nil, itemID: id,
+                record: recordsPageIncrease
+                    ? .savedPageIncrease(increasedSiteIDs)
+                    : .none)
+        }
+        schedulePendingWorkFlush()
     }
 
-    /// Refreshes one registration and its same-URL
-    /// registrations. The passed registration is
-    /// taken as current (a just-edited base page is
-    /// not read back from the database); siblings are
-    /// loaded by ID only.
+    /// Asks for one registration's held numbers
+    /// (and its same-URL registrations') to be
+    /// recounted. The passed registration is taken
+    /// as current (a just-edited base page is not
+    /// read back from the database); siblings are
+    /// loaded by ID only when the counting runs.
+    /// The counting itself is coalesced per site
+    /// (see `pendingEpisodeNumbersRefreshes`): it
+    /// runs at the end of the site's batch scope,
+    /// or on the next main-actor turn, and
+    /// `flushPendingEpisodeNumbers(for:)` settles
+    /// it immediately where a caller reads the
+    /// numbers straight after asking.
     func refreshEpisodeNumbers(
         for item: LinkItem,
         recordsPageIncrease: Bool = true
     ) {
-        var group = [item]
-        if let key = SameURLSiteGroup.key(for: item) {
-            let siblingIDs = Set(
-                CoreDatabase.siteRegisteredURLs()
-                    .compactMap { id, urlString -> UUID? in
-                        guard id != item.id,
-                              let url = URL(
-                                  string: urlString),
-                              PageArchiveStore
-                                  .normalizedRegisteredURLKey(
-                                      url) == key
-                        else { return nil }
-                        return id
-                    })
-            group += CoreDatabase.loadSites(ids: siblingIDs)
-        }
-        refreshEpisodeNumbers(
-            group: group,
+        scheduleEpisodeNumbersRefresh(
+            item: item, itemID: item.id,
             record: recordsPageIncrease
                 ? .numbersChange : .none)
     }
@@ -2295,8 +2683,12 @@ final class NovelStore: ObservableObject {
     /// move any site's numbers: the novel domains or
     /// the mode itself changed, a restore, or every
     /// saved page was cleared. Not used for an
-    /// ordinary save or read.
+    /// ordinary save or read. Runs immediately, as
+    /// before; waiting requests settle first so a
+    /// first-save stamp they carry is not lost to
+    /// the full recount's no-stamp record.
     func refreshAllEpisodeNumbers() {
+        flushPendingEpisodeNumbers(force: true)
         let items = allRegistrations(fresh: true)
         let known = Set(items.map(\.id.uuidString))
         for key in Array(episodeNumbersByItem.keys)
@@ -2306,46 +2698,87 @@ final class NovelStore: ObservableObject {
             }
         }
         refreshEpisodeNumbers(
-            clustersOf: items, record: .none)
+            clustersOf: items, record: .none,
+            requestedAt: Date())
+        flushEpisodeNumberWrites()
+        if episodeNumbersBatchDepthByItem.isEmpty {
+            saveNovelData()
+        }
     }
 
-    private func registrationsExpandingSameURL(
-        _ ids: Set<UUID>
-    ) -> [LinkItem] {
-        var items = CoreDatabase.loadSites(ids: ids)
-        let keys = Set(items.compactMap {
-            SameURLSiteGroup.key(for: $0)
-        })
-        guard !keys.isEmpty else { return items }
-        let siblingIDs = Set(
-            CoreDatabase.siteRegisteredURLs()
-                .compactMap { id, urlString -> UUID? in
-                    guard !ids.contains(id),
-                          let url = URL(string: urlString),
-                          keys.contains(
-                              PageArchiveStore
-                                  .normalizedRegisteredURLKey(
-                                      url))
-                    else { return nil }
-                    return id
-                })
-        items += CoreDatabase.loadSites(ids: siblingIDs)
-        return items
+    /// Same-URL sibling IDs for the given
+    /// normalised registered-URL keys, from the
+    /// database's current rows. Only the ID and
+    /// registered URL of each row are read, and a
+    /// URL is parsed and normalised only when its
+    /// string changed since it was last seen, so
+    /// this no longer parses every registration on
+    /// every refresh. (A database-side index on
+    /// the normalised key would remove the
+    /// remaining per-row lookup; see the report.)
+    private func siblingSiteIDs(
+        forSameURLKeys keys: Set<String>,
+        excluding excluded: Set<UUID>
+    ) -> Set<UUID> {
+        guard !keys.isEmpty else { return [] }
+        let indexed = CoreDatabase.sameURLSiteIDs(
+            forNormalizedKeys: keys)
+        if !indexed.isEmpty {
+            return indexed.subtracting(excluded)
+        }
+        // Fallback for rows whose normalised key has
+        // not been filled yet: the previous scan,
+        // parsing only URLs whose string changed.
+        let registered = CoreDatabase.siteRegisteredURLs()
+        if parsedRegisteredURLKeys.count
+            > registered.count {
+            parsedRegisteredURLKeys =
+                parsedRegisteredURLKeys.filter {
+                    registered[$0.key] != nil
+                }
+        }
+        var result: Set<UUID> = []
+        for (id, urlString) in registered
+        where !excluded.contains(id) {
+            let key: String?
+            if let cached = parsedRegisteredURLKeys[id],
+               cached.urlString == urlString {
+                key = cached.key
+            } else {
+                key = URL(string: urlString).map(
+                    PageArchiveStore
+                        .normalizedRegisteredURLKey)
+                parsedRegisteredURLKeys[id] = (
+                    urlString: urlString, key: key)
+            }
+            if let key, keys.contains(key) {
+                result.insert(id)
+            }
+        }
+        return result
     }
 
     private func refreshEpisodeNumbers(
         clustersOf items: [LinkItem],
-        record: PageIncreaseRecord
+        record: PageIncreaseRecord,
+        requestedAt: Date
     ) {
         var clusters: [String: [LinkItem]] = [:]
+        var clusterOrder: [String] = []
         for item in items {
             let key = SameURLSiteGroup.key(for: item)
                 ?? "id:" + item.id.uuidString
+            if clusters[key] == nil {
+                clusterOrder.append(key)
+            }
             clusters[key, default: []].append(item)
         }
-        for cluster in clusters.values {
+        for key in clusterOrder {
+            guard let cluster = clusters[key]
+            else { continue }
             refreshEpisodeNumbers(
-                group: cluster, record: record)
+                group: cluster, record: record,
+                requestedAt: requestedAt)
         }
     }
 
@@ -2395,6 +2828,34 @@ final class NovelStore: ObservableObject {
         return rawSegments
     }
 
+    /// The group's saved pages from the database
+    /// catalogue, keyed by normalised page URL,
+    /// with the group's contents-page keys beside
+    /// them. The one catalogue read the held
+    /// numbers and the saved-episodes contents
+    /// share, so neither scans saved-page folders
+    /// and the two cannot disagree about which
+    /// pages are saved.
+    private func catalogueEntries(
+        group: [LinkItem]
+    ) -> (contentsKeys: Set<String>,
+          entryByKey: [String: SavedPageCatalogEntry]) {
+        let contentsKeys = Set(group.flatMap {
+            contentsURLs(for: $0).map(
+                PageArchiveStore.normalizedURLKey)
+        })
+        var entryByKey: [String: SavedPageCatalogEntry]
+            = [:]
+        for registration in group {
+            for entry in CoreDatabase.savedPageCatalog(
+                siteID: registration.id)
+            where entryByKey[entry.normalizedURL] == nil {
+                entryByKey[entry.normalizedURL] = entry
+            }
+        }
+        return (contentsKeys, entryByKey)
+    }
+
     /// Counts one same-URL group's numbers from the
     /// database catalogue and the remembered chains
     /// and position, and writes each registration's
@@ -2412,24 +2873,12 @@ final class NovelStore: ObservableObject {
     /// exactly as before, never guessed.
     private func refreshEpisodeNumbers(
         group: [LinkItem],
-        record: PageIncreaseRecord
+        record: PageIncreaseRecord,
+        requestedAt: Date
     ) {
         guard !group.isEmpty else { return }
-        let contentsKeys = Set(group.flatMap {
-            contentsURLs(for: $0).map(
-                PageArchiveStore.normalizedURLKey)
-        })
-        // The group's saved pages, from the catalogue
-        // rows of just these registrations.
-        var entryByKey: [String: SavedPageCatalogEntry]
-            = [:]
-        for registration in group {
-            for entry in CoreDatabase.savedPageCatalog(
-                siteID: registration.id)
-            where entryByKey[entry.normalizedURL] == nil {
-                entryByKey[entry.normalizedURL] = entry
-            }
-        }
+        let (contentsKeys, entryByKey) =
+            catalogueEntries(group: group)
         let savedKeys = Set(entryByKey.keys)
             .subtracting(contentsKeys)
         let rawSegments = catalogueChainSegments(
@@ -2562,65 +3011,105 @@ final class NovelStore: ObservableObject {
             storeEpisodeNumbers(
                 numbersRecord, for: target.id)
         }
+        // The numbers land before the stamp they
+        // earned, so a stamp never stands without
+        // the figures that earned it.
+        flushEpisodeNumberWrites()
         if !pageIncreasedIDs.isEmpty {
             stampPageIncrease(
-                ids: pageIncreasedIDs, at: Date())
+                ids: pageIncreasedIDs, at: requestedAt)
         }
     }
+
+    /// Posted when registrations' page-increase
+    /// dates move, carrying only the registrations
+    /// that moved and the date they moved to, so
+    /// the list can update those rows in place
+    /// instead of reloading every store. The
+    /// generic `pocketLink.notificationsChanged`
+    /// reload is no longer posted for a stamp:
+    /// nothing else changed, and reloading moved
+    /// rows whose update was still running. A row
+    /// held still by the list's sort freeze keeps
+    /// its held sort key; only its recorded date
+    /// updates, and it takes its new place when
+    /// its own update ends, as before.
+    static let pageIncreaseNotification =
+        Notification.Name("pocketLink.sitePageIncreased")
+    /// `userInfo` key holding the `[UUID]` whose
+    /// page-increase date moved.
+    static let pageIncreaseSiteIDsKey = "siteIDs"
+    /// `userInfo` key holding the `Date` those
+    /// registrations' dates moved to.
+    static let pageIncreaseDateKey = "lastPageIncreasedAt"
 
     /// Stamps the page-increase date on the named
     /// registrations (deletion-pending included, so
-    /// same-URL siblings stay in step), reading the
-    /// latest centre data inside one transaction so
-    /// a parallel check cannot clobber it, and
-    /// announces the change the same way the other
-    /// database entrances do, so the live list and
-    /// the surfaces reload instead of writing a
-    /// stale copy back. A stamp never moves
-    /// backwards.
+    /// same-URL siblings stay in step). A stamp never
+    /// moves backwards. Only the named rows are
+    /// read to decide which actually move; when
+    /// none does, nothing is written and nothing
+    /// is posted.
     private func stampPageIncrease(
         ids: Set<UUID>, at date: Date
     ) {
-        guard !ids.isEmpty else { return }
-        var changed = false
-        try? CoreDatabase.transaction {
-            var data = CoreDatabase.loadLinkData()
-            guard data.hasData else { return }
-            for index in data.items.indices
-            where ids.contains(data.items[index].id) {
-                if date > (data.items[index]
-                    .lastPageIncreasedAt ?? .distantPast) {
-                    data.items[index]
-                        .lastPageIncreasedAt = date
-                    changed = true
-                }
+        let current = CoreDatabase.loadSites(ids: ids)
+        let moving = Set(current.filter {
+            date > ($0.lastPageIncreasedAt
+                ?? .distantPast)
+        }.map(\.id))
+        guard !moving.isEmpty else { return }
+        let changed = persistPageIncrease(
+            ids: moving, at: date)
+        guard !changed.isEmpty else { return }
+        // Keep the registration snapshot and its
+        // index in step in place, instead of
+        // dropping the snapshot and reloading every
+        // registration on the next lookup. The
+        // snapshot's age does not restart.
+        if var cache = groupCache {
+            for index in cache.items.indices
+            where changed.contains(cache.items[index].id) {
+                cache.items[index].lastPageIncreasedAt =
+                    date
             }
-            for index in data.deletionPendingItems.indices
-            where ids.contains(
-                data.deletionPendingItems[index].id) {
-                if date > (data.deletionPendingItems[index]
-                    .lastPageIncreasedAt ?? .distantPast) {
-                    data.deletionPendingItems[index]
+            groupCache = cache
+            if var index = registrationIndex {
+                for id in changed {
+                    index.itemsByID[id]?
                         .lastPageIncreasedAt = date
-                    changed = true
                 }
-            }
-            if changed {
-                CoreDatabase.saveLinkData(data)
+                registrationIndex = index
             }
         }
-        guard changed else { return }
-        groupCache = nil
         NotificationCenter.default.post(
-            name: Notification.Name(
-                "pocketLink.notificationsChanged"),
-            object: nil)
+            name: Self.pageIncreaseNotification,
+            object: self,
+            userInfo: [
+                Self.pageIncreaseSiteIDsKey:
+                    Array(changed),
+                Self.pageIncreaseDateKey: date
+            ])
     }
 
-    /// Writes one registration's numbers to the
-    /// database and memory, only when they changed,
-    /// so an unchanged refresh does not redraw the
-    /// list row.
+    /// Writes the stamp to the named rows only,
+    /// through the targeted-row entrance, and
+    /// returns the registrations that actually
+    /// moved. No whole-list read or save runs.
+    private func persistPageIncrease(
+        ids: Set<UUID>, at date: Date
+    ) -> Set<UUID> {
+        CoreDatabase.stampPageIncrease(
+            ids: ids, at: date)
+    }
+
+    /// Holds one registration's numbers in memory,
+    /// only when they changed, so an unchanged
+    /// refresh does not redraw the list row. The
+    /// database write waits with the other waiting
+    /// writes and lands together at the end of
+    /// the refresh (before any stamp), at a batch
+    /// scope's end, or on the next main-actor turn.
     private func storeEpisodeNumbers(
         _ record: NovelEpisodeNumbersRecord?,
         for id: UUID
@@ -2633,8 +3122,26 @@ final class NovelStore: ObservableObject {
         } else {
             episodeNumbersByItem.removeValue(forKey: key)
         }
-        CoreDatabase.saveNovelEpisodeNumbers(
-            siteID: id, record: record)
+        pendingEpisodeNumberWrites.updateValue(
+            record, forKey: id)
+        schedulePendingWorkFlush()
+    }
+
+    /// Writes the waiting held numbers, one row
+    /// per registration through the existing
+    /// per-site entrance. (A batch entrance
+    /// taking the whole dictionary would make
+    /// this one transaction; the waiting set is
+    /// already exactly its input.)
+    private func flushEpisodeNumberWrites() {
+        guard !pendingEpisodeNumberWrites.isEmpty
+        else { return }
+        let writes = pendingEpisodeNumberWrites
+        pendingEpisodeNumberWrites = [:]
+        for (id, record) in writes {
+            CoreDatabase.saveNovelEpisodeNumbers(
+                siteID: id, record: record)
+        }
     }
 
     private nonisolated static var settingsKey: String {
@@ -2715,6 +3222,15 @@ final class NovelStore: ObservableObject {
         guard !StartupGuard.isProtected("novel"),
               CoreDatabase.databaseExists
                 || CoreDatabase.legacyDataExists else { return }
+        // Waiting work settles before memory is
+        // replaced from the database, so a refresh
+        // request's first-save stamp, dirty novel
+        // data and unwritten numbers are not
+        // discarded by the reload or written back
+        // over it afterwards.
+        flushPendingEpisodeNumbers(force: true)
+        saveNovelData()
+        flushEpisodeNumberWrites()
         if let decoded = StoredJSON.load(
                NovelSettings.self, key: Self.settingsKey,
                defaults: .standard),
@@ -2746,6 +3262,8 @@ final class NovelStore: ObservableObject {
                 novel.episodeChainEndsByItem
         }
         suppressNovelSave = false
+        // What was just read back is not dirty.
+        novelDataDirtyKeys = []
         let numbers =
             CoreDatabase.loadNovelEpisodeNumbers()
         if episodeNumbersByItem != numbers {
@@ -2753,23 +3271,71 @@ final class NovelStore: ObservableObject {
         }
     }
 
-    /// Position and episode lists are written together, so the
-    /// two halves can never be saved from different moments.
-    /// Never creates the database before the first-launch flow.
-    private func saveNovelData() {
-        guard !suppressNovelSave,
-              CoreDatabase.databaseExists
-                || CoreDatabase.legacyDataExists else { return }
-        CoreDatabase.saveNovelData(CoreNovelData(
-            progressByItem: progressByItem,
-            episodeListsByItem: episodeListsByItem,
-            episodeChainsByItem: episodeChainsByItem,
-            episodeChainStartsByItem:
-                episodeChainStartsByItem,
-            episodeChainEndsByItem: episodeChainEndsByItem))
+    /// One novel-data dictionary changed: remember
+    /// which registrations actually differ, so a
+    /// save writes only for those and an assignment
+    /// that changed nothing (a relation record
+    /// whose merged chain already stood, a scroll
+    /// save landing on the same values) writes
+    /// nothing at all. Returns the changed keys.
+    @discardableResult
+    private func noteNovelDataChanged<Value: Equatable>(
+        old: [String: Value], new: [String: Value]
+    ) -> Set<String> {
+        var changed: Set<String> = []
+        for key in Set(old.keys).union(new.keys)
+        where old[key] != new[key] {
+            changed.insert(key)
+        }
+        guard !changed.isEmpty else { return changed }
+        judgementStateVersion += 1
+        novelDataDirtyKeys.formUnion(changed)
+        if !suppressNovelSave {
+            schedulePendingWorkFlush()
+        }
+        return changed
     }
 
-    private func saveEpisodeLists() {
+    /// Writes the dirty novel data, and nothing
+    /// when nothing is dirty. Position, episode
+    /// lists and chains are written together, so
+    /// the halves can never be saved from
+    /// different moments. Never creates the
+    /// database before the first-launch flow, and
+    /// while the novel unit is protected the dirty
+    /// set is kept for a later flush instead of
+    /// being dropped.
+    ///
+    /// Saves only the dirty registrations, row by
+    /// row, through the targeted entrance. Called
+    /// once per settled piece of work, only when
+    /// something actually changed.
+    private func saveNovelData() {
+        guard !suppressNovelSave,
+              !novelDataDirtyKeys.isEmpty,
+              !StartupGuard.isProtected("novel"),
+              CoreDatabase.databaseExists
+                || CoreDatabase.legacyDataExists else { return }
+        CoreDatabase.saveNovelData(
+            CoreNovelData(
+                progressByItem: progressByItem,
+                episodeListsByItem: episodeListsByItem,
+                episodeChainsByItem: episodeChainsByItem,
+                episodeChainStartsByItem:
+                    episodeChainStartsByItem,
+                episodeChainEndsByItem:
+                    episodeChainEndsByItem),
+            siteIDs: Set(novelDataDirtyKeys.compactMap(
+                UUID.init(uuidString:))))
+        novelDataDirtyKeys = []
+    }
+
+    /// Settles dirty novel data immediately, for
+    /// entrances outside this file that are about
+    /// to read the database as the truth (a backup
+    /// export, a restore) after changing a
+    /// position or a chain through this store.
+    func flushNovelData() {
         saveNovelData()
     }
 
@@ -2796,7 +3362,10 @@ final class NovelStore: ObservableObject {
     private func forgetDeletedSitesInMemory(_ ids: Set<UUID>) {
         // The database rows are already gone; only memory is
         // dropped here, without a save that could write a
-        // half-updated pair back.
+        // half-updated pair back. Waiting work for the
+        // deleted registrations goes with them, so a
+        // later flush cannot write their numbers or
+        // stamp back.
         suppressNovelSave = true
         for id in ids {
             progressByItem.removeValue(forKey: id.uuidString)
@@ -2809,15 +3378,34 @@ final class NovelStore: ObservableObject {
                 forKey: id.uuidString)
             episodeNumbersByItem.removeValue(
                 forKey: id.uuidString)
+            novelDataDirtyKeys.remove(id.uuidString)
+            pendingEpisodeNumbersRefreshes[id] = nil
+            pendingOrdinaryPageIncreaseStamps[id] = nil
+            pendingEpisodeNumberWrites[id] = nil
+            parsedEpisodeListCache[id.uuidString] = nil
         }
         suppressNovelSave = false
     }
 
-    /// Applies a change to both halves, then saves once.
-    private func updateNovelData(_ change: () -> Void) {
+    /// Applies a change to both halves, then saves
+    /// once — unless every named site is inside a
+    /// batch scope, in which case the save waits
+    /// and settles with the rest of that episode's
+    /// work at the scope's end. A change that
+    /// turned out to change nothing saves nothing.
+    private func updateNovelData(
+        siteIDs: Set<UUID> = [],
+        _ change: () -> Void
+    ) {
         suppressNovelSave = true
         change()
         suppressNovelSave = false
+        if !siteIDs.isEmpty,
+           siteIDs.allSatisfy({
+               isInEpisodeNumbersBatch($0)
+           }) {
+            return
+        }
         saveNovelData()
     }
 
@@ -2825,34 +3413,91 @@ final class NovelStore: ObservableObject {
     /// archived and deletion-pending included: saved
     /// pages and the total episode count are shared by
     /// the group, while the current position stays per
-    /// registration.
+    /// registration. Answered from the snapshot
+    /// index, in snapshot order, exactly as
+    /// filtering the snapshot did.
     func sameURLRegistrations(
         for item: LinkItem, fresh: Bool = false
     ) -> [LinkItem] {
-        SameURLSiteGroup.registrations(
-            of: item, in: allRegistrations(fresh: fresh))
+        let items = allRegistrations(fresh: fresh)
+        guard let key = SameURLSiteGroup.key(for: item)
+        else { return [item] }
+        guard let index = registrationIndex,
+              index.snapshotAt == groupCache?.at
+        else {
+            return SameURLSiteGroup.registrations(
+                of: item, in: items)
+        }
+        let group = (index.idsBySameURLKey[key] ?? [])
+            .compactMap { index.itemsByID[$0] }
+        return group.isEmpty ? [item] : group
     }
 
     private func allRegistrations(fresh: Bool) -> [LinkItem] {
         if !fresh, let groupCache,
            Date().timeIntervalSince(groupCache.at) < 2 {
+            if registrationIndex?.snapshotAt
+                != groupCache.at {
+                rebuildRegistrationIndex(
+                    items: groupCache.items,
+                    at: groupCache.at)
+            }
             return groupCache.items
         }
         let data = CoreDatabase.loadLinkData()
         let items = data.items + data.deletionPendingItems
-        groupCache = (Date(), items)
+        let now = Date()
+        groupCache = (now, items)
+        rebuildRegistrationIndex(items: items, at: now)
+        parsedEpisodeListCache = [:]
         return items
     }
 
+    /// Builds the same-URL index over one snapshot:
+    /// each registration's URL is parsed and
+    /// normalised once here, however many lookups
+    /// the snapshot then answers.
+    private func rebuildRegistrationIndex(
+        items: [LinkItem], at date: Date
+    ) {
+        var itemsByID: [UUID: LinkItem] = [:]
+        var idsBySameURLKey: [String: [UUID]] = [:]
+        for item in items {
+            if itemsByID[item.id] == nil {
+                itemsByID[item.id] = item
+            }
+            if let key = SameURLSiteGroup.key(for: item) {
+                idsBySameURLKey[key, default: []]
+                    .append(item.id)
+            }
+        }
+        registrationIndex = (
+            snapshotAt: date, itemsByID: itemsByID,
+            idsBySameURLKey: idsBySameURLKey)
+    }
+
     func registration(for itemID: UUID) -> LinkItem? {
-        allRegistrations(fresh: false)
-            .first { $0.id == itemID }
+        _ = allRegistrations(fresh: false)
+        if let index = registrationIndex,
+           index.snapshotAt == groupCache?.at {
+            return index.itemsByID[itemID]
+        }
+        return groupCache?.items.first { $0.id == itemID }
     }
 
     /// The remembered episode list is shared by same-URL
     /// registrations: the longest list any of them holds
     /// is the work's list.
     func episodeList(for itemID: UUID) -> [URL] {
+        // Reloading an expired registration
+        // snapshot clears the cache, so a cached
+        // list never outlives the snapshot whose
+        // same-URL group decided it.
+        _ = allRegistrations(fresh: false)
+        if let cached =
+            parsedEpisodeListCache[itemID.uuidString] {
+            return cached
+        }
         var lists: [[URL]] = [
             (episodeListsByItem[itemID.uuidString] ?? [])
                 .compactMap { URL(string: $0) }
@@ -2865,7 +3510,9 @@ final class NovelStore: ObservableObject {
                         .compactMap { URL(string: $0) })
             }
         }
-        return lists.max { $0.count < $1.count } ?? []
+        let result = lists.max { $0.count < $1.count } ?? []
+        parsedEpisodeListCache[itemID.uuidString] = result
+        return result
     }
 
     func saveEpisodeList(itemID: UUID, urls: [URL]) {
@@ -2879,10 +3526,6 @@ final class NovelStore: ObservableObject {
         if episodeListsByItem[itemID.uuidString] != strings {
             episodeListsByItem[itemID.uuidString] = strings
         }
-    }
-
-    private func saveProgress() {
-        saveNovelData()
     }
 
     // MARK: - Episode previous/next chains
@@ -2989,41 +3632,12 @@ final class NovelStore: ObservableObject {
         if let previous { segment.append(previous.absoluteString) }
         segment.append(current.absoluteString)
         if let next { segment.append(next.absoluteString) }
-        let chainsBefore =
-            episodeChainsByItem[itemID.uuidString]
-        updateNovelData {
-            let key = itemID.uuidString
-            episodeChainsByItem[key] = Self.mergedChains(
-                (episodeChainsByItem[key] ?? []) + [segment])
-            func cleared(
-                _ values: [String]?, removing url: URL
-            ) -> [String]? {
-                let pageKey =
-                    PageArchiveStore.normalizedURLKey(url)
-                let kept = (values ?? []).filter {
-                    URL(string: $0).map(
-                        PageArchiveStore.normalizedURLKey)
-                        != pageKey
-                }
-                return kept.isEmpty ? nil : kept
-            }
-            if previous != nil {
-                episodeChainStartsByItem[key] = cleared(
-                    episodeChainStartsByItem[key],
-                    removing: current)
-            }
-            if next != nil {
-                episodeChainEndsByItem[key] = cleared(
-                    episodeChainEndsByItem[key],
-                    removing: current)
-            }
-        }
-        // A newly learned relation can connect saved
-        // pages that were not counted before.
-        if episodeChainsByItem[itemID.uuidString]
-            != chainsBefore, let item {
-            refreshEpisodeNumbers(for: item)
-        }
+        recordChainSegment(
+            itemID: itemID, item: item, segment: segment,
+            clearStartMarksFor: previous == nil
+                ? [] : [current],
+            clearEndMarksFor: next == nil
+                ? [] : [current])
     }
 
     /// Records one known relation (this page's next is
@@ -3044,34 +3658,73 @@ final class NovelStore: ObservableObject {
         guard !NovelLinkDetector.isSamePage(from, to) else {
             return
         }
-        let chainsBefore =
-            episodeChainsByItem[itemID.uuidString]
-        updateNovelData {
-            let key = itemID.uuidString
-            episodeChainsByItem[key] = Self.mergedChains(
-                (episodeChainsByItem[key] ?? [])
-                    + [[from.absoluteString,
-                        to.absoluteString]])
-            // `from` has a next and `to` has a previous.
-            func cleared(
-                _ values: [String]?, removing url: URL
-            ) -> [String]? {
-                let pageKey =
-                    PageArchiveStore.normalizedPageKey(url)
-                let kept = (values ?? []).filter {
-                    URL(string: $0).map(
-                        PageArchiveStore.normalizedPageKey)
-                        != pageKey
-                }
-                return kept.isEmpty ? nil : kept
+        // `from` has a next and `to` has a previous.
+        recordChainSegment(
+            itemID: itemID, item: item,
+            segment: [from.absoluteString,
+                      to.absoluteString],
+            clearStartMarksFor: [to],
+            clearEndMarksFor: [from])
+    }
+
+    /// The one relation record both entrances
+    /// share: merge the segment into the held
+    /// chains and clear the start/end marks the
+    /// new links disprove. When the merged chain
+    /// and the marks already stand as they would
+    /// be written — the usual case when prefetch
+    /// follows relations it already knows — there
+    /// is no save, no publish and no recount at
+    /// all. A newly learned relation can connect
+    /// saved pages that were not counted before,
+    /// so a changed chain asks for a recount,
+    /// coalesced with the rest of that episode's
+    /// work.
+    private func recordChainSegment(
+        itemID: UUID, item: LinkItem?,
+        segment: [String],
+        clearStartMarksFor: [URL],
+        clearEndMarksFor: [URL]
+    ) {
+        let key = itemID.uuidString
+        let chainsBefore = episodeChainsByItem[key]
+        let merged = Self.mergedChains(
+            (chainsBefore ?? []) + [segment])
+        func cleared(
+            _ values: [String]?, removing urls: [URL]
+        ) -> [String]? {
+            guard !urls.isEmpty else { return values }
+            let pageKeys = Set(urls.map(
+                PageArchiveStore.normalizedURLKey))
+            let kept = (values ?? []).filter {
+                guard let url = URL(string: $0)
+                else { return true }
+                return !pageKeys.contains(
+                    PageArchiveStore.normalizedURLKey(url))
             }
-            episodeChainEndsByItem[key] = cleared(
-                episodeChainEndsByItem[key], removing: from)
-            episodeChainStartsByItem[key] = cleared(
-                episodeChainStartsByItem[key], removing: to)
+            return kept.isEmpty ? nil : kept
         }
-        if episodeChainsByItem[itemID.uuidString]
-            != chainsBefore, let item {
+        let startsBefore = episodeChainStartsByItem[key]
+        let startsAfter = cleared(
+            startsBefore, removing: clearStartMarksFor)
+        let endsBefore = episodeChainEndsByItem[key]
+        let endsAfter = cleared(
+            endsBefore, removing: clearEndMarksFor)
+        guard merged != chainsBefore
+            || startsAfter != startsBefore
+            || endsAfter != endsBefore else { return }
+        updateNovelData(siteIDs: [itemID]) {
+            if merged != chainsBefore {
+                episodeChainsByItem[key] = merged
+            }
+            if startsAfter != startsBefore {
+                episodeChainStartsByItem[key] = startsAfter
+            }
+            if endsAfter != endsBefore {
+                episodeChainEndsByItem[key] = endsAfter
+            }
+        }
+        if merged != chainsBefore, let item {
             refreshEpisodeNumbers(for: item)
         }
     }
@@ -3450,21 +4103,13 @@ final class NovelStore: ObservableObject {
         // first, so the total here and the list's
         // numbers are the same row.
         refreshEpisodeNumbers(for: item)
+        // The total below is read straight after
+        // asking, so this site's waiting counting
+        // settles now instead of on the next turn.
+        flushPendingEpisodeNumbers(for: item.id)
         let group = sameURLRegistrations(for: item)
-        let contentsKeys = Set(
-            group.flatMap {
-                contentsURLs(for: $0).map(
-                    PageArchiveStore.normalizedURLKey)
-            })
-        var entryByKey: [String: SavedPageCatalogEntry]
-            = [:]
-        for registration in group {
-            for entry in CoreDatabase.savedPageCatalog(
-                siteID: registration.id)
-            where entryByKey[entry.normalizedURL] == nil {
-                entryByKey[entry.normalizedURL] = entry
-            }
-        }
+        let (contentsKeys, entryByKey) =
+            catalogueEntries(group: group)
         var recordByKey: [String: NovelContentsRecord]
             = [:]
         for record in CoreDatabase
@@ -3834,6 +4479,12 @@ final class NovelStore: ObservableObject {
     /// refresh their sites again through the archive
     /// store's change signal.
     private func clearAndRefreshEpisodeNumbersAfterImport() {
+        // The imported novel data lands before the
+        // numbers are dropped and recounted, and
+        // numbers written before the import do not
+        // resurrect after the clear.
+        saveNovelData()
+        pendingEpisodeNumberWrites = [:]
         CoreDatabase.clearNovelEpisodeNumbers()
         episodeNumbersByItem = [:]
         refreshAllEpisodeNumbers()
@@ -4573,7 +5224,8 @@ final class NovelStore: ObservableObject {
         _ positions: [ImportedReadingPosition]
     ) {
         guard !positions.isEmpty else { return }
-        updateNovelData {
+        updateNovelData(
+            siteIDs: Set(positions.map(\.itemID))) {
             for position in positions
             where position.episode >= 1 {
                 let key = position.itemID.uuidString
@@ -4686,6 +5338,10 @@ final class NovelStore: ObservableObject {
             itemID: item.id, registeredURL: item.url,
             pageURL: pageURL),
             let host = sourceURL.host else { return nil }
+        // One fetched page settles once, at the
+        // end, however it ends.
+        beginEpisodeNumbersBatch(itemID: item.id)
+        defer { endEpisodeNumbersBatch(itemID: item.id) }
         let settings = domainSettings(forHost: host)
         guard let token = await NovelDomainGate.acquire(
             host: host, settings: settings,
@@ -4706,16 +5362,14 @@ final class NovelStore: ObservableObject {
                     host: host, token: token)
             })
         if case .saved(let loaded) = outcome {
+            let judgement = NovelLinkDetector.judgement(
+                html: loaded.html,
+                currentURL: loaded.finalURL,
+                item: item, store: self)
             recordEpisodeLinks(
                 itemID: item.id, current: loaded.finalURL,
-                previous: NovelLinkDetector.previousURL(
-                    fromHTML: loaded.html,
-                    currentURL: loaded.finalURL,
-                    item: item, store: self),
-                next: NovelLinkDetector.nextURL(
-                    fromHTML: loaded.html,
-                    currentURL: loaded.finalURL,
-                    item: item, store: self))
+                previous: judgement.links.previous,
+                next: judgement.links.next)
             noteRememberedTotal(for: item)
             noteSavedPagesChanged(for: item)
             noteDisplayAcquisition(itemID: item.id)
@@ -4963,6 +5617,20 @@ final class NovelStore: ObservableObject {
         func isCurrentGeneration() -> Bool {
             updateCheckGenerations[item.id] == generation
         }
+        // The whole check is one piece of work for
+        // this site: its save signal, relation
+        // record and remembered-total note count
+        // and write once when it ends, on every
+        // path out, failure included. The batch
+        // end is deferred first so the reading
+        // position is restored before the counting
+        // reads it. Joining entrances share this
+        // one check, so they share the settling;
+        // the generation and lease checks below
+        // are unchanged, and the shown page is
+        // never replaced by the result.
+        beginEpisodeNumbersBatch(itemID: item.id)
+        defer { endEpisodeNumbersBatch(itemID: item.id) }
         let snapshot = snapshotReadingPosition(
             itemID: item.id)
         defer {
@@ -5118,9 +5786,15 @@ final class NovelStore: ObservableObject {
             return failed
         }
 
-        let links = NovelLinkDetector.judgeHTML(
+        // Judged once here and carried through the
+        // comparison, the relation record and the
+        // next-episode judgement below; extraction
+        // judging the same HTML inside `prepare`
+        // reuses this judgement through the cache.
+        let judgement = NovelLinkDetector.judgement(
             html: html, currentURL: loaded.finalURL,
             item: item, store: self)
+        let links = judgement.links
         // Compare-only extraction: no contents
         // record is written for a page that may
         // turn out unchanged.
@@ -5224,19 +5898,36 @@ final class NovelStore: ObservableObject {
         }
 
         // Changed: save the fetched page over the
-        // held one. Extraction runs again with
-        // contents recording, exactly as an
-        // ordinary save. When this
-        // fetch could not be extracted but held
-        // text exists, the held text is kept rather
-        // than dropped for a page whose body could
-        // not be read.
-        let prepared = await NovelBodyExtractionService
-            .prepare(
-                itemID: item.id,
-                registeredURL: item.url,
-                pageURL: loaded.finalURL,
-                archiveData: archiveData)
+        // held one. The compare-only extraction
+        // above is carried into the save instead
+        // of extracting the same archive again:
+        // nothing between the two preparations
+        // suspends, so the settings and the page
+        // it judged stand exactly as they were.
+        // The one difference a second preparation
+        // could make is recording a contents
+        // page's titles and headings, which the
+        // compare-only pass deliberately skipped,
+        // so a contents page still prepares again
+        // with recording, exactly as an ordinary
+        // save. When this fetch could not be
+        // extracted but held text exists, the held
+        // text is kept rather than dropped for a
+        // page whose body could not be read.
+        let prepareItem = registration(for: item.id)
+            ?? item
+        let prepared: NovelBodyExtractionService.Prepared
+        if contentsIndex(
+            of: loaded.finalURL, for: prepareItem) == nil {
+            prepared = compared
+        } else {
+            prepared = await NovelBodyExtractionService
+                .prepare(
+                    itemID: item.id,
+                    registeredURL: item.url,
+                    pageURL: loaded.finalURL,
+                    archiveData: archiveData)
+        }
         guard !Task.isCancelled,
               isCurrentGeneration(),
               NovelDomainGate.isLeaseValid(
@@ -5328,6 +6019,48 @@ enum UpdateLinkBrokenJudgement {
 }
 
 // MARK: - Link detection (generic, DOM only; no crawling or prefetching)
+
+/// Everything a previous/next judgement reads
+/// besides the page's links, as a value: the
+/// settings (whole, for the novel-domain
+/// judgement, and this host's domain settings,
+/// for the wordings and patterns), the
+/// registration's contents pages, and whether
+/// the page is already known as an episode page
+/// through the base page, the reading position,
+/// the chain or the episode list. Captured on
+/// the main actor from the store, then the
+/// judgement itself is a pure function of this
+/// value and the links, so a caller that will
+/// judge off the main actor snapshots this
+/// first and hands the value over instead of
+/// reaching back into the store.
+struct NovelLinkJudgementContext: Equatable {
+    var settings: NovelSettings
+    var domainSettings: NovelDomainSettings
+    var itemID: UUID?
+    var contentsURLs: [URL]
+    var isBasePage: Bool
+    var isReadingPositionPage: Bool
+    var isChainedEpisodePage: Bool
+    var isListedEpisodePage: Bool
+}
+
+/// One HTML page's previous/next judgement,
+/// carried between the steps that would
+/// otherwise judge the same HTML again (the
+/// update check, extraction, the relation
+/// record, the next prefetch step). It names
+/// the settings and contents pages it was
+/// judged under, so a carrier can tell whether
+/// it still stands before reusing it.
+struct NovelPageJudgement: Equatable {
+    var links: NovelLinkSet
+    var currentURL: URL
+    var itemID: UUID?
+    var settings: NovelSettings
+    var contentsURLStrings: [String]
+}
 
 enum NovelLinkDetector {
     static let extractScript = """
@@ -5449,6 +6182,67 @@ enum NovelLinkDetector {
         var contentsWordingIndex: Int = Int.max
     }
 
+    /// Captures the judgement material for one
+    /// page from the store, once: the chain and
+    /// episode-list signals are each asked a
+    /// single time here, where the judgement
+    /// itself used to ask them twice.
+    @MainActor
+    static func judgementContext(
+        store: NovelStore, item: LinkItem?,
+        currentURL: URL
+    ) -> NovelLinkJudgementContext {
+        let contentsURLs = item.map {
+            store.contentsURLs(for: $0)
+        } ?? []
+        let atContents = contentsURLs.contains {
+            isSamePage(currentURL, $0)
+        }
+        var isBasePage = false
+        var isReadingPositionPage = false
+        var isChainedEpisodePage = false
+        var isListedEpisodePage = false
+        if let item, !atContents {
+            isBasePage = store.baseURL(for: item).map {
+                isSamePage(currentURL, $0)
+            } ?? false
+            isReadingPositionPage = store.progress(
+                for: item).flatMap {
+                    URL(string: $0.urlString)
+                }.map {
+                    isSamePage(currentURL, $0)
+                } ?? false
+            isChainedEpisodePage = store.episodePosition(
+                for: item, url: currentURL) != nil
+            isListedEpisodePage = store.derivedEpisode(
+                itemID: item.id, url: currentURL) != nil
+        }
+        return NovelLinkJudgementContext(
+            settings: store.settings,
+            domainSettings: store.domainSettings(
+                forHost: currentURL.host),
+            itemID: item?.id,
+            contentsURLs: contentsURLs,
+            isBasePage: isBasePage,
+            isReadingPositionPage: isReadingPositionPage,
+            isChainedEpisodePage: isChainedEpisodePage,
+            isListedEpisodePage: isListedEpisodePage)
+    }
+
+    @MainActor
+    private static func judge(
+        links: [ExtractedLink],
+        currentURL: URL, item: LinkItem?,
+        browsingContents: Bool, store: NovelStore
+    ) -> NovelLinkSet {
+        judge(
+            links: links, currentURL: currentURL,
+            browsingContents: browsingContents,
+            context: judgementContext(
+                store: store, item: item,
+                currentURL: currentURL))
+    }
+
     /// Judges every link of a page. Previous/next are
     /// decided only by rel="prev"/"next" and the domain
     /// settings' registered wordings (each compared by
@@ -5463,14 +6257,18 @@ enum NovelLinkDetector {
     /// the contents path (contents pagination, even when
     /// its wording matches "next") is not an episode
     /// link, unless a registered pattern matches it.
-    @MainActor
+    /// The judgement itself, pure in the links
+    /// and the captured context: no store, no
+    /// main actor. The shown page, fetched HTML
+    /// and an off-main caller holding a context
+    /// value all judge through this one body.
     private static func judge(
         links: [ExtractedLink],
-        currentURL: URL, item: LinkItem?,
-        browsingContents: Bool, store: NovelStore
+        currentURL: URL,
+        browsingContents: Bool,
+        context: NovelLinkJudgementContext
     ) -> NovelLinkSet {
-        let settings = store.domainSettings(
-            forHost: currentURL.host)
+        let settings = context.domainSettings
         let previousWordings = settings.previousWording
             .filter { !$0.isEmpty }
         let nextWordings = settings.nextWording
@@ -5511,13 +6309,11 @@ enum NovelLinkDetector {
             return settings
                 .matchesEpisodeRegexPatterns(url)
         }
-        let contentsURLs = item.map {
-            store.contentsURLs(for: $0)
-        } ?? []
+        let contentsURLs = context.contentsURLs
         func isRegisteredContents(_ url: URL) -> Bool {
-            item.map {
-                store.isContentsURL(url, for: $0)
-            } ?? false
+            contentsURLs.contains {
+                isSamePage(url, $0)
+            }
         }
         func sharesContentsPath(_ url: URL) -> Bool {
             contentsURLs.contains { samePath(url, $0) }
@@ -5533,7 +6329,8 @@ enum NovelLinkDetector {
                 rel: rawLink.rel, url: rawLink.url)
             let text = link.text
             let label = link.label
-            guard store.matchesDomain(link.url) else {
+            guard context.settings.registeredDomain(
+                forHost: link.url.host) != nil else {
                 judged.append(Candidate(
                     text: text, label: label,
                     elementID: link.elementID,
@@ -5809,17 +6606,11 @@ enum NovelLinkDetector {
         result.isContentsPage = atContents
         if atContents {
             result.isEpisodePage = false
-        } else if let item {
-            let known = store.baseURL(for: item).map {
-                    isSamePage(currentURL, $0)
-                } ?? false
-                || store.progress(for: item).flatMap {
-                    URL(string: $0.urlString)
-                }.map { isSamePage(currentURL, $0) } ?? false
-                || store.episodePosition(
-                    for: item, url: currentURL) != nil
-                || store.derivedEpisode(
-                    itemID: item.id, url: currentURL) != nil
+        } else if context.itemID != nil {
+            let known = context.isBasePage
+                || context.isReadingPositionPage
+                || context.isChainedEpisodePage
+                || context.isListedEpisodePage
             let patternMatch = !patterns.isEmpty
                 && matchesPatterns(currentURL)
             let hasCandidate = previous != nil || next != nil
@@ -5838,13 +6629,9 @@ enum NovelLinkDetector {
             // contents reading wins.
             let contentsPathPage = browsingContents
                 && sharesContentsPath(currentURL)
-            let strongKnown = store.baseURL(for: item).map {
-                    isSamePage(currentURL, $0)
-                } ?? false
-                || store.episodePosition(
-                    for: item, url: currentURL) != nil
-                || store.derivedEpisode(
-                    itemID: item.id, url: currentURL) != nil
+            let strongKnown = context.isBasePage
+                || context.isChainedEpisodePage
+                || context.isListedEpisodePage
             result.isEpisodePage = contentsPathPage
                 ? (strongKnown || patternMatch)
                 : (known || patternMatch || hasCandidate)
@@ -5951,6 +6738,43 @@ enum NovelLinkDetector {
         return result
     }
 
+    /// The last HTML judgement, remembered so the
+    /// steps of one piece of work that each hold
+    /// the same HTML — the update check judging
+    /// the fetched page, extraction judging it
+    /// again inside `prepare`, the extractor
+    /// judging it a third time, a previous/next
+    /// pair asked as two calls — judge it once
+    /// between them. One entry only, keyed by the
+    /// HTML's fingerprint (the same size/hash
+    /// identity the update check already trusts
+    /// for change judgement, so no page HTML is
+    /// retained), the page, the registration and
+    /// its contents pages, the settings value,
+    /// and the versions of the material the
+    /// episode-page signal reads. Anything those
+    /// keys do not cover cannot move the
+    /// previous/next answer; the episode-page
+    /// signal, which no HTML caller reads, is the
+    /// only field a same-URL group change alone
+    /// could leave standing from the cache.
+    private struct HTMLJudgementCacheKey: Equatable {
+        var fingerprint: PageArchiveStore
+            .ContentFingerprint
+        var currentURL: URL
+        var itemID: UUID?
+        var itemURLString: String?
+        var contentsURLStrings: [String]
+        var settings: NovelSettings
+        var judgementStateVersion: Int
+        var savedPagesVersion: Int
+    }
+
+    @MainActor
+    private static var lastHTMLJudgement: (
+        key: HTMLJudgementCacheKey,
+        links: NovelLinkSet)?
+
     /// Previous/next judgement from a page's HTML, in
     /// one place for every caller that holds HTML
     /// rather than a shown page.
@@ -5959,16 +6783,83 @@ enum NovelLinkDetector {
         html: String, currentURL: URL,
         item: LinkItem? = nil, store: NovelStore
     ) -> NovelLinkSet {
-        judge(
-            links: anchors(fromHTML: html, baseURL: currentURL)
-                .map(\.extractedLink),
-            currentURL: currentURL, item: item,
-            browsingContents: false, store: store)
+        judgement(
+            html: html, currentURL: currentURL,
+            item: item, store: store).links
+    }
+
+    /// The same judgement as a value to carry to
+    /// the next step of the same work, so that
+    /// step reuses it instead of judging the same
+    /// HTML again.
+    @MainActor
+    static func judgement(
+        html: String, currentURL: URL,
+        item: LinkItem? = nil, store: NovelStore
+    ) -> NovelPageJudgement {
+        let key = HTMLJudgementCacheKey(
+            fingerprint: PageArchiveStore
+                .contentFingerprint(of: Data(html.utf8)),
+            currentURL: currentURL,
+            itemID: item?.id,
+            itemURLString: item?.urlString,
+            contentsURLStrings:
+                item?.registeredContentsURLStrings ?? [],
+            settings: store.settings,
+            judgementStateVersion:
+                store.judgementStateVersion,
+            savedPagesVersion: store.savedPagesVersion)
+        let links: NovelLinkSet
+        if let cached = lastHTMLJudgement,
+           cached.key == key {
+            links = cached.links
+        } else {
+            links = judge(
+                links: anchors(
+                    fromHTML: html, baseURL: currentURL)
+                    .map(\.extractedLink),
+                currentURL: currentURL, item: item,
+                browsingContents: false, store: store)
+            lastHTMLJudgement = (key: key, links: links)
+        }
+        return NovelPageJudgement(
+            links: links, currentURL: currentURL,
+            itemID: item?.id, settings: store.settings,
+            contentsURLStrings:
+                item?.registeredContentsURLStrings ?? [])
+    }
+
+    /// Judgement from a captured context value,
+    /// for a caller off the main actor: snapshot
+    /// the context with `judgementContext` first,
+    /// then judge here without the store. This
+    /// path does not use the cache above, which
+    /// is main-actor state.
+    static func judgement(
+        html: String, currentURL: URL,
+        context: NovelLinkJudgementContext
+    ) -> NovelPageJudgement {
+        NovelPageJudgement(
+            links: judge(
+                links: anchors(
+                    fromHTML: html, baseURL: currentURL)
+                    .map(\.extractedLink),
+                currentURL: currentURL,
+                browsingContents: false,
+                context: context),
+            currentURL: currentURL,
+            itemID: context.itemID,
+            settings: context.settings,
+            contentsURLStrings: context.contentsURLs
+                .map(\.absoluteString))
     }
 
     /// Next-episode link from a page's HTML. The linked
     /// page is not fetched, and finding one never raises
-    /// the total by itself.
+    /// the total by itself. Asking previous and next
+    /// as a pair judges the HTML once between the
+    /// two calls, through the cache above; new
+    /// callers that need both take `judgement`.
     @MainActor
     static func nextURL(
         fromHTML html: String, currentURL: URL,
@@ -7919,6 +8810,10 @@ final class NovelBrowserController: ObservableObject {
         if episodeURLs.isEmpty {
             episodeURLs = store.episodeList(for: item.id)
         }
+        // The relation record, a possible base-page
+        // move and the position record for this
+        // page settle together below, once.
+        store.beginEpisodeNumbersBatch(itemID: item.id)
         // Learn the previous/next relations of this
         // episode page before counting. Contents pages
         // and non-episode pages record no relations.
@@ -7958,6 +8853,7 @@ final class NovelBrowserController: ObservableObject {
                 episode: currentEpisode,
                 hasNext: links.next != nil ? true : nil)
         }
+        store.endEpisodeNumbersBatch(itemID: item.id)
         await applyStyleIfNeeded(page: page, force: true)
         if isTextDisplay, !page.showingNovelText,
            links.isEpisodePage,
@@ -8067,6 +8963,8 @@ final class NovelBrowserController: ObservableObject {
             canReturnFromTop = false
         }
         if materialChange, links.isEpisodePage {
+            NovelStore.shared.beginEpisodeNumbersBatch(
+                itemID: item.id)
             NovelStore.shared.recordEpisodeLinks(
                 itemID: item.id, current: url,
                 previous: links.previous, next: links.next)
@@ -8075,6 +8973,8 @@ final class NovelBrowserController: ObservableObject {
                 itemID: item.id, url: url,
                 episode: currentEpisode,
                 hasNext: links.next != nil ? true : nil)
+            NovelStore.shared.endEpisodeNumbersBatch(
+                itemID: item.id)
         }
     }
 
@@ -9131,7 +10031,15 @@ final class NovelPrefetchCoordinator: ObservableObject {
         defer {
             store.restoreReadingPosition(
                 itemID: item.id, snapshot: positionSnapshot)
-            store.noteSavedPagesChanged(for: item)
+            // Each episode settled its own numbers
+            // at its batch end; finishing settles
+            // only what restoring the reading
+            // position asked for, before the caller
+            // ends this site's spinner (and releases
+            // its held sort place). The version bump
+            // still forces the rows to recompute.
+            store.noteSavedPagesChanged()
+            store.flushPendingEpisodeNumbers(for: item.id)
             runningIDs.remove(item.id)
             finishedProgressDone[item.id] = max(
                 finishedProgressDone[item.id] ?? 0,
@@ -9145,10 +10053,17 @@ final class NovelPrefetchCoordinator: ObservableObject {
         // already; a prefetch-only entrance does it
         // here), so prefetch starts at the first
         // episode, never at the contents page.
-        let resolution =
-            await store.resolveContentsOnlyRegistration(
-                item, mode: mode, deadline: deadline,
-                priority: .prefetch)
+        let resolution: NovelStore.ContentsOnlyResolution
+        do {
+            store.beginEpisodeNumbersBatch(itemID: item.id)
+            defer {
+                store.endEpisodeNumbersBatch(itemID: item.id)
+            }
+            resolution =
+                await store.resolveContentsOnlyRegistration(
+                    item, mode: mode, deadline: deadline,
+                    priority: .prefetch)
+        }
         if resolution.fetchFailed
             || resolution.failureMessage != nil {
             bodyFailureIDs.insert(item.id)
@@ -9173,14 +10088,19 @@ final class NovelPrefetchCoordinator: ObservableObject {
             // saved, the base page itself is saved first
             // (counting as one prefetched page, as the
             // first episode did before).
-            fetchCursorURL = store.furthestSavedEpisodeURL(
-                for: item) ?? baseURL
-            basisNeedsSaveCounting =
-                store.furthestSavedEpisodeURL(for: item) == nil
+            let furthestSaved =
+                store.furthestSavedEpisodeURL(for: item)
+            fetchCursorURL = furthestSaved ?? baseURL
+            basisNeedsSaveCounting = furthestSaved == nil
         } else {
             fetchCursorURL = progressURL ?? baseURL
         }
         var done = 0
+        // The judgement of the page the cursor
+        // stands on, carried into the next step so
+        // its next link is not judged again from
+        // the saved copy.
+        var carriedJudgement: NovelPageJudgement?
         // Save the basis page itself first when it is not
         // saved (reading position cleared of saved pages,
         // or nothing saved yet on the "saved pages"
@@ -9193,21 +10113,24 @@ final class NovelPrefetchCoordinator: ObservableObject {
            !PageArchiveStore.hasSavedPage(
                itemID: item.id, registeredURL: item.url,
                pageURL: basis) {
+            store.beginEpisodeNumbersBatch(itemID: item.id)
+            defer {
+                store.endEpisodeNumbersBatch(itemID: item.id)
+            }
             guard let refilled = await fetchAndSave(
                 basis, item: item, host: host,
                 settings: settings, mode: mode,
                 deadline: deadline)
             else { return }
+            let judgement = NovelLinkDetector.judgement(
+                html: refilled.html,
+                currentURL: refilled.finalURL,
+                item: item, store: store)
+            carriedJudgement = judgement
             store.recordEpisodeLinks(
                 itemID: item.id, current: refilled.finalURL,
-                previous: NovelLinkDetector.previousURL(
-                    fromHTML: refilled.html,
-                    currentURL: refilled.finalURL,
-                    item: item, store: store),
-                next: NovelLinkDetector.nextURL(
-                    fromHTML: refilled.html,
-                    currentURL: refilled.finalURL,
-                    item: item, store: store))
+                previous: judgement.links.previous,
+                next: judgement.links.next)
             fetchCursorURL = refilled.finalURL
             store.noteRememberedTotal(for: item)
             store.noteSavedPagesChanged(for: item)
@@ -9226,6 +10149,19 @@ final class NovelPrefetchCoordinator: ObservableObject {
         // the prefetch count.
         var visitedKeys: Set<String> = []
         while done < count {
+            // One episode's worth of change — the
+            // relation that found it, its save
+            // signal, its relation record and the
+            // remembered-total note — counts and
+            // writes once when the iteration ends,
+            // however it ends, so the row still
+            // moves one episode at a time and a
+            // failed or stopped page still settles
+            // what it learned.
+            store.beginEpisodeNumbersBatch(itemID: item.id)
+            defer {
+                store.endEpisodeNumbersBatch(itemID: item.id)
+            }
             if cancelledIDs.contains(item.id) || Task.isCancelled { return }
             if Date() >= deadline { return }
             while manualPauseCount > 0 {
@@ -9242,7 +10178,9 @@ final class NovelPrefetchCoordinator: ObservableObject {
             guard let next = await candidateNext(
                     after: base, item: item, host: host,
                     settings: settings, mode: mode,
-                    deadline: deadline) else { return }
+                    deadline: deadline,
+                    carried: carriedJudgement)
+            else { return }
             // Already saved: follow its next link onward
             // without consuming the prefetch count, so a
             // run that starts before already-saved pages
@@ -9254,6 +10192,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
                 store.recordEpisodeRelation(
                     itemID: item.id, from: base, to: next)
                 fetchCursorURL = next
+                carriedJudgement = nil
                 continue
             }
             guard let loaded = await fetchAndSave(
@@ -9264,16 +10203,15 @@ final class NovelPrefetchCoordinator: ObservableObject {
             // chain, not by when it was saved.
             store.recordEpisodeRelation(
                 itemID: item.id, from: base, to: loaded.finalURL)
+            let judgement = NovelLinkDetector.judgement(
+                html: loaded.html,
+                currentURL: loaded.finalURL,
+                item: item, store: store)
+            carriedJudgement = judgement
             store.recordEpisodeLinks(
                 itemID: item.id, current: loaded.finalURL,
-                previous: NovelLinkDetector.previousURL(
-                    fromHTML: loaded.html,
-                    currentURL: loaded.finalURL,
-                    item: item, store: store),
-                next: NovelLinkDetector.nextURL(
-                    fromHTML: loaded.html,
-                    currentURL: loaded.finalURL,
-                    item: item, store: store))
+                previous: judgement.links.previous,
+                next: judgement.links.next)
             fetchCursorURL = loaded.finalURL
             store.noteRememberedTotal(for: item)
             store.noteSavedPagesChanged(for: item)
@@ -9306,7 +10244,8 @@ final class NovelPrefetchCoordinator: ObservableObject {
     private func candidateNext(after base: URL, item: LinkItem, host: String,
                                settings: NovelDomainSettings,
                                mode: UpdateMode,
-                               deadline: Date) async -> URL? {
+                               deadline: Date,
+                               carried: NovelPageJudgement? = nil) async -> URL? {
         let store = NovelStore.shared
         if store.isContentsURL(base, for: item) {
             return nil
@@ -9318,6 +10257,26 @@ final class NovelPrefetchCoordinator: ObservableObject {
             store.recordEpisodeRelation(
                 itemID: item.id, from: base, to: recordedNext)
             return recordedNext
+        }
+        // The judgement carried from fetching this
+        // very page answers without judging its
+        // saved copy again, while the settings and
+        // contents pages it was judged under still
+        // stand. A carried "no next" does not
+        // answer: the saved copy and then a fresh
+        // load are still asked, as before, in case
+        // the next episode was posted since.
+        if let carried,
+           carried.itemID == item.id,
+           NovelLinkDetector.isSamePage(
+               carried.currentURL, base),
+           carried.settings == store.settings,
+           carried.contentsURLStrings
+               == item.registeredContentsURLStrings,
+           let next = carried.links.next {
+            store.recordEpisodeRelation(
+                itemID: item.id, from: base, to: next)
+            return next
         }
         if let html = PageArchiveStore.savedHTML(itemID: item.id, registeredURL: item.url, pageURL: base) {
             if let next = NovelLinkDetector.nextURL(fromHTML: html, currentURL: base, item: item, store: store) {

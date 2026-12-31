@@ -86,6 +86,41 @@ struct CoreNovelData: Equatable {
     var episodeChainEndsByItem: [String: [String]] = [:]
 }
 
+/// One field of a targeted row update: leave it as
+/// stored, or set it to a value (nil clears it).
+/// Naming the two apart is what lets a check result
+/// stamp the final-check date without touching the
+/// link-broken mark, and the reverse.
+enum CoreFieldUpdate<Value: Equatable>: Equatable {
+    case unchanged
+    case set(Value?)
+}
+
+/// The check metadata of one site registration:
+/// 最終確認日時, the リンク切れ印 and the
+/// ページ増加日時. These live in the site row's
+/// payload; `CoreDatabase.updateSiteCheckMetadata`
+/// rewrites only the named rows' payloads, in one
+/// transaction, without touching tag relations or
+/// display order.
+struct SiteCheckMetadataUpdate: Equatable {
+    var lastCheckedAt: CoreFieldUpdate<Date> = .unchanged
+    var isLinkBroken: CoreFieldUpdate<Bool> = .unchanged
+    var lastPageIncreasedAt: CoreFieldUpdate<Date> =
+        .unchanged
+
+    init(
+        lastCheckedAt: CoreFieldUpdate<Date> = .unchanged,
+        isLinkBroken: CoreFieldUpdate<Bool> = .unchanged,
+        lastPageIncreasedAt: CoreFieldUpdate<Date> =
+            .unchanged
+    ) {
+        self.lastCheckedAt = lastCheckedAt
+        self.isLinkBroken = isLinkBroken
+        self.lastPageIncreasedAt = lastPageIncreasedAt
+    }
+}
+
 struct SavedPageCatalogEntry: Codable, Equatable, Identifiable {
     var siteID: UUID
     var urlString: String
@@ -118,6 +153,31 @@ struct SavedPageCatalogEntry: Codable, Equatable, Identifiable {
     var novelPreviousURL: String? = nil
     var novelNextURL: String? = nil
     var hasNovelText: Bool = false
+    /// Whether the page-data file (本文ファイル, the
+    /// saved HTML archive) is held. A text-only page
+    /// whose page data was discarded after extraction
+    /// records false. Nil means unrecorded: a row from
+    /// before this was catalogued, or a writer that did
+    /// not know; nil is never read as "no file".
+    var hasArchive: Bool? = nil
+    /// The address this page was fetched from
+    /// (取得元アドレス), as recorded beside the page.
+    /// Kept apart from `urlString`, the page's own
+    /// identity. Nil when unrecorded.
+    var sourceURLString: String? = nil
+    /// Size and hash of the page HTML and of the
+    /// extracted novel text record, as calculated when
+    /// each was saved (the same records the page's
+    /// metadata file and the backup manifest carry).
+    /// Apart from `byteCount` / `extractedByteCount`,
+    /// which are file / folder sizes other comparisons
+    /// rely on. Nil when unrecorded; a size without
+    /// its hash (or the reverse) is still just the
+    /// record that was made.
+    var htmlByteCount: Int64? = nil
+    var htmlHash: String? = nil
+    var novelTextByteCount: Int64? = nil
+    var novelTextHash: String? = nil
 
     var id: String { siteID.uuidString + "|" + normalizedURL }
 
@@ -131,7 +191,13 @@ struct SavedPageCatalogEntry: Codable, Equatable, Identifiable {
         novelChapterHeading: String? = nil,
         novelPreviousURL: String? = nil,
         novelNextURL: String? = nil,
-        hasNovelText: Bool = false
+        hasNovelText: Bool = false,
+        hasArchive: Bool? = nil,
+        sourceURLString: String? = nil,
+        htmlByteCount: Int64? = nil,
+        htmlHash: String? = nil,
+        novelTextByteCount: Int64? = nil,
+        novelTextHash: String? = nil
     ) {
         self.siteID = siteID
         self.urlString = urlString
@@ -148,6 +214,12 @@ struct SavedPageCatalogEntry: Codable, Equatable, Identifiable {
         self.novelPreviousURL = novelPreviousURL
         self.novelNextURL = novelNextURL
         self.hasNovelText = hasNovelText
+        self.hasArchive = hasArchive
+        self.sourceURLString = sourceURLString
+        self.htmlByteCount = htmlByteCount
+        self.htmlHash = htmlHash
+        self.novelTextByteCount = novelTextByteCount
+        self.novelTextHash = novelTextHash
     }
 
     enum CodingKeys: String, CodingKey {
@@ -157,6 +229,9 @@ struct SavedPageCatalogEntry: Codable, Equatable, Identifiable {
         case novelTitle, novelChapterHeading
         case novelPreviousURL, novelNextURL
         case hasNovelText
+        case hasArchive, sourceURLString
+        case htmlByteCount, htmlHash
+        case novelTextByteCount, novelTextHash
     }
 
     init(from decoder: Decoder) throws {
@@ -192,6 +267,22 @@ struct SavedPageCatalogEntry: Codable, Equatable, Identifiable {
             String.self, forKey: .novelNextURL)
         hasNovelText = try container.decodeIfPresent(
             Bool.self, forKey: .hasNovelText) ?? false
+        // Optional records added later: a backup or
+        // catalogue form written before them (or one
+        // that simply did not record them) decodes with
+        // these unrecorded, never as absent files.
+        hasArchive = try container.decodeIfPresent(
+            Bool.self, forKey: .hasArchive)
+        sourceURLString = try container.decodeIfPresent(
+            String.self, forKey: .sourceURLString)
+        htmlByteCount = try container.decodeIfPresent(
+            Int64.self, forKey: .htmlByteCount)
+        htmlHash = try container.decodeIfPresent(
+            String.self, forKey: .htmlHash)
+        novelTextByteCount = try container.decodeIfPresent(
+            Int64.self, forKey: .novelTextByteCount)
+        novelTextHash = try container.decodeIfPresent(
+            String.self, forKey: .novelTextHash)
     }
 }
 
@@ -568,6 +659,24 @@ enum CoreJSON {
 enum CoreDatabaseSchema {
     static let version = 1
 
+    /// Identity key of a registered site URL, for the
+    /// `sites.normalized_url_key` column and same-URL
+    /// sibling lookup. This is not a second
+    /// normalisation: it is the existing one
+    /// (`PageArchiveStore.normalizedRegisteredURLKey`,
+    /// which is `SharedURLNormalization`), the same
+    /// judgement same-URL grouping and saved-page
+    /// sharing already use, so the column can never
+    /// disagree with them. Nil when the string is not
+    /// a URL at all; such a registration has no
+    /// siblings, exactly as the grouping judges it.
+    static func normalizedRegisteredURLKey(
+        for urlString: String
+    ) -> String? {
+        URL(string: urlString).map(
+            PageArchiveStore.normalizedRegisteredURLKey)
+    }
+
     static func create(in db: SQLiteConnection) throws {
         let statements = [
             """
@@ -594,6 +703,7 @@ enum CoreDatabaseSchema {
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
                 url TEXT NOT NULL,
+                normalized_url_key TEXT,
                 sort_order INTEGER NOT NULL,
                 deletion_pending_at REAL,
                 payload_json BLOB NOT NULL
@@ -601,6 +711,7 @@ enum CoreDatabaseSchema {
             """,
             "CREATE INDEX IF NOT EXISTS sites_order ON sites(deletion_pending_at, sort_order)",
             "CREATE INDEX IF NOT EXISTS sites_url ON sites(url)",
+            "CREATE INDEX IF NOT EXISTS sites_normalized_url_key ON sites(normalized_url_key)",
             """
             CREATE TABLE IF NOT EXISTS site_tags (
                 site_id TEXT NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
@@ -751,6 +862,12 @@ enum CoreDatabaseSchema {
                 novel_previous_url TEXT,
                 novel_next_url TEXT,
                 has_novel_text INTEGER NOT NULL DEFAULT 0,
+                has_archive INTEGER,
+                source_url TEXT,
+                html_byte_count INTEGER,
+                html_hash TEXT,
+                novel_text_byte_count INTEGER,
+                novel_text_hash TEXT,
                 PRIMARY KEY (site_id, normalized_url)
             )
             """,
@@ -916,6 +1033,12 @@ enum CoreDatabaseSchema {
                 novel_previous_url TEXT,
                 novel_next_url TEXT,
                 has_novel_text INTEGER NOT NULL DEFAULT 0,
+                has_archive INTEGER,
+                source_url TEXT,
+                html_byte_count INTEGER,
+                html_hash TEXT,
+                novel_text_byte_count INTEGER,
+                novel_text_hash TEXT,
                 PRIMARY KEY (site_id, normalized_url)
             )
             """)
@@ -946,6 +1069,16 @@ enum CoreDatabaseSchema {
             ("novel_next_url", "TEXT"),
             ("has_novel_text",
              "INTEGER NOT NULL DEFAULT 0"),
+            // Optional records: no default, so a row
+            // from before they were catalogued stays
+            // unrecorded (NULL) until its page is
+            // saved again by a writer that knows them.
+            ("has_archive", "INTEGER"),
+            ("source_url", "TEXT"),
+            ("html_byte_count", "INTEGER"),
+            ("html_hash", "TEXT"),
+            ("novel_text_byte_count", "INTEGER"),
+            ("novel_text_hash", "TEXT"),
         ]
         for (column, definition) in savedPageAdditions
         where !savedPageColumns.contains(column) {
@@ -960,6 +1093,61 @@ enum CoreDatabaseSchema {
             try db.execute(
                 "ALTER TABLE tags ADD COLUMN include_in_all "
                     + "INTEGER NOT NULL DEFAULT 1")
+        }
+        // Same-URL sibling lookup by index instead of
+        // normalising every registered URL on each
+        // search: the normalised key of the registered
+        // URL, beside the URL itself (which is never
+        // rewritten). Existing rows are filled in once,
+        // here; the meta mark records that the fill
+        // happened, so later opens do not rescan, and
+        // rows written afterwards carry their key from
+        // `writeSites` (the one site writer). A
+        // registered URL that is not a URL keeps a NULL
+        // key and has no siblings.
+        let siteColumns = try db.query(
+            "PRAGMA table_info(sites)")
+            .compactMap { $0.count > 1 ? $0[1].string : nil }
+        if !siteColumns.isEmpty {
+            if !siteColumns.contains("normalized_url_key") {
+                try db.execute(
+                    "ALTER TABLE sites ADD COLUMN "
+                        + "normalized_url_key TEXT")
+            }
+            try db.execute(
+                "CREATE INDEX IF NOT EXISTS "
+                    + "sites_normalized_url_key "
+                    + "ON sites(normalized_url_key)")
+            let metaTables = try db.query(
+                "SELECT name FROM sqlite_master "
+                    + "WHERE type = 'table' AND name = 'meta'")
+            let backfilled = !metaTables.isEmpty
+                && (try CoreDatabase.metaValue(
+                    "sites_normalized_url_key_backfilled",
+                    in: db)) == "1"
+            if !backfilled {
+                for row in try db.query(
+                    "SELECT id,url FROM sites "
+                        + "WHERE normalized_url_key IS NULL") {
+                    guard row.count == 2,
+                          let id = row[0].string,
+                          let url = row[1].string,
+                          let key =
+                            normalizedRegisteredURLKey(
+                                for: url)
+                    else { continue }
+                    try db.execute(
+                        "UPDATE sites SET "
+                            + "normalized_url_key = ? "
+                            + "WHERE id = ?",
+                        values: [.text(key), .text(id)])
+                }
+                if !metaTables.isEmpty {
+                    try CoreDatabase.setMeta(
+                        "sites_normalized_url_key_backfilled",
+                        "1", in: db)
+                }
+            }
         }
         let accountSQL = try db.query(
             "SELECT sql FROM sqlite_master WHERE type = 'table' "
@@ -2486,6 +2674,20 @@ extension CoreDatabase {
 
     // MARK: Sites
 
+    /// One site row's payload as a `LinkItem`, with
+    /// the deletion-pending moment taken from its
+    /// column (the payload itself stores it as nil).
+    /// The one decode every site-row reader uses.
+    private static func decodeSiteItem(
+        payload: Data, deletionPendingAt: Date?
+    ) -> LinkItem? {
+        guard var item = try? CoreJSON.decode(
+            LinkItem.self, from: payload)
+        else { return nil }
+        item.deletionPendingAt = deletionPendingAt
+        return item
+    }
+
     static func readLinkData(
         in db: SQLiteConnection
     ) throws -> CoreLinkData {
@@ -2526,10 +2728,11 @@ extension CoreDatabase {
                 + "ORDER BY sort_order")
         for row in rows {
             guard let payload = row.first?.data,
-                  var item = try? CoreJSON.decode(
-                      LinkItem.self, from: payload)
+                  var item = decodeSiteItem(
+                      payload: payload,
+                      deletionPendingAt:
+                          row.count > 1 ? row[1].date : nil)
             else { continue }
-            item.deletionPendingAt = row.count > 1 ? row[1].date : nil
             let names = tagNamesBySiteID[item.id.uuidString] ?? []
             item.tags = names
             item.category = names.first
@@ -2579,7 +2782,8 @@ extension CoreDatabase {
         var existingByID: [String: [CoreDatabaseValue]] = [:]
         for row in try db.query(
             "SELECT id,title,url,sort_order,"
-                + "deletion_pending_at,payload_json FROM sites") {
+                + "deletion_pending_at,payload_json,"
+                + "normalized_url_key FROM sites") {
             guard let id = row.first?.string else { continue }
             existingByID[id] = row
             guard !incomingIDs.contains(id) else { continue }
@@ -2609,6 +2813,14 @@ extension CoreDatabase {
             let pendingAt = stored.deletionPendingAt
             stored.deletionPendingAt = nil
             let payload = CoreJSON.payload(stored)
+            // The sibling-lookup key travels with the
+            // row: every whole save (edit, delete,
+            // import, restore) keeps it in step with
+            // the registered URL, judged by the one
+            // existing normalisation.
+            let normalizedKey = CoreDatabaseSchema
+                .normalizedRegisteredURLKey(
+                    for: item.urlString)
             let existing = existingByID[item.id.uuidString]
             let siteChanged = existing == nil
                 || existing?[1].string != item.title
@@ -2616,25 +2828,30 @@ extension CoreDatabase {
                 || existing?[3].int != Int64(index)
                 || existing?[4] != CoreJSON.date(pendingAt)
                 || existing?[5] != payload
+                || (existing?.count ?? 0) <= 6
+                || existing?[6] != CoreJSON.text(normalizedKey)
             if siteChanged {
                 try db.execute(
                     """
                     INSERT INTO sites(
                         id,title,url,sort_order,
-                        deletion_pending_at,payload_json)
-                    VALUES(?,?,?,?,?,?)
+                        deletion_pending_at,payload_json,
+                        normalized_url_key)
+                    VALUES(?,?,?,?,?,?,?)
                     ON CONFLICT(id) DO UPDATE SET
                         title=excluded.title,
                         url=excluded.url,
                         sort_order=excluded.sort_order,
                         deletion_pending_at=excluded.deletion_pending_at,
-                        payload_json=excluded.payload_json
+                        payload_json=excluded.payload_json,
+                        normalized_url_key=excluded.normalized_url_key
                     """,
                     values: [
                         .text(item.id.uuidString), .text(item.title),
                         .text(item.urlString), .int(Int64(index)),
                         CoreJSON.date(pendingAt),
-                        payload
+                        payload,
+                        CoreJSON.text(normalizedKey)
                     ])
             }
             var desiredLinks: [(tagID: UUID, sortOrder: Int)] = []
@@ -3331,151 +3548,318 @@ extension CoreDatabase {
         return data
     }
 
-    static func writeNovel(
-        _ data: CoreNovelData,
+    /// Writes one registration's novel data: its
+    /// reading position, episode list and
+    /// previous/next chains. Only that site's rows are
+    /// read or written. The episode list and the
+    /// chains are reconciled row by row -- a changed
+    /// row is updated in place, an added row inserted,
+    /// a vanished row deleted -- so appending one
+    /// episode (the prefetch case) writes one row,
+    /// not the whole list again. An empty list /
+    /// chains value means the site holds none, which
+    /// is how an absent dictionary entry is stored;
+    /// a nil progress removes the position row.
+    static func writeNovelSite(
+        key: String,
+        progress: NovelProgress?,
+        episodeList: [String],
+        episodeChains: [[String]],
+        episodeChainStarts: [String],
+        episodeChainEnds: [String],
         in db: SQLiteConnection
     ) throws {
-        var existingProgress: [String: [CoreDatabaseValue]] = [:]
-        for row in try db.query(
-            "SELECT site_id,url,payload_json FROM novel_progress") {
-            guard let key = row.first?.string else { continue }
-            existingProgress[key] = row
-            guard data.progressByItem[key] == nil else { continue }
-            try db.execute(
-                "DELETE FROM novel_progress WHERE site_id = ?",
-                values: [.text(key)])
-        }
-        for (key, progress) in data.progressByItem {
+        if let progress {
             let values: [CoreDatabaseValue] = [
                 .text(key), .text(progress.urlString),
                 CoreJSON.payload(progress)
             ]
-            guard existingProgress[key] != values else { continue }
+            let existing = try db.query(
+                "SELECT site_id,url,payload_json "
+                    + "FROM novel_progress "
+                    + "WHERE site_id = ?",
+                values: [.text(key)]).first
+            if existing != values {
+                try db.execute(
+                    """
+                    INSERT INTO novel_progress(site_id,url,payload_json)
+                    VALUES(?,?,?)
+                    ON CONFLICT(site_id) DO UPDATE SET
+                        url=excluded.url,
+                        payload_json=excluded.payload_json
+                    """,
+                    values: values)
+            }
+        } else {
             try db.execute(
-                """
-                INSERT INTO novel_progress(site_id,url,payload_json)
-                VALUES(?,?,?)
-                ON CONFLICT(site_id) DO UPDATE SET
-                    url=excluded.url,
-                    payload_json=excluded.payload_json
-                """,
-                values: values)
+                "DELETE FROM novel_progress "
+                    + "WHERE site_id = ?",
+                values: [.text(key)])
         }
-        var existingEpisodes: [String: [String]] = [:]
+        // Episode list, row by row on
+        // (site_id, sort_order).
+        var existingEpisodes: [Int64: String] = [:]
         for row in try db.query(
-            "SELECT site_id,url FROM novel_episodes "
-                + "ORDER BY site_id,sort_order") {
+            "SELECT sort_order,url FROM novel_episodes "
+                + "WHERE site_id = ? ORDER BY sort_order",
+            values: [.text(key)]) {
             guard row.count == 2,
-                  let key = row[0].string,
+                  let order = row[0].int,
                   let url = row[1].string else { continue }
-            existingEpisodes[key, default: []].append(url)
+            existingEpisodes[order] = url
         }
-        for key in existingEpisodes.keys
-        where data.episodeListsByItem[key] == nil {
-            try db.execute(
-                "DELETE FROM novel_episodes WHERE site_id = ?",
-                values: [.text(key)])
-        }
-        for (key, urls) in data.episodeListsByItem
-        where existingEpisodes[key] != urls {
-            try db.execute(
-                "DELETE FROM novel_episodes WHERE site_id = ?",
-                values: [.text(key)])
-            for (index, url) in urls.enumerated() {
+        for (index, url) in episodeList.enumerated() {
+            let order = Int64(index)
+            if let existing = existingEpisodes[order] {
+                guard existing != url else { continue }
+                try db.execute(
+                    "UPDATE novel_episodes SET url = ? "
+                        + "WHERE site_id = ? "
+                        + "AND sort_order = ?",
+                    values: [
+                        .text(url), .text(key), .int(order)
+                    ])
+            } else {
                 try db.execute(
                     "INSERT INTO novel_episodes"
-                        + "(site_id,sort_order,url) VALUES(?,?,?)",
+                        + "(site_id,sort_order,url) "
+                        + "VALUES(?,?,?)",
                     values: [
-                        .text(key), .int(Int64(index)), .text(url)
+                        .text(key), .int(order), .text(url)
                     ])
             }
         }
-        // Previous/next chains, diffed per site like the
-        // episode list so an unchanged save writes nothing.
+        for order in existingEpisodes.keys
+        where order < 0
+            || order >= Int64(episodeList.count) {
+            try db.execute(
+                "DELETE FROM novel_episodes "
+                    + "WHERE site_id = ? "
+                    + "AND sort_order = ?",
+                values: [.text(key), .int(order)])
+        }
+        // Previous/next chains, row by row on
+        // (site_id, chain_index, sort_order), with the
+        // start / end flags part of the row. A
+        // database that has not been through the
+        // in-place migration yet has no chains table;
+        // that writes no relations, exactly as the
+        // whole save behaved.
         let chainTables = try db.query(
             "SELECT name FROM sqlite_master "
                 + "WHERE type = 'table' "
                 + "AND name = 'novel_episode_chains'")
-        if !chainTables.isEmpty {
-            typealias ChainRows = (
-                chains: [[String]], starts: [String],
-                ends: [String])
-            var existingChains: [String: ChainRows] = [:]
-            var byIndex: [String: [Int: [String]]] = [:]
-            for row in try db.query(
-                "SELECT site_id,chain_index,url,is_start,is_end "
-                    + "FROM novel_episode_chains "
-                    + "ORDER BY site_id,chain_index,sort_order") {
-                guard row.count == 5,
-                      let key = row[0].string,
-                      let chainIndex = row[1].int,
-                      let url = row[2].string
+        guard !chainTables.isEmpty else { return }
+        typealias ChainRow = (
+            url: String, isStart: Bool, isEnd: Bool)
+        var existingChains: [String: ChainRow] = [:]
+        for row in try db.query(
+            "SELECT chain_index,sort_order,url,"
+                + "is_start,is_end "
+                + "FROM novel_episode_chains "
+                + "WHERE site_id = ? "
+                + "ORDER BY chain_index,sort_order",
+            values: [.text(key)]) {
+            guard row.count == 5,
+                  let chainIndex = row[0].int,
+                  let order = row[1].int,
+                  let url = row[2].string else { continue }
+            existingChains["\(chainIndex)|\(order)"] = (
+                url: url,
+                isStart: row[3].int == 1,
+                isEnd: row[4].int == 1)
+        }
+        let startSet = Set(episodeChainStarts)
+        let endSet = Set(episodeChainEnds)
+        var desiredChains: [String: ChainRow] = [:]
+        var desiredOrder: [(chainIndex: Int64,
+                             order: Int64, key: String)] = []
+        for (chainIndex, chain) in episodeChains
+            .filter({ !$0.isEmpty }).enumerated() {
+            for (index, url) in chain.enumerated() {
+                let rowKey = "\(chainIndex)|\(index)"
+                desiredChains[rowKey] = (
+                    url: url,
+                    isStart: startSet.contains(url),
+                    isEnd: endSet.contains(url))
+                desiredOrder.append((
+                    chainIndex: Int64(chainIndex),
+                    order: Int64(index), key: rowKey))
+            }
+        }
+        for rowKey in existingChains.keys
+        where desiredChains[rowKey] == nil {
+            let parts = rowKey.split(separator: "|")
+            guard parts.count == 2,
+                  let chainIndex = Int64(parts[0]),
+                  let order = Int64(parts[1])
+            else { continue }
+            try db.execute(
+                "DELETE FROM novel_episode_chains "
+                    + "WHERE site_id = ? "
+                    + "AND chain_index = ? "
+                    + "AND sort_order = ?",
+                values: [
+                    .text(key), .int(chainIndex),
+                    .int(order)
+                ])
+        }
+        for desired in desiredOrder {
+            guard let row = desiredChains[desired.key]
+            else { continue }
+            if let existing = existingChains[desired.key] {
+                guard existing.url != row.url
+                    || existing.isStart != row.isStart
+                    || existing.isEnd != row.isEnd
                 else { continue }
-                byIndex[key, default: [:]][
-                    Int(chainIndex), default: []].append(url)
-                var entry = existingChains[key]
-                    ?? (chains: [], starts: [], ends: [])
-                if row[3].int == 1 { entry.starts.append(url) }
-                if row[4].int == 1 { entry.ends.append(url) }
-                existingChains[key] = entry
-            }
-            for (key, indexes) in byIndex {
-                var entry = existingChains[key]
-                    ?? (chains: [], starts: [], ends: [])
-                entry.chains = indexes.keys.sorted()
-                    .compactMap { indexes[$0] }
-                    .filter { !$0.isEmpty }
-                existingChains[key] = entry
-            }
-            let wantedKeys = Set(data.episodeChainsByItem.keys)
-                .union(data.episodeChainStartsByItem.keys)
-                .union(data.episodeChainEndsByItem.keys)
-            for key in existingChains.keys
-            where !wantedKeys.contains(key) {
                 try db.execute(
-                    "DELETE FROM novel_episode_chains "
-                        + "WHERE site_id = ?",
-                    values: [.text(key)])
-            }
-            for key in wantedKeys {
-                let chains = (data.episodeChainsByItem[key] ?? [])
-                    .filter { !$0.isEmpty }
-                let starts = data.episodeChainStartsByItem[key]
-                    ?? []
-                let ends = data.episodeChainEndsByItem[key] ?? []
-                if let existing = existingChains[key],
-                   existing.chains == chains,
-                   Set(existing.starts) == Set(starts),
-                   Set(existing.ends) == Set(ends) {
-                    continue
-                }
+                    "UPDATE novel_episode_chains "
+                        + "SET url = ?, is_start = ?, "
+                        + "is_end = ? WHERE site_id = ? "
+                        + "AND chain_index = ? "
+                        + "AND sort_order = ?",
+                    values: [
+                        .text(row.url),
+                        .int(row.isStart ? 1 : 0),
+                        .int(row.isEnd ? 1 : 0),
+                        .text(key),
+                        .int(desired.chainIndex),
+                        .int(desired.order)
+                    ])
+            } else {
                 try db.execute(
-                    "DELETE FROM novel_episode_chains "
-                        + "WHERE site_id = ?",
-                    values: [.text(key)])
-                let startSet = Set(starts)
-                let endSet = Set(ends)
-                for (chainIndex, chain) in chains.enumerated() {
-                    for (index, url) in chain.enumerated() {
-                        try db.execute(
-                            "INSERT INTO novel_episode_chains"
-                                + "(site_id,chain_index,sort_order,"
-                                + "url,is_start,is_end) "
-                                + "VALUES(?,?,?,?,?,?)",
-                            values: [
-                                .text(key),
-                                .int(Int64(chainIndex)),
-                                .int(Int64(index)),
-                                .text(url),
-                                .int(startSet.contains(url)
-                                    ? 1 : 0),
-                                .int(endSet.contains(url)
-                                    ? 1 : 0)
-                            ])
-                    }
+                    "INSERT INTO novel_episode_chains"
+                        + "(site_id,chain_index,sort_order,"
+                        + "url,is_start,is_end) "
+                        + "VALUES(?,?,?,?,?,?)",
+                    values: [
+                        .text(key),
+                        .int(desired.chainIndex),
+                        .int(desired.order),
+                        .text(row.url),
+                        .int(row.isStart ? 1 : 0),
+                        .int(row.isEnd ? 1 : 0)
+                    ])
+            }
+        }
+    }
+
+    /// Whole novel save, for restore / snapshot
+    /// replacement: every site the data names, plus
+    /// every site still stored that it no longer
+    /// names (whose rows are removed), through the
+    /// same per-site row reconciliation above. No
+    /// second copy of the episode / chain writing.
+    static func writeNovel(
+        _ data: CoreNovelData,
+        in db: SQLiteConnection
+    ) throws {
+        var keys = Set(data.progressByItem.keys)
+            .union(data.episodeListsByItem.keys)
+            .union(data.episodeChainsByItem.keys)
+            .union(data.episodeChainStartsByItem.keys)
+            .union(data.episodeChainEndsByItem.keys)
+        for table in [
+            "novel_progress", "novel_episodes",
+            "novel_episode_chains"
+        ] {
+            let tables = try db.query(
+                "SELECT name FROM sqlite_master "
+                    + "WHERE type = 'table' AND name = ?",
+                values: [.text(table)])
+            guard !tables.isEmpty else { continue }
+            for row in try db.query(
+                "SELECT DISTINCT site_id FROM \(table)") {
+                if let key = row.first?.string {
+                    keys.insert(key)
                 }
             }
         }
+        for key in keys.sorted() {
+            try writeNovelSite(
+                key: key,
+                progress: data.progressByItem[key],
+                episodeList:
+                    data.episodeListsByItem[key] ?? [],
+                episodeChains:
+                    data.episodeChainsByItem[key] ?? [],
+                episodeChainStarts:
+                    data.episodeChainStartsByItem[key]
+                    ?? [],
+                episodeChainEnds:
+                    data.episodeChainEndsByItem[key]
+                    ?? [],
+                in: db)
+        }
+    }
+
+    /// The catalogue columns, in the one order the
+    /// read, the single-row read and the upsert all
+    /// use, so the three can never drift apart when a
+    /// column is added.
+    private static let savedPageColumns = [
+        "site_id", "url", "normalized_url", "file_name",
+        "saved_at", "first_saved_at", "etag",
+        "last_modified", "byte_count",
+        "extracted_byte_count", "novel_title",
+        "novel_chapter_heading", "novel_previous_url",
+        "novel_next_url", "has_novel_text",
+        "has_archive", "source_url", "html_byte_count",
+        "html_hash", "novel_text_byte_count",
+        "novel_text_hash"
+    ]
+
+    private static func savedPageEntry(
+        from row: [CoreDatabaseValue]
+    ) -> SavedPageCatalogEntry? {
+        guard row.count == savedPageColumns.count,
+              let siteText = row[0].string,
+              let siteID = UUID(uuidString: siteText),
+              let url = row[1].string,
+              let normalized = row[2].string,
+              let fileName = row[3].string,
+              let savedAt = row[4].date,
+              let firstSavedAt = row[5].date
+        else { return nil }
+        return SavedPageCatalogEntry(
+            siteID: siteID, urlString: url,
+            normalizedURL: normalized, fileName: fileName,
+            savedAt: savedAt, firstSavedAt: firstSavedAt,
+            etag: row[6].string,
+            lastModified: row[7].string,
+            byteCount: row[8].int ?? 0,
+            extractedByteCount: row[9].int ?? 0,
+            novelTitle: row[10].string,
+            novelChapterHeading: row[11].string,
+            novelPreviousURL: row[12].string,
+            novelNextURL: row[13].string,
+            hasNovelText: row[14].int == 1,
+            // NULL (or a column an older database does
+            // not have yet) is unrecorded, never a
+            // recorded absence.
+            hasArchive: row[15].int.map { $0 == 1 },
+            sourceURLString: row[16].string,
+            htmlByteCount: row[17].int,
+            htmlHash: row[18].string,
+            novelTextByteCount: row[19].int,
+            novelTextHash: row[20].string)
+    }
+
+    /// Column expressions for a catalogue read: a
+    /// column an older database does not have yet
+    /// reads as NULL (unrecorded) instead of failing
+    /// the whole read.
+    private static func savedPageColumnExpressions(
+        in db: SQLiteConnection
+    ) throws -> (expressions: String, hasFirstSavedAt: Bool) {
+        let columns = Set(try db.query(
+            "PRAGMA table_info(saved_pages)")
+            .compactMap { $0.count > 1 ? $0[1].string : nil })
+        let expressions = savedPageColumns.map {
+            columns.contains($0) ? $0 : "NULL"
+        }.joined(separator: ",")
+        return (expressions,
+                columns.contains("first_saved_at"))
     }
 
     static func readSavedPages(
@@ -3491,13 +3875,9 @@ extension CoreDatabase {
             "SELECT name FROM sqlite_master "
                 + "WHERE type = 'table' AND name = 'saved_pages'")
         guard !tables.isEmpty else { return [] }
-        let columns = Set(try db.query(
-            "PRAGMA table_info(saved_pages)")
-            .compactMap { $0.count > 1 ? $0[1].string : nil })
-        func column(_ name: String) -> String {
-            columns.contains(name) ? name : "NULL"
-        }
-        let order = columns.contains("first_saved_at")
+        let (expressions, hasFirstSavedAt) =
+            try savedPageColumnExpressions(in: db)
+        let order = hasFirstSavedAt
             ? "site_id,first_saved_at" : "site_id"
         let siteFilter = siteID == nil
             ? "" : "WHERE site_id = ? "
@@ -3505,45 +3885,11 @@ extension CoreDatabase {
             [.text($0.uuidString)]
         } ?? []
         return try db.query(
-            "SELECT site_id,\(column("url")),"
-                + "\(column("normalized_url")),"
-                + "\(column("file_name")),\(column("saved_at")),"
-                + "\(column("first_saved_at")),\(column("etag")),"
-                + "\(column("last_modified")),"
-                + "\(column("byte_count")),"
-                + "\(column("extracted_byte_count")),"
-                + "\(column("novel_title")),"
-                + "\(column("novel_chapter_heading")),"
-                + "\(column("novel_previous_url")),"
-                + "\(column("novel_next_url")),"
-                + "\(column("has_novel_text")) "
+            "SELECT \(expressions) "
                 + "FROM saved_pages \(siteFilter)"
                 + "ORDER BY \(order)",
             values: siteValues
-        ).compactMap { row in
-            guard row.count == 15,
-                  let siteText = row[0].string,
-                  let siteID = UUID(uuidString: siteText),
-                  let url = row[1].string,
-                  let normalized = row[2].string,
-                  let fileName = row[3].string,
-                  let savedAt = row[4].date,
-                  let firstSavedAt = row[5].date
-            else { return nil }
-            return SavedPageCatalogEntry(
-                siteID: siteID, urlString: url,
-                normalizedURL: normalized, fileName: fileName,
-                savedAt: savedAt, firstSavedAt: firstSavedAt,
-                etag: row[6].string,
-                lastModified: row[7].string,
-                byteCount: row[8].int ?? 0,
-                extractedByteCount: row[9].int ?? 0,
-                novelTitle: row[10].string,
-                novelChapterHeading: row[11].string,
-                novelPreviousURL: row[12].string,
-                novelNextURL: row[13].string,
-                hasNovelText: row[14].int == 1)
-        }
+        ).compactMap { savedPageEntry(from: $0) }
     }
 
     static func writeSavedPages(
@@ -3570,9 +3916,42 @@ extension CoreDatabase {
         _ entry: SavedPageCatalogEntry,
         in db: SQLiteConnection
     ) throws {
+        // An optional record the writer did not carry
+        // (nil = unrecorded) never erases one already
+        // catalogued, the same rule the contents
+        // records merge by: only a writer that knows
+        // the value replaces it. A recorded false /
+        // empty value is a value and does replace.
+        var entry = entry
+        let (expressions, _) =
+            try savedPageColumnExpressions(in: db)
+        let existingRow = try db.query(
+            "SELECT \(expressions) FROM saved_pages "
+                + "WHERE site_id = ? AND normalized_url = ?",
+            values: [
+                .text(entry.siteID.uuidString),
+                .text(entry.normalizedURL)
+            ]).first
+        if let existing = existingRow.flatMap(
+            savedPageEntry(from:)) {
+            entry.hasArchive =
+                entry.hasArchive ?? existing.hasArchive
+            entry.sourceURLString = entry.sourceURLString
+                ?? existing.sourceURLString
+            entry.htmlByteCount = entry.htmlByteCount
+                ?? existing.htmlByteCount
+            entry.htmlHash =
+                entry.htmlHash ?? existing.htmlHash
+            entry.novelTextByteCount =
+                entry.novelTextByteCount
+                ?? existing.novelTextByteCount
+            entry.novelTextHash = entry.novelTextHash
+                ?? existing.novelTextHash
+        }
         let values: [CoreDatabaseValue] = [
             .text(entry.siteID.uuidString),
-            .text(entry.normalizedURL), .text(entry.urlString),
+            .text(entry.urlString),
+            .text(entry.normalizedURL),
             .text(entry.fileName),
             .double(entry.savedAt.timeIntervalSince1970),
             .double(entry.firstSavedAt.timeIntervalSince1970),
@@ -3584,46 +3963,36 @@ extension CoreDatabase {
             CoreJSON.text(entry.novelChapterHeading),
             CoreJSON.text(entry.novelPreviousURL),
             CoreJSON.text(entry.novelNextURL),
-            .int(entry.hasNovelText ? 1 : 0)
+            .int(entry.hasNovelText ? 1 : 0),
+            entry.hasArchive.map {
+                .int($0 ? 1 : 0)
+            } ?? .null,
+            CoreJSON.text(entry.sourceURLString),
+            entry.htmlByteCount.map(CoreDatabaseValue.int)
+                ?? .null,
+            CoreJSON.text(entry.htmlHash),
+            entry.novelTextByteCount.map(
+                CoreDatabaseValue.int) ?? .null,
+            CoreJSON.text(entry.novelTextHash)
         ]
-        let existing = try db.query(
-            "SELECT site_id,normalized_url,url,file_name,saved_at,"
-                + "first_saved_at,etag,last_modified,byte_count,"
-                + "extracted_byte_count,novel_title,"
-                + "novel_chapter_heading,novel_previous_url,"
-                + "novel_next_url,"
-                + "has_novel_text "
-                + "FROM saved_pages "
-                + "WHERE site_id = ? AND normalized_url = ?",
-            values: [values[0], values[1]]).first
-        guard existing != values else { return }
+        guard existingRow != values else { return }
+        let columnList = savedPageColumns
+            .joined(separator: ",")
+        let placeholders = savedPageColumns
+            .map { _ in "?" }.joined(separator: ",")
+        let updates = savedPageColumns.dropFirst(3)
+            .map { "\($0)=excluded.\($0)" }
+            .joined(separator: ",")
+        // The conflict key columns (site_id, url,
+        // normalized_url) are the row's identity; url
+        // is updated with the rest, so it is named
+        // here rather than dropped with the key.
         try db.execute(
-            """
-            INSERT INTO saved_pages(
-                site_id,normalized_url,url,file_name,saved_at,
-                first_saved_at,etag,last_modified,byte_count,
-                extracted_byte_count,novel_title,
-                novel_chapter_heading,novel_previous_url,
-                novel_next_url,has_novel_text)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(site_id,normalized_url) DO UPDATE SET
-                url=excluded.url,
-                file_name=excluded.file_name,
-                saved_at=excluded.saved_at,
-                first_saved_at=excluded.first_saved_at,
-                etag=excluded.etag,
-                last_modified=excluded.last_modified,
-                byte_count=excluded.byte_count,
-                extracted_byte_count=
-                    excluded.extracted_byte_count,
-                novel_title=excluded.novel_title,
-                novel_chapter_heading=
-                    excluded.novel_chapter_heading,
-                novel_previous_url=
-                    excluded.novel_previous_url,
-                novel_next_url=excluded.novel_next_url,
-                has_novel_text=excluded.has_novel_text
-            """,
+            "INSERT INTO saved_pages(\(columnList)) "
+                + "VALUES(\(placeholders)) "
+                + "ON CONFLICT(site_id,normalized_url) "
+                + "DO UPDATE SET url=excluded.url,"
+                + updates,
             values: values)
     }
 
@@ -4010,6 +4379,139 @@ extension CoreDatabase {
         }
     }
 
+    /// Applies check-metadata updates to the named
+    /// site rows only, in one transaction: each named
+    /// row's payload is read, the named fields are
+    /// set, and that row alone is written back. Tag
+    /// relations, display order, title / URL columns
+    /// and every other site are not read or touched,
+    /// so a check result can never clobber a
+    /// concurrent edit, and parallel checks finishing
+    /// together each keep their own result. A row
+    /// that does not exist, or whose payload cannot
+    /// be read, is left alone. Returns the IDs whose
+    /// stored values actually changed, so the caller
+    /// knows whether anything needs redrawing.
+    /// `saveLinkData` remains the whole save for
+    /// editing, deletion, import and restore.
+    @discardableResult
+    static func updateSiteCheckMetadata(
+        _ updates: [UUID: SiteCheckMetadataUpdate]
+    ) -> Set<UUID> {
+        guard !updates.isEmpty, !protected("sites")
+        else { return [] }
+        do {
+            return try transaction {
+                try withDatabase { db in
+                    try applySiteCheckMetadata(
+                        updates,
+                        pageIncreaseOnlyIfNewer: false,
+                        in: db)
+                }
+            }
+        } catch {
+            return []
+        }
+    }
+
+    /// The same update applied to every named site:
+    /// one check result shared by same-URL siblings,
+    /// or one broken / not-broken judgement for a
+    /// whole sweep with per-site values passed
+    /// through the dictionary form above.
+    @discardableResult
+    static func updateSiteCheckMetadata(
+        ids: Set<UUID>,
+        _ update: SiteCheckMetadataUpdate
+    ) -> Set<UUID> {
+        updateSiteCheckMetadata(
+            Dictionary(uniqueKeysWithValues:
+                ids.map { ($0, update) }))
+    }
+
+    /// Stamps the ページ増加日時 on the named
+    /// registrations through the same targeted
+    /// entrance. A stamp never moves backwards: a
+    /// site already stamped at or after `date` keeps
+    /// its stored date. Returns the IDs that moved.
+    @discardableResult
+    static func stampPageIncrease(
+        ids: Set<UUID>, at date: Date
+    ) -> Set<UUID> {
+        guard !ids.isEmpty, !protected("sites")
+        else { return [] }
+        let updates = Dictionary(
+            uniqueKeysWithValues: ids.map {
+                ($0, SiteCheckMetadataUpdate(
+                    lastPageIncreasedAt: .set(date)))
+            })
+        do {
+            return try transaction {
+                try withDatabase { db in
+                    try applySiteCheckMetadata(
+                        updates,
+                        pageIncreaseOnlyIfNewer: true,
+                        in: db)
+                }
+            }
+        } catch {
+            return []
+        }
+    }
+
+    private static func applySiteCheckMetadata(
+        _ updates: [UUID: SiteCheckMetadataUpdate],
+        pageIncreaseOnlyIfNewer: Bool,
+        in db: SQLiteConnection
+    ) throws -> Set<UUID> {
+        var changed: Set<UUID> = []
+        for (id, update) in updates {
+            guard let row = try db.query(
+                "SELECT payload_json,"
+                    + "deletion_pending_at FROM sites "
+                    + "WHERE id = ?",
+                values: [.text(id.uuidString)]).first,
+                  let payload = row.first?.data,
+                  var item = decodeSiteItem(
+                      payload: payload,
+                      deletionPendingAt:
+                          row.count > 1 ? row[1].date : nil)
+            else { continue }
+            let before = item
+            if case .set(let value) = update.lastCheckedAt {
+                item.lastCheckedAt = value
+            }
+            if case .set(let value) = update.isLinkBroken {
+                item.isLinkBroken = value
+            }
+            if case .set(let value) =
+                update.lastPageIncreasedAt {
+                if pageIncreaseOnlyIfNewer {
+                    if let value,
+                       value > (item.lastPageIncreasedAt
+                           ?? .distantPast) {
+                        item.lastPageIncreasedAt = value
+                    }
+                } else {
+                    item.lastPageIncreasedAt = value
+                }
+            }
+            guard item != before else { continue }
+            // The payload stores deletion-pending as
+            // nil; its column is not touched here.
+            item.deletionPendingAt = nil
+            try db.execute(
+                "UPDATE sites SET payload_json = ? "
+                    + "WHERE id = ?",
+                values: [
+                    CoreJSON.payload(item),
+                    .text(id.uuidString)
+                ])
+            changed.insert(id)
+        }
+        return changed
+    }
+
     static func loadTaskData() -> CoreTaskData {
         prepareForUse()
         guard databaseExists,
@@ -4105,6 +4607,81 @@ extension CoreDatabase {
         try? transaction {
             try withDatabase { db in
                 try writeNovel(data, in: db)
+            }
+        }
+    }
+
+    /// Saves one registration's novel data only:
+    /// its reading position, episode list and
+    /// previous/next chains, reconciled row by row
+    /// (`writeNovelSite`). Every other site's rows
+    /// are neither read nor written, so a scroll
+    /// save or one prefetched episode costs that
+    /// site's changed rows, not the whole novel
+    /// store. An empty list / chains value means
+    /// the site holds none; a nil progress removes
+    /// its position. `saveNovelData(_:)` remains the
+    /// whole save for restore and snapshot
+    /// replacement.
+    static func saveNovelData(
+        siteID: UUID,
+        progress: NovelProgress?,
+        episodeList: [String],
+        episodeChains: [[String]],
+        episodeChainStarts: [String],
+        episodeChainEnds: [String]
+    ) {
+        guard !protected("novel") else { return }
+        try? transaction {
+            try withDatabase { db in
+                try writeNovelSite(
+                    key: siteID.uuidString,
+                    progress: progress,
+                    episodeList: episodeList,
+                    episodeChains: episodeChains,
+                    episodeChainStarts: episodeChainStarts,
+                    episodeChainEnds: episodeChainEnds,
+                    in: db)
+            }
+        }
+    }
+
+    /// Saves only the named registrations out of a
+    /// whole in-memory novel store, in one
+    /// transaction: the caller names the sites that
+    /// changed and each is reconciled row by row,
+    /// while unnamed sites are not read or written.
+    /// A named site absent from a dictionary is
+    /// stored as holding none of that part, exactly
+    /// as the whole save stores it.
+    static func saveNovelData(
+        _ data: CoreNovelData, siteIDs: Set<UUID>
+    ) {
+        guard !siteIDs.isEmpty, !protected("novel")
+        else { return }
+        try? transaction {
+            try withDatabase { db in
+                for siteID in siteIDs {
+                    let key = siteID.uuidString
+                    try writeNovelSite(
+                        key: key,
+                        progress: data.progressByItem[key],
+                        episodeList:
+                            data.episodeListsByItem[key]
+                            ?? [],
+                        episodeChains:
+                            data.episodeChainsByItem[key]
+                            ?? [],
+                        episodeChainStarts:
+                            data
+                            .episodeChainStartsByItem[key]
+                            ?? [],
+                        episodeChainEnds:
+                            data
+                            .episodeChainEndsByItem[key]
+                            ?? [],
+                        in: db)
+                }
             }
         }
     }
@@ -4330,13 +4907,114 @@ extension CoreDatabase {
         var result: [LinkItem] = []
         for row in rows {
             guard let payload = row.first?.data,
-                  var item = try? CoreJSON.decode(
-                      LinkItem.self, from: payload)
+                  let item = decodeSiteItem(
+                      payload: payload,
+                      deletionPendingAt:
+                          row.count > 1 ? row[1].date : nil)
             else { continue }
-            item.deletionPendingAt =
-                row.count > 1 ? row[1].date : nil
             result.append(item)
         }
+        return result
+    }
+
+    /// Every registration sharing one normalised
+    /// registered-URL key, deletion-pending included,
+    /// in list order (visible registrations first, in
+    /// their stored order, then deletion-pending
+    /// ones), read through the
+    /// `sites_normalized_url_key` index instead of
+    /// normalising every registered URL.
+    private static func sameURLSiteIDs(
+        key: String, in db: SQLiteConnection
+    ) throws -> [UUID] {
+        try db.query(
+            "SELECT id FROM sites "
+                + "WHERE normalized_url_key = ? "
+                + "ORDER BY deletion_pending_at IS NOT NULL,"
+                + "sort_order",
+            values: [.text(key)]
+        ).compactMap {
+            $0.first?.string.flatMap(UUID.init(uuidString:))
+        }
+    }
+
+    /// Same-URL siblings of one registration,
+    /// itself included: the registrations whose
+    /// registered URL normalises to the same key
+    /// (the existing normalisation, the same
+    /// judgement saved-page sharing uses), found by
+    /// index. A registration whose URL is not a URL
+    /// has no siblings and returns just itself, as
+    /// the in-memory grouping judges it; an unknown
+    /// ID, or no readable database, returns empty.
+    static func sameURLSiteIDs(
+        forSiteID id: UUID
+    ) -> [UUID] {
+        prepareForUse()
+        guard databaseExists,
+              let result = try? withDatabase({ db
+                  -> [UUID] in
+                  guard let row = try db.query(
+                      "SELECT url,normalized_url_key "
+                          + "FROM sites WHERE id = ?",
+                      values: [.text(id.uuidString)]
+                  ).first else { return [] }
+                  // The stored key; computed from the
+                  // URL only for a row that somehow has
+                  // none yet, so the judgement is the
+                  // same either way.
+                  let key = (row.count > 1
+                      ? row[1].string : nil)
+                      ?? row.first?.string.flatMap {
+                          CoreDatabaseSchema
+                              .normalizedRegisteredURLKey(
+                                  for: $0)
+                      }
+                  guard let key else { return [id] }
+                  let siblings = try sameURLSiteIDs(
+                      key: key, in: db)
+                  return siblings.isEmpty ? [id] : siblings
+              })
+        else { return [] }
+        return result
+    }
+
+    /// Same-URL siblings of a registered URL that
+    /// may not be registered yet, by index. Empty
+    /// when the string is not a URL, nothing shares
+    /// its key, or there is no readable database.
+    static func sameURLSiteIDs(
+        forRegisteredURL urlString: String
+    ) -> [UUID] {
+        guard let key = CoreDatabaseSchema
+            .normalizedRegisteredURLKey(for: urlString)
+        else { return [] }
+        prepareForUse()
+        guard databaseExists,
+              let result = try? withDatabase({ db in
+                  try sameURLSiteIDs(key: key, in: db)
+              })
+        else { return [] }
+        return result
+    }
+
+    /// Same-URL siblings for already-normalised
+    /// registered-URL keys, by index.
+    static func sameURLSiteIDs(
+        forNormalizedKeys keys: Set<String>
+    ) -> Set<UUID> {
+        guard !keys.isEmpty else { return [] }
+        prepareForUse()
+        guard databaseExists,
+              let result = try? withDatabase({ db in
+                  var ids: Set<UUID> = []
+                  for key in keys {
+                      ids.formUnion(try sameURLSiteIDs(
+                          key: key, in: db))
+                  }
+                  return ids
+              })
+        else { return [] }
         return result
     }
 

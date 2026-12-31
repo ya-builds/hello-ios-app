@@ -2172,30 +2172,130 @@ final class LinkStore: ObservableObject {
         items[index].lastOpenedAt = Date()
     }
 
-    func markChecked(_ id: UUID, at date: Date) {
-        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
-        // One assignment, so one publish and one save.
-        var updated = items[index]
-        updated.lastCheckedAt = date
-        updated.isLinkBroken = false
-        items[index] = updated
+    /// Updates only the named registrations in memory,
+    /// without the whole-link-data save every other
+    /// mutation funnels into: check metadata (last
+    /// checked, link-broken mark, page-increase stamp)
+    /// changes site by site while an update runs, and
+    /// rewriting every site and tag for each one is the
+    /// cost this avoids. The caller persists exactly
+    /// the rows this returns as changed, through the
+    /// targeted `CoreDatabase` entrance for that stamp,
+    /// or -- for the page-increase stamp, whose poster
+    /// already wrote the database -- not at all.
+    /// `mutate` returns whether it changed the row;
+    /// a list with no changed row is not assigned, so
+    /// nothing republishes for an unchanged stamp.
+    @discardableResult
+    private func updateCheckMetadataRows(
+        ids: Set<UUID>,
+        includeDeletionPending: Bool,
+        mutate: (inout LinkItem) -> Bool
+    ) -> Set<UUID> {
+        guard !ids.isEmpty else { return [] }
+        var changedIDs: Set<UUID> = []
+        saveSuppressionCount += 1
+        defer { saveSuppressionCount -= 1 }
+        var updatedItems = items
+        var itemsChanged = false
+        for index in updatedItems.indices
+        where ids.contains(updatedItems[index].id) {
+            if mutate(&updatedItems[index]) {
+                itemsChanged = true
+                changedIDs.insert(updatedItems[index].id)
+            }
+        }
+        if itemsChanged { items = updatedItems }
+        if includeDeletionPending {
+            var updatedPending = deletionPendingItems
+            var pendingChanged = false
+            for index in updatedPending.indices
+            where ids.contains(updatedPending[index].id) {
+                if mutate(&updatedPending[index]) {
+                    pendingChanged = true
+                    changedIDs.insert(
+                        updatedPending[index].id)
+                }
+            }
+            if pendingChanged {
+                deletionPendingItems = updatedPending
+            }
+        }
+        return changedIDs
     }
 
-    /// Applies a whole link-status sweep at once: one
-    /// assignment (and one save) instead of one per site,
-    /// so the list and any open settings sheet redraw once
-    /// at the end rather than flickering per result.
-    func applyLinkBrokenResults(_ results: [UUID: Bool]) {
-        var updated = items
-        var changed = false
-        for index in updated.indices {
-            guard let broken = results[updated[index].id],
-                  (updated[index].isLinkBroken == true) != broken
-            else { continue }
-            updated[index].isLinkBroken = broken
-            changed = true
+    /// Stamps one site as checked (and not link-broken)
+    /// in memory and, through the targeted database
+    /// entrance, in storage. Only that site's row is
+    /// written; the whole link data is not saved. A
+    /// deletion-pending site is left alone, as before.
+    func markChecked(_ id: UUID, at date: Date) {
+        let changed = updateCheckMetadataRows(
+            ids: [id], includeDeletionPending: false
+        ) { row in
+            guard row.lastCheckedAt != date
+                    || row.isLinkBroken != false
+            else { return false }
+            row.lastCheckedAt = date
+            row.isLinkBroken = false
+            return true
         }
-        if changed { items = updated }
+        guard changed.contains(id),
+              CoreDatabase.databaseExists else { return }
+        CoreDatabase.updateSiteCheckMetadata([
+            id: SiteCheckMetadataUpdate(
+                lastCheckedAt: .set(date),
+                isLinkBroken: .set(false))
+        ])
+    }
+
+    /// Applies a link-status sweep at once: one
+    /// in-memory assignment instead of one per site,
+    /// so the list and any open settings sheet redraw
+    /// once at the end rather than flickering per
+    /// result, and only the changed sites' rows are
+    /// written to storage, never the whole link data.
+    func applyLinkBrokenResults(_ results: [UUID: Bool]) {
+        var changedResults: [UUID: Bool] = [:]
+        updateCheckMetadataRows(
+            ids: Set(results.keys),
+            includeDeletionPending: false
+        ) { row in
+            guard let broken = results[row.id],
+                  (row.isLinkBroken == true) != broken
+            else { return false }
+            row.isLinkBroken = broken
+            changedResults[row.id] = broken
+            return true
+        }
+        guard !changedResults.isEmpty,
+              CoreDatabase.databaseExists else { return }
+        CoreDatabase.updateSiteCheckMetadata(
+            changedResults.mapValues {
+                SiteCheckMetadataUpdate(
+                    isLinkBroken: .set($0))
+            })
+    }
+
+    /// Reflects a page-increase stamp the poster has
+    /// already written to the database (the novel
+    /// store, when saved pages grew): only the named
+    /// registrations move in memory, deletion-pending
+    /// ones included so same-URL siblings stay in
+    /// step, and nothing is saved from here. A stamp
+    /// never moves backwards. Rows held still by a
+    /// running update keep their held sort keys; only
+    /// the recorded date on the live row changes.
+    func applyPageIncreasedAt(ids: Set<UUID>, at date: Date) {
+        updateCheckMetadataRows(
+            ids: ids, includeDeletionPending: true
+        ) { row in
+            guard date > (row.lastPageIncreasedAt
+                            ?? .distantPast)
+            else { return false }
+            row.lastPageIncreasedAt = date
+            return true
+        }
     }
 
     func setCheckTiming(_ id: UUID, timing: String?) {
@@ -4339,20 +4439,35 @@ struct CardFramesPreferenceKey: PreferenceKey {
     }
 }
 
+/// Frames of the visible list/card rows, held in a
+/// plain reference-type box: writing new frames here
+/// must not redraw the list (they change on every
+/// scroll), and nothing renders from them. The one
+/// reader is the character tap area, which reads the
+/// box at the moment of the touch.
+final class CardFrameStore {
+    var frames: [CGRect] = []
+}
+
 /// Character tap area that lets taps through to a list/card row
 /// underneath: it only receives the tap where no card is present,
 /// so card operations always win over the character speech bubble.
 struct CharacterTapArea: UIViewRepresentable {
-    var cardFrames: [CGRect]
+    var cardFrameStore: CardFrameStore
     var onTap: () -> Void
 
     final class TapView: UIView {
-        var cardFrames: [CGRect] = []
+        var cardFrameStore: CardFrameStore?
         var onTap: (() -> Void)?
 
         override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
             let globalPoint = convert(point, to: nil)
-            if cardFrames.contains(where: { $0.contains(globalPoint) }) {
+            // Read at the touch moment, from the box
+            // the row frames are reported into, so the
+            // judgement uses the frames as they are
+            // now rather than as of the last redraw.
+            if cardFrameStore?.frames.contains(
+                where: { $0.contains(globalPoint) }) == true {
                 return nil
             }
             return super.hitTest(point, with: event)
@@ -4369,7 +4484,7 @@ struct CharacterTapArea: UIViewRepresentable {
     }
 
     func updateUIView(_ view: TapView, context: Context) {
-        view.cardFrames = cardFrames
+        view.cardFrameStore = cardFrameStore
         view.onTap = onTap
     }
 }
@@ -4399,6 +4514,33 @@ struct ContentView: View {
     @State private var refreshRebuildLiveActivities = false
     @State private var refreshCompletions: [() -> Void] = []
     @State private var watchPublishScheduled = false
+    /// Where a surface rebuild (notifications, widget,
+    /// Watch, Live Activities, badge) came from. A
+    /// rebuild the site update itself asks for is held
+    /// while any site update is still running and runs
+    /// once when they have all ended, instead of once
+    /// per site or per saved page. The user's own
+    /// operation (complete, start, delete, a settings
+    /// change), a foreground return and startup run at
+    /// once and resolve whatever was held, so the
+    /// surfaces never lag behind something the user
+    /// just did. Entrances that are neither must say
+    /// so explicitly; the default is immediate, which
+    /// is what every user and foreground entrance has
+    /// always done.
+    private enum SurfaceRebuildOrigin {
+        case immediate
+        case deferrableDuringSiteUpdate
+    }
+    /// Held rebuilds, by kind. A held full rebuild
+    /// (`refreshNotifications`) publishes the widget
+    /// and Watch snapshots itself, so it subsumes a
+    /// held widget / Watch publish; the badge is the
+    /// one part it does not cover.
+    @State private var deferredSurfaceRebuild = false
+    @State private var deferredWidgetPublish = false
+    @State private var deferredWatchPublish = false
+    @State private var deferredBadgeUpdate = false
     /// Completions waiting for the notification rebuild;
     /// kept across a superseding refresh so none is lost
     /// when the previous rebuild is cancelled.
@@ -4766,7 +4908,10 @@ struct ContentView: View {
     @State private var characterSpeechToken = UUID()
     /// Frames of the visible list/card rows, so the character tap
     /// area can let taps through where a card is underneath.
-    @State private var cardFrames: [CGRect] = []
+    /// A reference-type box in `@State`: the box itself
+    /// never changes, so reporting new frames into it
+    /// redraws nothing.
+    @State private var cardFrameStore = CardFrameStore()
     @State private var savedPageDeleteItem: LinkItem?
     @State private var stopCheckItem: LinkItem?
     @State private var checkBatchItems: [LinkItem] = []
@@ -4793,6 +4938,29 @@ struct ContentView: View {
     @State private var individualExpectedEpisodes: [UUID: Int] = [:]
     @State private var individualEpisodeDone: [UUID: Int] = [:]
     @State private var stoppedCheckIDs: Set<UUID> = []
+    /// Sort keys held still while a site's own update
+    /// (its check and prefetch) is running, so saving
+    /// one page at a time updates the row's numbers
+    /// in place instead of moving the row on every
+    /// page. The key is released when that site's
+    /// update ends — finished, failed or stopped —
+    /// and only then does the row take its new place.
+    /// Same-URL registrations share the saved pages
+    /// and the page-increase stamp, so they are held
+    /// together; the owner ledger keeps one update's
+    /// end from releasing a registration another
+    /// running update still holds.
+    private struct FrozenSiteSortKey {
+        var lastPageIncreasedAt: Date?
+        var lastCheckedAt: Date?
+    }
+    @State private var frozenSiteSortKeys:
+        [UUID: FrozenSiteSortKey] = [:]
+    /// Updating site -> registrations it holds.
+    @State private var frozenSiteSortOwners:
+        [UUID: [UUID]] = [:]
+    @State private var frozenSiteSortOwnerCounts:
+        [UUID: Int] = [:]
     @State private var showingTodayRemainingOnly = false
     @State private var showingPomodoro = false
     @State private var showingTimeouts = false
@@ -4875,6 +5043,117 @@ struct ContentView: View {
                 || store.isShownInAll(tags: tags))
     }
 
+    /// Holds the sort keys of a site (and its
+    /// same-URL registrations) at the values they
+    /// have when its update starts. Holding a site
+    /// already held keeps the first values: a batch
+    /// holds every target up front, and the per-site
+    /// start that follows must not recapture a key
+    /// an earlier page already moved.
+    private func freezeSiteSortOrder(for item: LinkItem) {
+        guard frozenSiteSortOwners[item.id] == nil
+        else { return }
+        let group = SameURLSiteGroup.registrations(
+            of: item, in: store.allRegistrations)
+        var heldIDs: [UUID] = []
+        for registration in group
+        where !heldIDs.contains(registration.id) {
+            heldIDs.append(registration.id)
+            frozenSiteSortOwnerCounts[registration.id,
+                default: 0] += 1
+            if frozenSiteSortKeys[registration.id]
+                == nil {
+                // The live registration carries the
+                // newest key; the passed item can be
+                // the copy a queue was built from.
+                let live = store.allRegistrations.first {
+                    $0.id == registration.id
+                } ?? registration
+                frozenSiteSortKeys[registration.id] =
+                    FrozenSiteSortKey(
+                        lastPageIncreasedAt:
+                            live.lastPageIncreasedAt,
+                        lastCheckedAt: live.lastCheckedAt)
+            }
+        }
+        frozenSiteSortOwners[item.id] = heldIDs
+    }
+
+    /// Releases one updating site's hold. The row
+    /// then sorts by its recorded dates again, so
+    /// it moves once, when its own loading ends.
+    private func releaseSiteSortOrder(ownerID: UUID) {
+        guard let heldIDs =
+            frozenSiteSortOwners.removeValue(
+                forKey: ownerID)
+        else { return }
+        for id in heldIDs {
+            let remaining =
+                (frozenSiteSortOwnerCounts[id] ?? 1) - 1
+            if remaining > 0 {
+                frozenSiteSortOwnerCounts[id] = remaining
+            } else {
+                frozenSiteSortOwnerCounts[id] = nil
+                frozenSiteSortKeys[id] = nil
+            }
+        }
+    }
+
+    /// Drops holds whose update is no longer
+    /// running, for the paths that can end without
+    /// the checking removal being seen here (the
+    /// app was away, the screen was left). A batch
+    /// target waiting for its prefetch phase is
+    /// still in `checkAllIDs`, and an individual
+    /// update in `pendingIndividualCheckIDs`, so
+    /// neither is dropped early.
+    private func pruneSiteSortOrderFreeze() {
+        let active = checkAllIDs
+            .union(pendingIndividualCheckIDs)
+            .union(browserSession.checkingIDs)
+        for ownerID in Array(frozenSiteSortOwners.keys)
+        where !active.contains(ownerID) {
+            releaseSiteSortOrder(ownerID: ownerID)
+        }
+    }
+
+    /// The one site ordering for every display form
+    /// (list, simple list, cards and the schedule
+    /// list alike): the shared `sortedForList`
+    /// judgement, with a running update's held keys
+    /// standing in for its recorded dates. Only the
+    /// copies handed to the judgement carry the held
+    /// dates; the rows themselves are the live
+    /// registrations, so their numbers keep moving
+    /// in place while the order stands still.
+    private func sortedSitesForDisplay(
+        _ pool: [LinkItem], mode: String
+    ) -> [LinkItem] {
+        guard !frozenSiteSortKeys.isEmpty,
+              mode == "nearUpdated"
+                || mode == "oldestChecked"
+        else {
+            return LinkItem.sortedForList(
+                pool, mode: mode)
+        }
+        let sortCopies = pool.map { item in
+            guard let held =
+                frozenSiteSortKeys[item.id]
+            else { return item }
+            var copy = item
+            copy.lastPageIncreasedAt =
+                held.lastPageIncreasedAt
+            copy.lastCheckedAt = held.lastCheckedAt
+            return copy
+        }
+        let liveByID = Dictionary(
+            pool.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first })
+        return LinkItem.sortedForList(
+            sortCopies, mode: mode
+        ).compactMap { liveByID[$0.id] }
+    }
+
     /// `todayTargetIDs` is an autoclosure so the badge
     /// targets are only gathered when 今日の残りだけ is on,
     /// as before; the list snapshot passes the targets it
@@ -4892,7 +5171,7 @@ struct ContentView: View {
              item.urlString.localizedCaseInsensitiveContains(query) ||
              item.tagNames.contains { $0.localizedCaseInsensitiveContains(query) })
         }
-        let sorted = LinkItem.sortedForList(
+        let sorted = sortedSitesForDisplay(
             filtered, mode: sortModeRaw)
         if showingTodayRemainingOnly {
             let targetIDs = todayTargetIDs()
@@ -5183,7 +5462,7 @@ struct ContentView: View {
             // that mixing in page-increase order, as in
             // the other forms.
             items: sortModeRaw == "nearUpdated"
-                ? LinkItem.sortedForList(
+                ? sortedSitesForDisplay(
                     scheduleSites, mode: sortModeRaw)
                 : scheduleSites,
             taskCards: allCards.filter {
@@ -5531,7 +5810,11 @@ struct ContentView: View {
                 mainOverlays(snapshot)
             }
             .onPreferenceChange(CardFramesPreferenceKey.self) { frames in
-                if frames != cardFrames { cardFrames = frames }
+                // Into the non-redrawing box, never
+                // into view state: frames change on
+                // every scroll and nothing renders
+                // from them.
+                cardFrameStore.frames = frames
             }
             .safeAreaInset(edge: .bottom) {
                 // The update result, completion toast and undo
@@ -5613,7 +5896,8 @@ struct ContentView: View {
                 if !appLockGate.isLocked {
                     cleanDeliveredIndividualNotifications()
                 }
-                refreshNotifications(firstLaunch: true)
+                // Startup resolves any held rebuild.
+                refreshNotifications(firstLaunch: true, origin: .immediate)
             if !didRestoreStartup {
                 didRestoreStartup = true
                 if startupModeRaw == "list" {
@@ -5668,12 +5952,32 @@ struct ContentView: View {
                     publishWatchSnapshot()
                 }
             }
-            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.notificationsChanged"))) { _ in
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.notificationsChanged"))) { notification in
+                // A page-increase stamp alone (saved
+                // pages grew; the poster already wrote
+                // the database) reflects onto the named
+                // rows only: no store reload, no record
+                // rewrite, and the surface rebuild is
+                // the update's own, held while an update
+                // runs and run once at its end.
+                if handlePageIncreasedNotification(
+                    notification) {
+                    return
+                }
                 // Another entrance changed the database (a
                 // notification action, cleanup, ...). Reload
                 // every live store from it before anything
                 // here saves, so a stale in-memory copy cannot
-                // write deleted data back.
+                // write deleted data back. The reload itself
+                // is immediate even while a site update
+                // runs -- a stale copy must not save over
+                // the change -- but the surface rebuild
+                // behind it is held until every update has
+                // ended: this entrance carries no origin,
+                // and a background update posting per site
+                // must not rebuild per site. The badge
+                // and today's record stay immediate, as
+                // they were.
                 notificationStore.reloadFromDefaults()
                 store.reloadFromDefaults()
                 taskStore.reloadFromDefaults()
@@ -5681,7 +5985,22 @@ struct ContentView: View {
                 reminderStore.reloadFromDefaults()
                 updateBadge()
                 saveTodayRecord()
-                refreshNotifications()
+                refreshNotifications(
+                    origin: .deferrableDuringSiteUpdate)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.sitePageIncreased"))) { notification in
+                _ = handlePageIncreasedNotification(
+                    notification)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.pageIncreased"))) { notification in
+                // The dedicated page-increase notice:
+                // target registrations and the stamp
+                // date only, same handling as the
+                // page-increase-only form of the generic
+                // notice above. A notice that does not
+                // carry both is not guessed at.
+                _ = handlePageIncreasedNotification(
+                    notification)
             }
             .task {
                 // One minute-aligned loop for the life of this
@@ -5725,6 +6044,7 @@ struct ContentView: View {
                         PomodoroStore.perform(action: "end")
                     }
                     refreshListNow()
+                    pruneSiteSortOrderFreeze()
                     lastLogicalDay = DayBoundary.logicalDay(for: Date())
                     updateBadge()
                     saveTodayRecord()
@@ -5743,23 +6063,35 @@ struct ContentView: View {
                     checkHealthSteps()
                     activateInitialHealthStepsIfNeeded()
                     checkWeatherTasks()
+                    // A foreground return resolves any
+                    // rebuild held while an update ran,
+                    // even if that update is still
+                    // running: this run is immediate and
+                    // carries the held part with it.
                     refreshNotifications(
-                        reassertPriorityOnForeground: true)
+                        reassertPriorityOnForeground: true,
+                        origin: .immediate)
                     Task { await prefetchOnWiFi() }
                     processSavedPagePendingOnConnectivity()
                 }
             }
             .onChange(of: store.items) { oldItems, newItems in
-                // Update checks stamp lastCheckedAt (and the
-                // link sweep stamps isLinkBroken, the browser
-                // pageZoom) site by site. None of those move
-                // points, records, badge or notifications,
-                // and the batch already re-notifies once at
-                // the end, so metadata-only changes skip the
-                // whole side-effect chain instead of
-                // rebuilding notifications per site (which
-                // also redrew open settings sheets).
-                guard !Self.isCheckMetadataOnlyChange(
+                // Update checks stamp lastCheckedAt (the
+                // link sweep stamps isLinkBroken, a saved
+                // page growing stamps lastPageIncreasedAt,
+                // the browser pageZoom) site by site. None
+                // of those move points, records, badge or
+                // notifications by themselves, and the
+                // update already re-syncs the surfaces
+                // once at its end, so metadata-only
+                // changes skip the whole side-effect chain
+                // instead of rebuilding notifications per
+                // site (which also redrew open settings
+                // sheets). Anything else in the change --
+                // the user's complete, start, delete or
+                // edit -- runs the chain at once, held
+                // rebuild included.
+                guard !Self.isUpdateMetadataOnlyChange(
                     from: oldItems, to: newItems)
                 else { return }
                 publishShareSiteCatalog()
@@ -7074,7 +7406,25 @@ struct ContentView: View {
         return note
     }
 
-    private func publishWatchSnapshot() {
+    private func publishWatchSnapshot(
+        origin: SurfaceRebuildOrigin = .immediate
+    ) {
+        if origin == .deferrableDuringSiteUpdate,
+           isSiteUpdateRunning {
+            deferredWatchPublish = true
+            return
+        }
+        // An immediate publish also resolves anything
+        // held: the held rebuild runs now, once, from
+        // current state, instead of at the update's end.
+        let hadDeferred = deferredSurfaceRebuild
+            || deferredWidgetPublish || deferredBadgeUpdate
+        deferredWatchPublish = false
+        performPublishWatchSnapshot()
+        if hadDeferred { flushDeferredSurfaceRebuilds() }
+    }
+
+    private func performPublishWatchSnapshot() {
         guard !StartupGuard.blocksDerivedRebuild else { return }
         loadDayRecords()
         WatchSyncManager.shared.publish(watchSnapshot)
@@ -7469,7 +7819,24 @@ struct ContentView: View {
             lockEnabled: appLockEnabled)
     }
 
-    private func publishWidgetSnapshot() {
+    private func publishWidgetSnapshot(
+        origin: SurfaceRebuildOrigin = .immediate
+    ) {
+        if origin == .deferrableDuringSiteUpdate,
+           isSiteUpdateRunning {
+            deferredWidgetPublish = true
+            return
+        }
+        // As with the Watch publish: an immediate
+        // publish resolves anything held, now.
+        let hadDeferred = deferredSurfaceRebuild
+            || deferredWatchPublish || deferredBadgeUpdate
+        deferredWidgetPublish = false
+        performPublishWidgetSnapshot()
+        if hadDeferred { flushDeferredSurfaceRebuilds() }
+    }
+
+    private func performPublishWidgetSnapshot() {
         guard !StartupGuard.blocksDerivedRebuild else { return }
         loadDayRecords()
         // Mirror the surface photos into the App Group first, so a
@@ -8138,6 +8505,49 @@ struct ContentView: View {
         }
     }
 
+    /// Runs whatever surface rebuild was held while a
+    /// site update ran, once, from current state. The
+    /// held full rebuild subsumes held widget / Watch
+    /// publishes; the badge, which it does not cover,
+    /// runs alongside it. Flags and completions held
+    /// with the rebuild ride the merged refresh state,
+    /// so nothing asked for while held is dropped.
+    private func flushDeferredSurfaceRebuilds() {
+        guard deferredSurfaceRebuild
+                || deferredWidgetPublish
+                || deferredWatchPublish
+                || deferredBadgeUpdate
+        else { return }
+        let rebuild = deferredSurfaceRebuild
+        let widget = deferredWidgetPublish
+        let watch = deferredWatchPublish
+        let badge = deferredBadgeUpdate
+        deferredSurfaceRebuild = false
+        deferredWidgetPublish = false
+        deferredWatchPublish = false
+        deferredBadgeUpdate = false
+        if badge { updateBadge() }
+        if rebuild {
+            refreshNotifications(origin: .immediate)
+        } else {
+            if widget { performPublishWidgetSnapshot() }
+            if watch { performPublishWatchSnapshot() }
+        }
+    }
+
+    /// The resolution point every way a site update can
+    /// end funnels through -- the batch finishing, an
+    /// individual update finishing, stopping one or
+    /// all, the overall deadline dropping what is
+    /// left: once no site update is running, a held
+    /// rebuild runs. While another update is still
+    /// running it stays held, so several updates
+    /// ending one by one rebuild once, at the last.
+    private func flushDeferredSurfaceRebuildsIfSiteUpdateFinished() {
+        guard !isSiteUpdateRunning else { return }
+        flushDeferredSurfaceRebuilds()
+    }
+
     /// Entry point for the whole update set (Watch and
     /// widget snapshots, Live Activities, notification
     /// rebuild). Several entrances fire for one operation
@@ -8146,7 +8556,14 @@ struct ContentView: View {
     /// run-loop pass, so the synchronous half does not run
     /// two or three times behind one tap. Permission
     /// requests and completions are merged, never dropped.
-    private func refreshNotifications(requestPermission: Bool = false, firstLaunch: Bool = false, reassertPriorityOnForeground: Bool = false, rebuildLiveActivities: Bool = false, completion: (() -> Void)? = nil) {
+    /// A deferrable call (the site update's own) while
+    /// a site update is running is held instead: its
+    /// flags and completion merge as usual, and the
+    /// rebuild runs once when every update has ended.
+    /// An immediate call (the user's operation, a
+    /// foreground return, startup) runs now and
+    /// resolves anything held, badge included.
+    private func refreshNotifications(requestPermission: Bool = false, firstLaunch: Bool = false, reassertPriorityOnForeground: Bool = false, rebuildLiveActivities: Bool = false, origin: SurfaceRebuildOrigin = .immediate, completion: (() -> Void)? = nil) {
         refreshRequestPermission =
             refreshRequestPermission || requestPermission
         refreshFirstLaunch = refreshFirstLaunch || firstLaunch
@@ -8158,6 +8575,21 @@ struct ContentView: View {
             || rebuildLiveActivities
         if let completion {
             refreshCompletions.append(completion)
+        }
+        if origin == .deferrableDuringSiteUpdate,
+           isSiteUpdateRunning {
+            deferredSurfaceRebuild = true
+            return
+        }
+        // This run publishes the widget and Watch
+        // snapshots itself, so held publishes are
+        // resolved by it; a held badge runs with it.
+        deferredSurfaceRebuild = false
+        deferredWidgetPublish = false
+        deferredWatchPublish = false
+        if deferredBadgeUpdate {
+            deferredBadgeUpdate = false
+            updateBadge()
         }
         guard !refreshScheduled else { return }
         refreshScheduled = true
@@ -8174,6 +8606,16 @@ struct ContentView: View {
             refreshReassertPriority = false
             refreshRebuildLiveActivities = false
             refreshCompletions = []
+            // This run builds its snapshots and context
+            // from current state, so a rebuild held
+            // after it was scheduled is already in it:
+            // resolve the held part here rather than
+            // rebuilding again at the update's end. A
+            // held badge is not part of this run and
+            // stays held for its own resolution.
+            deferredSurfaceRebuild = false
+            deferredWidgetPublish = false
+            deferredWatchPublish = false
             performRefreshNotifications(
                 requestPermission: requestPermission,
                 firstLaunch: firstLaunch,
@@ -8202,8 +8644,11 @@ struct ContentView: View {
         // Activity summaries and the notification context
         // below, instead of one per consumer.
         let cards = taskStore.visibleCards()
-        publishWatchSnapshot()
-        publishWidgetSnapshot()
+        // The rebuild itself, already past the gate:
+        // publish directly, never re-enter the holding
+        // judgement from inside the run it released.
+        performPublishWatchSnapshot()
+        performPublishWidgetSnapshot()
         // Reconcile Live Activities with the current started entries
         // and Pomodoro state. This runs on launch, foreground return,
         // start/complete/pause/skip and widget/Watch action applying;
@@ -11002,9 +11447,22 @@ struct ContentView: View {
         }
     }
 
+    /// Reports a row's frame for the character tap
+    /// judgement, attached only while the character
+    /// is shown -- the same `showsCharacterBackground`
+    /// judgement that puts the tap overlay on screen,
+    /// so the two can never disagree. With the
+    /// character hidden no row reports a frame, the
+    /// preference falls back to empty, and the tap
+    /// area is not on screen to read it anyway.
+    @ViewBuilder
     private var cardFrameReporter: some View {
-        GeometryReader { proxy in
-            Color.clear.preference(key: CardFramesPreferenceKey.self, value: [proxy.frame(in: .global)])
+        if showsCharacterBackground {
+            GeometryReader { proxy in
+                Color.clear.preference(key: CardFramesPreferenceKey.self, value: [proxy.frame(in: .global)])
+            }
+        } else {
+            Color.clear
         }
     }
 
@@ -11022,7 +11480,7 @@ struct ContentView: View {
                     }
                     // Cards underneath win: this area only receives
                     // taps where no list/card row is present.
-                    CharacterTapArea(cardFrames: cardFrames) { showCharacterSpeech() }
+                    CharacterTapArea(cardFrameStore: cardFrameStore) { showCharacterSpeech() }
                         .frame(width: 170, height: 190)
                         .accessibilityElement()
                         .accessibilityLabel("キャラクター")
@@ -12678,20 +13136,107 @@ struct ContentView: View {
         applyHealthStepsEnabled(true)
     }
 
+    /// Reflects a page-increase notice onto the named
+    /// rows only. The notice carries the target
+    /// registrations and the stamp date and nothing
+    /// else, in either of its two forms:
+    ///
+    /// - `pocketLink.pageIncreased`, or
+    /// - `pocketLink.notificationsChanged` with
+    ///   `userInfo["changeKind"] == "pageIncreasedOnly"`,
+    ///
+    /// both with `userInfo["siteIDs"]` as `[String]`
+    /// of UUID strings (same-URL siblings included)
+    /// and `userInfo["pageIncreasedAt"]` as the
+    /// `Date` already written to the database. The
+    /// poster writes storage; this side only moves
+    /// the in-memory rows, so no store reloads, no
+    /// whole save runs, and a running update's held
+    /// sort keys keep the rows in place. The surface
+    /// rebuild behind it is the update's own: held
+    /// while an update runs, once at its end.
+    ///
+    /// Returns whether the notice was that form and
+    /// was handled. Anything else -- no kind, a
+    /// missing or unreadable target or date, a target
+    /// this screen does not hold -- returns false and
+    /// the caller takes the full reload path, so a
+    /// change this screen cannot place is never
+    /// silently dropped.
+    private func handlePageIncreasedNotification(
+        _ notification: Notification
+    ) -> Bool {
+        let isDedicated = notification.name
+            == Notification.Name("pocketLink.pageIncreased")
+            || notification.name == Notification.Name(
+                "pocketLink.sitePageIncreased")
+        guard let userInfo = notification.userInfo,
+              isDedicated
+                || userInfo["changeKind"] as? String
+                    == "pageIncreasedOnly",
+              let date = (userInfo["pageIncreasedAt"]
+                as? Date)
+                ?? (userInfo["lastPageIncreasedAt"]
+                    as? Date)
+        else { return false }
+        let ids: Set<UUID>
+        if let strings = userInfo["siteIDs"] as? [String] {
+            ids = Set(strings.compactMap(UUID.init(uuidString:)))
+            guard ids.count == strings.count else {
+                return false
+            }
+        } else if let uuids = userInfo["siteIDs"] as? [UUID] {
+            ids = Set(uuids)
+        } else {
+            return false
+        }
+        guard !ids.isEmpty,
+              ids.isSubset(of: Set(
+                store.allRegistrations.map(\.id)))
+        else { return false }
+        store.applyPageIncreasedAt(ids: ids, at: date)
+        refreshNotifications(
+            origin: .deferrableDuringSiteUpdate)
+        return true
+    }
+
     /// Card-unit sync: a card (site/task) changed, so every
     /// surface re-syncs from current state. Start, complete,
     /// skip, delete and saved-page deletion all funnel here
     /// (store changes reach it through the onChange observers),
     /// instead of each entrance adding its own re-sync.
-    private func cardDidChange() {
+    /// The site update's own ending passes
+    /// `.deferrableDuringSiteUpdate`: while another
+    /// update is still running the re-sync is held and
+    /// runs once when they have all ended; the user's
+    /// operation runs at once and resolves the held
+    /// part with it.
+    private func cardDidChange(
+        origin: SurfaceRebuildOrigin = .immediate
+    ) {
+        if origin == .deferrableDuringSiteUpdate,
+           isSiteUpdateRunning {
+            deferredBadgeUpdate = true
+            refreshNotifications(
+                origin: .deferrableDuringSiteUpdate)
+            return
+        }
+        deferredBadgeUpdate = false
         updateBadge()
-        refreshNotifications()
+        refreshNotifications(origin: .immediate)
     }
 
-    /// Whether two site lists differ only in check
-    /// metadata (last check time, link-broken mark, page
-    /// zoom). Order and identity must be unchanged.
-    private static func isCheckMetadataOnlyChange(
+    /// Whether two site lists differ only in update
+    /// metadata (last check time, link-broken mark,
+    /// page-increase stamp, page zoom): stamps an
+    /// update writes site by site, none of which move
+    /// points, records, badge or notifications by
+    /// themselves. Order and identity must be
+    /// unchanged. A change carrying anything else --
+    /// done, started, deleted, edited -- is not
+    /// metadata-only, however it arrived, and takes
+    /// the immediate path.
+    private static func isUpdateMetadataOnlyChange(
         from oldItems: [LinkItem], to newItems: [LinkItem]
     ) -> Bool {
         guard oldItems.count == newItems.count else {
@@ -12705,6 +13250,8 @@ struct ContentView: View {
             strippedNew.lastCheckedAt = nil
             strippedOld.isLinkBroken = nil
             strippedNew.isLinkBroken = nil
+            strippedOld.lastPageIncreasedAt = nil
+            strippedNew.lastPageIncreasedAt = nil
             strippedOld.pageZoom = nil
             strippedNew.pageZoom = nil
             guard strippedOld == strippedNew else {
@@ -12850,6 +13397,10 @@ struct ContentView: View {
         stoppedCheckIDs.insert(item.id)
         checkBatchUnfinishedIDs.remove(item.id)
         cancelCheckWork(item.id)
+        // Stopping ends this row's loading, so its
+        // place is judged by its recorded dates
+        // again from here.
+        releaseSiteSortOrder(ownerID: item.id)
         if wasQueued {
             refreshCheckBatchProgress()
             startQueuedChecks()
@@ -12857,6 +13408,10 @@ struct ContentView: View {
         if checkAllIDs.contains(item.id) {
             scheduleCheckBatchAdvance(hapticOnFinish: true)
         }
+        // Stopping the last running update resolves a
+        // held surface rebuild here; stopping one of
+        // several leaves it held for the rest.
+        flushDeferredSurfaceRebuildsIfSiteUpdateFinished()
     }
 
     private func stopAllChecking() {
@@ -12876,6 +13431,10 @@ struct ContentView: View {
         for id in Array(browserSession.checkingIDs) {
             cancelCheckWork(id)
         }
+        for id in checkAllIDs
+            .union(browserSession.checkingIDs) {
+            releaseSiteSortOrder(ownerID: id)
+        }
         for task in novelUpdateCheckTasks.values {
             task.cancel()
         }
@@ -12891,6 +13450,12 @@ struct ContentView: View {
         if !checkAllIDs.isEmpty {
             scheduleCheckBatchAdvance(hapticOnFinish: false)
         }
+        // Stopping everything resolves a held surface
+        // rebuild: at once when nothing is left
+        // running, otherwise at the batch / individual
+        // ending the cancellation leads to, which
+        // funnels through the same resolution point.
+        flushDeferredSurfaceRebuildsIfSiteUpdateFinished()
     }
 
     private func prefetchEligible(
@@ -13091,6 +13656,16 @@ struct ContentView: View {
             finishCheckBatch()
             return
         }
+        // Hold every target's place from the start,
+        // queued rows included: a same-URL sibling
+        // checked earlier in the batch stamps the
+        // shared date, and a queued row must not
+        // move before its own loading even begins.
+        // Each row is released as its own check and
+        // prefetch end, not when the batch ends.
+        for target in targets {
+            freezeSiteSortOrder(for: target)
+        }
         startQueuedChecks()
         Task { @MainActor in
             try? await Task.sleep(
@@ -13105,11 +13680,17 @@ struct ContentView: View {
                 stoppedCheckIDs.insert(id)
                 checkBatchUnfinishedIDs.remove(id)
                 cancelCheckWork(id)
+                releaseSiteSortOrder(ownerID: id)
             }
             refreshCheckBatchProgress()
             if browserSession.checkingIDs.isDisjoint(with: checkAllIDs) {
                 finishCheckBatch()
             }
+            // The overall limit is an ending like any
+            // other: a held rebuild resolves here when
+            // nothing is left, or at the checking
+            // removal of what was stopped.
+            flushDeferredSurfaceRebuildsIfSiteUpdateFinished()
         }
     }
 
@@ -13122,6 +13703,9 @@ struct ContentView: View {
         checkBatchSkippedTargetIDs.formUnion(queuedIDs)
         checkBatchUnfinishedIDs.subtract(queuedIDs)
         checkBatchQueue = []
+        for id in queuedIDs {
+            releaseSiteSortOrder(ownerID: id)
+        }
     }
 
     private func startQueuedChecks() {
@@ -13181,6 +13765,12 @@ struct ContentView: View {
         if let progressID = checkBatchProgressID {
             UpdateProgressCenter.shared.finish(progressID)
         }
+        // Safety net for any path that settled a
+        // row without its checking removal being
+        // seen: no hold outlives the batch.
+        for id in checkAllIDs {
+            releaseSiteSortOrder(ownerID: id)
+        }
         checkBatchProgressID = nil
         checkBatchExpectedEpisodes = 0
         checkBatchEpisodeDone = [:]
@@ -13200,8 +13790,11 @@ struct ContentView: View {
         checkBatchCacheIDs = []
         Task { await updateWebsiteDataSize() }
         // The update (site checks + prefetch) is over: one
-        // re-notification for everything it changed.
-        cardDidChange()
+        // re-notification for everything it changed,
+        // held only while an individual update is
+        // still running beside the batch, so the two
+        // endings rebuild once between them.
+        cardDidChange(origin: .deferrableDuringSiteUpdate)
     }
 
     /// The one entrance for turning health steps on or
@@ -15098,12 +15691,20 @@ struct ContentView: View {
         manual: Bool = true
     ) {
         stoppedCheckIDs.remove(item.id)
+        // An individual update holds its row from
+        // here; a batch target was already held
+        // when the batch began, and holding again
+        // keeps those first values.
+        freezeSiteSortOrder(for: item)
         if !individual {
             checkBatchStartedIDs.insert(item.id)
         }
         // Shared with background checks: never check the same site
         // twice at once. A stale mark (60s+) is ignored.
         guard SiteCheckMarkStore.claim(item.id) else {
+            // Nothing started for this row, so
+            // nothing holds its place either.
+            releaseSiteSortOrder(ownerID: item.id)
             if !individual {
                 checkBatchUnfinishedIDs.remove(item.id)
                 checkBatchSkippedTargetIDs.insert(item.id)
@@ -15118,6 +15719,10 @@ struct ContentView: View {
                 // the batch ending here.
                 advanceCheckBatchIfSettled()
             }
+            // Nothing started, so this attempt ends
+            // here: resolve a held rebuild if no
+            // other update is running.
+            flushDeferredSurfaceRebuildsIfSiteUpdateFinished()
             return
         }
         if individual {
@@ -15286,6 +15891,16 @@ struct ContentView: View {
         // before prefetch starts.
         checkBatchUnfinishedIDs =
             Set(prefetchItems.map(\.id))
+        // Rows not going on to prefetch finished
+        // their loading at their check, even if
+        // eligibility changed in the gap: their
+        // place is judged again from here, while
+        // the prefetch rows stay held.
+        for item in checkBatchItems
+        where !checkBatchUnfinishedIDs
+            .contains(item.id) {
+            releaseSiteSortOrder(ownerID: item.id)
+        }
         refreshCheckBatchProgress()
         for item in prefetchItems {
             browserSession.retainChecking(item.id)
@@ -15348,6 +15963,7 @@ struct ContentView: View {
                 UINotificationFeedbackGenerator()
                     .notificationOccurred(.success)
             }
+            flushDeferredSurfaceRebuildsIfSiteUpdateFinished()
         }
     }
 
@@ -15359,16 +15975,22 @@ struct ContentView: View {
         // eligible for the batch prefetch phase
         // keeps spinning across the gap between
         // its check ending and prefetch starting.
+        // The held place ends at exactly the same
+        // moment, row by row: a prefetch row moves
+        // when its own prefetch ends, and a row
+        // waiting for prefetch does not move yet.
         for id in removed
         where checkBatchStartedIDs.contains(id) {
             if checkBatchPrefetchStarted
                 || stoppedCheckIDs.contains(id) {
                 checkBatchUnfinishedIDs.remove(id)
+                releaseSiteSortOrder(ownerID: id)
             } else if let item = checkBatchItems
                 .first(where: { $0.id == id }),
                       !prefetchEligible(
                         item, context: .bulk) {
                 checkBatchUnfinishedIDs.remove(id)
+                releaseSiteSortOrder(ownerID: id)
             }
         }
         var shouldHaptic = false
@@ -15379,6 +16001,9 @@ struct ContentView: View {
             successfulCheckIDs.remove(id)
         }
         for id in finishedIndividualIDs {
+            // Check and prefetch are both over for
+            // this row: it takes its new place now.
+            releaseSiteSortOrder(ownerID: id)
             if let progressID = individualProgressIDs[id] {
                 if stoppedCheckIDs.contains(id) {
                     UpdateProgressCenter.shared.cancel(progressID)
@@ -15417,8 +16042,12 @@ struct ContentView: View {
                     : " " + failureMessages
                         .joined(separator: " ")))
             Task { await updateWebsiteDataSize() }
-            // Individual update (check + prefetch) ended.
-            cardDidChange()
+            // Individual update (check + prefetch) ended:
+            // one re-sync, held while a batch or another
+            // individual update is still running, so
+            // several endings rebuild once at the last.
+            cardDidChange(
+                origin: .deferrableDuringSiteUpdate)
         }
         for id in removed { individualCheckKinds[id] = nil }
         // A manual update of a site is the opportunity for
@@ -15459,6 +16088,12 @@ struct ContentView: View {
         if shouldHaptic {
             UINotificationFeedbackGenerator().notificationOccurred(.success)
         }
+        // Every checking removal is a possible last
+        // ending, including one that carried no
+        // re-sync of its own: a held rebuild resolves
+        // once nothing is running, and stays held
+        // while anything still is.
+        flushDeferredSurfaceRebuildsIfSiteUpdateFinished()
     }
 
     private var badgeTargetsByWeekday: [String: String] {
@@ -16886,6 +17521,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.121", ["更新中の並び順と一覧のスクロールを見直しました。", "小説の保存と話数の計算を見直しました。", "サイト確認と通知・ウィジェットの更新を見直しました。"]),
         ("7.120", ["ポモドーロのLive Activityを常に表示できるようにしました。設定はLive Activityの「ポモドーロ」にあります。"]),
         ("7.119", ["Live Activityで表示するタグを、未完了と開始中でそれぞれ選べるようにしました。", "「標準のバッジ対象」を「バッジの対象」に変えました。"]),
         ("7.118", ["予定一覧で、予定と予定の間の空き時間を表示できるようにしました。表示する間隔は設定の「表示」で変えられます。"]),
