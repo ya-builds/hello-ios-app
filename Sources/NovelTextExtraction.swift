@@ -2,6 +2,19 @@ import Foundation
 import SwiftUI
 import UIKit
 
+/// The one wrapping rule for novel text, shared by
+/// the generated text-display HTML, the page-display
+/// style script and the fixed failure page, so long
+/// lines and long URLs wrap inside the screen width
+/// the same way at every entrance.
+enum NovelTextWrapStyle {
+    static let declarations =
+        "overflow-wrap: anywhere; word-break: break-all;"
+    static let importantDeclarations =
+        "overflow-wrap: anywhere !important; "
+        + "word-break: break-all !important;"
+}
+
 /// One extracted novel episode: the chapter title
 /// recorded on its own, the body paragraphs (and
 /// kept images) between the domain's body markers,
@@ -293,10 +306,10 @@ struct NovelExtractedPage: Codable, Equatable {
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <style>
         html, body { max-width: 100%; overflow-x: hidden; }
-        body { font-family: -apple-system, sans-serif; line-height: 1.8; margin: 0; padding: 16px; box-sizing: border-box; overflow-wrap: anywhere; word-break: break-all; -webkit-text-size-adjust: 100%; }
-        h1 { font-size: 1.25em; line-height: 1.5; overflow-wrap: anywhere; word-break: break-all; }
-        h2 { font-size: 1.1em; line-height: 1.5; overflow-wrap: anywhere; word-break: break-all; }
-        p { margin: 0 0 1em 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-all; }
+        body { font-family: -apple-system, sans-serif; line-height: 1.8; margin: 0; padding: 16px; box-sizing: border-box; \(NovelTextWrapStyle.declarations) -webkit-text-size-adjust: 100%; }
+        h1 { font-size: 1.25em; line-height: 1.5; \(NovelTextWrapStyle.declarations) }
+        h2 { font-size: 1.1em; line-height: 1.5; \(NovelTextWrapStyle.declarations) }
+        p { margin: 0 0 1em 0; max-width: 100%; \(NovelTextWrapStyle.declarations) }
         .novel-image { text-align: center; }
         .novel-image img { max-width: 100%; height: auto; }
         </style></head><body>

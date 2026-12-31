@@ -269,3 +269,129 @@ enum SiteTagFilter {
             : tagNames.contains(selectedTag)
     }
 }
+
+/// The one minutes input used wherever a length is entered
+/// in minutes: estimate, notification interval, Pomodoro
+/// focus / break, the Live Activity near range and the
+/// schedule free-time interval. The stored value stays an
+/// integer number of minutes; only the display and the
+/// input are hours:minutes. The row shows 00:30 like the
+/// start-time field next to it, and tapping it opens a
+/// sheet with hour and minute wheels (1-minute steps, no
+/// AM/PM) that applies as it turns, like the auto-scroll
+/// seconds sheet. Values outside `range` cannot be chosen:
+/// at the top hour only the minutes up to the range end
+/// are offered, and at the bottom hour only from the range
+/// start, so 24:01 for a 0...1440 range or 00:04 for a
+/// 5...1440 range never appears.
+struct MinutesDurationField: View {
+    let title: String
+    @Binding var minutes: Int
+    let range: ClosedRange<Int>
+
+    @State private var showingWheel = false
+
+    private var clampedMinutes: Int {
+        min(max(minutes, range.lowerBound), range.upperBound)
+    }
+
+    private var formatted: String {
+        String(format: "%02d:%02d",
+               clampedMinutes / 60, clampedMinutes % 60)
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(title)
+            Spacer(minLength: 8)
+            Button {
+                showingWheel = true
+            } label: {
+                Text(formatted)
+                    .monospacedDigit()
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .buttonStyle(.bordered)
+            .tint(.primary)
+            .accessibilityLabel(title)
+            .accessibilityValue(formatted)
+        }
+        .sheet(isPresented: $showingWheel) {
+            wheelSheet
+        }
+    }
+
+    private var hourBinding: Binding<Int> {
+        Binding(
+            get: { clampedMinutes / 60 },
+            set: { hour in
+                minutes = min(
+                    max(hour * 60 + clampedMinutes % 60,
+                        range.lowerBound),
+                    range.upperBound)
+            })
+    }
+
+    private var minuteBinding: Binding<Int> {
+        Binding(
+            get: { clampedMinutes % 60 },
+            set: { minute in
+                minutes = min(
+                    max((clampedMinutes / 60) * 60 + minute,
+                        range.lowerBound),
+                    range.upperBound)
+            })
+    }
+
+    /// Minutes offered at the current hour, trimmed so the
+    /// total stays inside `range`.
+    private var minuteOptions: [Int] {
+        let hour = clampedMinutes / 60
+        let low = max(0, range.lowerBound - hour * 60)
+        let high = min(59, range.upperBound - hour * 60)
+        guard low <= high else { return [clampedMinutes % 60] }
+        return Array(low...high)
+    }
+
+    private var wheelSheet: some View {
+        NavigationStack {
+            HStack(spacing: 0) {
+                Picker("時", selection: hourBinding) {
+                    ForEach(
+                        range.lowerBound / 60
+                            ... range.upperBound / 60,
+                        id: \.self
+                    ) { hour in
+                        Text(String(format: "%02d", hour))
+                            .tag(hour)
+                    }
+                }
+                .pickerStyle(.wheel)
+                .frame(maxWidth: .infinity)
+                .clipped()
+                Text(":").foregroundStyle(.secondary)
+                Picker("分", selection: minuteBinding) {
+                    ForEach(minuteOptions, id: \.self) { minute in
+                        Text(String(format: "%02d", minute))
+                            .tag(minute)
+                    }
+                }
+                .pickerStyle(.wheel)
+                .frame(maxWidth: .infinity)
+                .clipped()
+            }
+            .labelsHidden()
+            .padding(.horizontal)
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完了") { showingWheel = false }
+                }
+            }
+        }
+        // Same sheet height as the auto-scroll seconds
+        // sheet, with the wheels in place of its row.
+        .presentationDetents([.height(260)])
+    }
+}

@@ -14,6 +14,8 @@ targets:
         excludes:
           - AlternateIcons/**
       - path: Shared
+        excludes:
+          - CharacterImages/*.b64
     dependencies:
       - target: HelloWatch
         embed: true
@@ -55,6 +57,24 @@ targets:
             done
           done
     postBuildScripts:
+      # Character artwork is checked in as .b64 text (no
+      # binary files in the repository, like the icons);
+      # decode it straight into this target's bundle, where
+      # Bundle.main lookups find it. Always run
+      # (basedOnDependencyAnalysis: false): the files are
+      # written into the built bundle, which is recreated
+      # by each build and is not a declared output.
+      - name: Decode character images
+        basedOnDependencyAnalysis: false
+        script: |
+          set -e
+          python3 - <<'PY'
+          import base64, os, pathlib
+          dest = pathlib.Path(os.environ["TARGET_BUILD_DIR"]) / os.environ["UNLOCALIZED_RESOURCES_FOLDER_PATH"]
+          dest.mkdir(parents=True, exist_ok=True)
+          for src in sorted(pathlib.Path("Shared/CharacterImages").glob("*.webp.b64")):
+              (dest / src.name[:-4]).write_bytes(base64.b64decode(src.read_text()))
+          PY
       # Always run (basedOnDependencyAnalysis: false): the loose icon
       # files are written straight into the built app bundle, which
       # is recreated by each build and is not a declared output of
@@ -120,8 +140,8 @@ targets:
       properties:
         CFBundleDisplayName: Mainichi Chotto
         CFBundleName: MainichiChotto
-        CFBundleShortVersionString: "7.125"
-        CFBundleVersion: "332"
+        CFBundleShortVersionString: "7.126"
+        CFBundleVersion: "333"
         ALTAppGroups:
           - group.com.ya-builds.mainichi-chotto.widget
         NSSupportsLiveActivities: true
@@ -251,8 +271,8 @@ targets:
         # NSAlarmKitUsageDescription above plus the user's
         # authorization is the whole requirement.
         OTHER_LDFLAGS: "-lsqlite3 -weak_framework AlarmKit"
-        MARKETING_VERSION: "7.125"
-        CURRENT_PROJECT_VERSION: "332"
+        MARKETING_VERSION: "7.126"
+        CURRENT_PROJECT_VERSION: "333"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "WhiteBear PawIcon BookStarIcon CheckIcon MaiIcon HeartPawIcon RibbonStarIcon PuddingIcon ProgressCheckIcon CalendarBookmarkIcon FlatCalendarBookmarkIcon GreenCalendarBookmarkIcon WideBookmarkCheckIcon ProgressCheckWhiteNavyIcon ProgressCheckWhiteBlueGrayIcon ProgressCheckWhiteTealIcon"
         ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: "YES"
@@ -267,6 +287,8 @@ targets:
     sources:
       - path: WatchApp
       - path: Shared
+        excludes:
+          - CharacterImages/*.b64
     preBuildScripts:
       # Always run (basedOnDependencyAnalysis: false): the icon is
       # copied into the watch asset catalog in the source tree and
@@ -279,6 +301,25 @@ targets:
         script: |
           set -e
           cp icon/AppIcon-1024.png WatchApp/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png
+    postBuildScripts:
+      # Character artwork is checked in as .b64 text (no
+      # binary files in the repository, like the icons);
+      # decode it straight into this target's bundle, where
+      # Bundle.main lookups find it. Always run
+      # (basedOnDependencyAnalysis: false): the files are
+      # written into the built bundle, which is recreated
+      # by each build and is not a declared output.
+      - name: Decode character images
+        basedOnDependencyAnalysis: false
+        script: |
+          set -e
+          python3 - <<'PY'
+          import base64, os, pathlib
+          dest = pathlib.Path(os.environ["TARGET_BUILD_DIR"]) / os.environ["UNLOCALIZED_RESOURCES_FOLDER_PATH"]
+          dest.mkdir(parents=True, exist_ok=True)
+          for src in sorted(pathlib.Path("Shared/CharacterImages").glob("*.webp.b64")):
+              (dest / src.name[:-4]).write_bytes(base64.b64decode(src.read_text()))
+          PY
     dependencies:
       - target: HelloWatchWidget
         embed: true
@@ -287,8 +328,8 @@ targets:
       properties:
         CFBundleDisplayName: Mainichi Chotto
         CFBundleName: MainichiChotto
-        CFBundleShortVersionString: "7.125"
-        CFBundleVersion: "332"
+        CFBundleShortVersionString: "7.126"
+        CFBundleVersion: "333"
         CFBundleIconName: AppIcon
         WKApplication: true
         WKCompanionAppBundleIdentifier: com.example.helloapp
@@ -306,8 +347,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.watchkitapp
         TARGETED_DEVICE_FAMILY: "4"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "7.125"
-        CURRENT_PROJECT_VERSION: "332"
+        MARKETING_VERSION: "7.126"
+        CURRENT_PROJECT_VERSION: "333"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SKIP_INSTALL: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"
@@ -318,13 +359,34 @@ targets:
     sources:
       - path: WatchWidget
       - path: Shared
+        excludes:
+          - CharacterImages/*.b64
+    postBuildScripts:
+      # Character artwork is checked in as .b64 text (no
+      # binary files in the repository, like the icons);
+      # decode it straight into this target's bundle, where
+      # Bundle.main lookups find it. Always run
+      # (basedOnDependencyAnalysis: false): the files are
+      # written into the built bundle, which is recreated
+      # by each build and is not a declared output.
+      - name: Decode character images
+        basedOnDependencyAnalysis: false
+        script: |
+          set -e
+          python3 - <<'PY'
+          import base64, os, pathlib
+          dest = pathlib.Path(os.environ["TARGET_BUILD_DIR"]) / os.environ["UNLOCALIZED_RESOURCES_FOLDER_PATH"]
+          dest.mkdir(parents=True, exist_ok=True)
+          for src in sorted(pathlib.Path("Shared/CharacterImages").glob("*.webp.b64")):
+              (dest / src.name[:-4]).write_bytes(base64.b64decode(src.read_text()))
+          PY
     info:
       path: WatchWidget/Info.plist
       properties:
         CFBundleDisplayName: Remaining Count
         CFBundleName: RemainingCount
-        CFBundleShortVersionString: "7.125"
-        CFBundleVersion: "332"
+        CFBundleShortVersionString: "7.126"
+        CFBundleVersion: "333"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     entitlements:
@@ -337,9 +399,10 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.watchkitapp.widget
         TARGETED_DEVICE_FAMILY: "4"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "7.125"
-        CURRENT_PROJECT_VERSION: "332"
+        MARKETING_VERSION: "7.126"
+        CURRENT_PROJECT_VERSION: "333"
         SKIP_INSTALL: "YES"
+        ENABLE_USER_SCRIPT_SANDBOXING: "NO"
   HelloWidget:
     type: app-extension
     platform: iOS
@@ -347,7 +410,27 @@ targets:
     sources:
       - path: WidgetApp
       - path: Shared
+        excludes:
+          - CharacterImages/*.b64
     postBuildScripts:
+      # Character artwork is checked in as .b64 text (no
+      # binary files in the repository, like the icons);
+      # decode it straight into this target's bundle, where
+      # Bundle.main lookups find it. Always run
+      # (basedOnDependencyAnalysis: false): the files are
+      # written into the built bundle, which is recreated
+      # by each build and is not a declared output.
+      - name: Decode character images
+        basedOnDependencyAnalysis: false
+        script: |
+          set -e
+          python3 - <<'PY'
+          import base64, os, pathlib
+          dest = pathlib.Path(os.environ["TARGET_BUILD_DIR"]) / os.environ["UNLOCALIZED_RESOURCES_FOLDER_PATH"]
+          dest.mkdir(parents=True, exist_ok=True)
+          for src in sorted(pathlib.Path("Shared/CharacterImages").glob("*.webp.b64")):
+              (dest / src.name[:-4]).write_bytes(base64.b64decode(src.read_text()))
+          PY
       # Same as the main app: embed the App Group entitlement in the
       # unsigned build so SideStore/AltStore can provision it.
       # Always run (basedOnDependencyAnalysis: false): signing
@@ -372,8 +455,8 @@ targets:
       properties:
         CFBundleDisplayName: Mainichi Chotto
         CFBundleName: MainichiChotto
-        CFBundleShortVersionString: "7.125"
-        CFBundleVersion: "332"
+        CFBundleShortVersionString: "7.126"
+        CFBundleVersion: "333"
         ALTAppGroups:
           - group.com.ya-builds.mainichi-chotto.widget
         NSExtension:
@@ -389,8 +472,8 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
         OTHER_LDFLAGS: "-weak_framework AlarmKit"
-        MARKETING_VERSION: "7.125"
-        CURRENT_PROJECT_VERSION: "332"
+        MARKETING_VERSION: "7.126"
+        CURRENT_PROJECT_VERSION: "333"
         SKIP_INSTALL: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"
   HelloShare:
@@ -429,8 +512,8 @@ targets:
         CFBundleDisplayName: Mainichi Chotto
         NSFaceIDUsageDescription: 共有シートからサイトを追加するときに、本人かどうか確認するためにFace IDを使います。
         CFBundleName: MainichiChottoShare
-        CFBundleShortVersionString: "7.125"
-        CFBundleVersion: "332"
+        CFBundleShortVersionString: "7.126"
+        CFBundleVersion: "333"
         ALTAppGroups:
           - group.com.ya-builds.mainichi-chotto.widget
         NSExtension:
@@ -454,7 +537,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.share
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "7.125"
-        CURRENT_PROJECT_VERSION: "332"
+        MARKETING_VERSION: "7.126"
+        CURRENT_PROJECT_VERSION: "333"
         SKIP_INSTALL: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"

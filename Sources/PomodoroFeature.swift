@@ -111,7 +111,6 @@ struct PomodoroView: View {
     @AppStorage(AppSettings.key(.widgetShowCharacter)) private var widgetShowCharacter = AppSettings.defaultBool(.widgetShowCharacter)
     @AppStorage(AppSettings.key(.bearAccessory)) private var bearAccessory = AppSettings.defaultString(.bearAccessory)
     @AppStorage(AppSettings.key(.bearScarfColor)) private var bearScarfColorRaw = AppSettings.defaultString(.bearScarfColor)
-    @State private var customFocusText = ""
     /// The preset chosen in the dropdown. Choosing alone
     /// changes nothing; the apply button copies it into the
     /// active values. Kept apart from
@@ -382,32 +381,24 @@ struct PomodoroView: View {
                         focusPresetButtons
                             .frame(maxWidth: .infinity)
                     }
-                    HStack {
-                        Text("自由入力")
-                        Spacer()
-                        TextField("分", text: $customFocusText)
-                            .keyboardType(.numberPad)
-                            .multilineTextAlignment(.trailing)
-                            .frame(width: 70)
-                        Text("分")
-                            .foregroundStyle(.secondary)
-                        Button("設定") {
-                            if let minutes = Int(customFocusText), (1...240).contains(minutes) {
-                                update { $0.focusMinutes = minutes }
-                            }
-                        }
-                        .disabled(Int(customFocusText).map { !(1...240).contains($0) } ?? true)
-                    }
+                    MinutesDurationField(
+                        title: "自由入力",
+                        minutes: binding(\.focusMinutes),
+                        range: 1...240)
                 }
                 .listRowBackground(cardColor)
 
                 Section("休憩") {
-                    Stepper("休憩 \(model.settings.breakMinutes)分",
-                            value: binding(\.breakMinutes), in: 1...120)
+                    MinutesDurationField(
+                        title: "休憩",
+                        minutes: binding(\.breakMinutes),
+                        range: 1...120)
                     Stepper("\(model.settings.longBreakEvery)回で長い休憩",
                             value: binding(\.longBreakEvery), in: 1...20)
-                    Stepper("長い休憩 \(model.settings.longBreakMinutes)分",
-                            value: binding(\.longBreakMinutes), in: 1...180)
+                    MinutesDurationField(
+                        title: "長い休憩",
+                        minutes: binding(\.longBreakMinutes),
+                        range: 1...180)
                 }
                 .listRowBackground(cardColor)
 
@@ -532,7 +523,6 @@ struct PomodoroView: View {
                 PomodoroRecordListView(model: model)
             }
             .onAppear {
-                customFocusText = String(model.settings.focusMinutes)
                 if pendingPresetID == nil {
                     pendingPresetID =
                         model.settings.selectedPresetID
@@ -973,7 +963,6 @@ struct PomodoroView: View {
         var settings = model.settings
         change(&settings)
         model.updateSettings(settings)
-        customFocusText = String(model.settings.focusMinutes)
     }
 }
 

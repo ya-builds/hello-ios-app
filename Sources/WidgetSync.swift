@@ -1024,8 +1024,6 @@ struct RemainingStartedCommonRows: View {
     var isEnabled: Bool
     @Binding var overdueColor: RemainingOverdueColor
     @Binding var pomodoroSettings: PomodoroSettings
-    @State private var nearMinutesText = "120"
-    @FocusState private var nearMinutesFocused: Bool
 
     private var isRemaining: Bool { kind == .remaining }
     private var nearEnabled: Bool {
@@ -1084,24 +1082,10 @@ struct RemainingStartedCommonRows: View {
                 .tint(.primary)
                 .disabled(true)
             }
-            HStack(spacing: 6) {
-                Text("直近の範囲")
-                Spacer(minLength: 8)
-                TextField("分", text: $nearMinutesText)
-                    .keyboardType(.numberPad)
-                    .multilineTextAlignment(.trailing)
-                    .frame(width: 64)
-                    .focused($nearMinutesFocused)
-                    .onSubmit { commitNearMinutes() }
-                    .onChange(of: nearMinutesFocused) { _, focused in
-                        if !focused { commitNearMinutes() }
-                    }
-                Text("分")
-                    .foregroundStyle(.secondary)
-                Stepper("", value: nearMinutesBinding,
-                        in: 1...1440, step: 10)
-                    .labelsHidden()
-            }
+            MinutesDurationField(
+                title: "直近の範囲",
+                minutes: nearMinutesBinding,
+                range: 1...1440)
             .disabled(!nearEnabled)
             Picker("直近の優先",
                    selection: liveActivitySettingsBinding(
@@ -1129,10 +1113,6 @@ struct RemainingStartedCommonRows: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
-        .onAppear {
-            nearMinutesText = String(
-                pomodoroSettings.remainingNearMinutes)
-        }
     }
 
     private var commonExplanation: String {
@@ -1149,7 +1129,6 @@ struct RemainingStartedCommonRows: View {
             get: { pomodoroSettings.remainingNearMinutes },
             set: { minutes in
                 let clamped = min(max(minutes, 1), 1440)
-                nearMinutesText = String(clamped)
                 updateLiveActivitySettings($pomodoroSettings) {
                     $0.remainingNearMinutes = clamped
                 }
@@ -1157,17 +1136,6 @@ struct RemainingStartedCommonRows: View {
         )
     }
 
-    private func commitNearMinutes() {
-        guard isRemaining,
-              let minutes = Int(
-                nearMinutesText.trimmingCharacters(in: .whitespaces))
-        else {
-            nearMinutesText = String(
-                pomodoroSettings.remainingNearMinutes)
-            return
-        }
-        nearMinutesBinding.wrappedValue = minutes
-    }
 }
 
 /// ウィジェット section of one kind's set: the same item for

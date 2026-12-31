@@ -5052,7 +5052,7 @@ struct RemainingNotificationRuleEditView: View {
     @State private var includeOptional: Bool
     @State private var repeats: Bool
     @State private var intervalPreset: Int
-    @State private var customIntervalText: String
+    @State private var customIntervalMinutes: Int
     @State private var intervalMode: RemainingNotificationIntervalMode
     @State private var stopMode: RemainingNotificationStopMode
     @State private var hasMaxCount: Bool
@@ -5089,7 +5089,7 @@ struct RemainingNotificationRuleEditView: View {
         _repeats = State(initialValue: rule?.intervalMinutes != nil)
         let interval = rule?.intervalMinutes ?? 30
         _intervalPreset = State(initialValue: [15, 30, 60, 120].contains(interval) ? interval : 0)
-        _customIntervalText = State(initialValue: String(interval))
+        _customIntervalMinutes = State(initialValue: interval)
         _intervalMode = State(initialValue: rule?.effectiveIntervalMode ?? .fixed)
         _stopMode = State(initialValue: rule?.stopMode ?? .sameDay)
         _hasMaxCount = State(initialValue: rule?.maxCount != nil)
@@ -5156,16 +5156,10 @@ struct RemainingNotificationRuleEditView: View {
                         }
                         .tint(.primary)
                         if intervalPreset == 0 {
-                            HStack {
-                                Text("間隔")
-                                Spacer()
-                                TextField("分", text: $customIntervalText)
-                                    .keyboardType(.numberPad)
-                                    .multilineTextAlignment(.trailing)
-                                    .frame(width: 80)
-                                Text("分")
-                                    .foregroundStyle(.secondary)
-                            }
+                            MinutesDurationField(
+                                title: "間隔",
+                                minutes: $customIntervalMinutes,
+                                range: 5...1440)
                         }
                         Picker("間隔の方式", selection: $intervalMode) {
                             ForEach(RemainingNotificationIntervalMode.allCases) { value in
@@ -5249,7 +5243,7 @@ struct RemainingNotificationRuleEditView: View {
 
         var interval: Int?
         if repeats {
-            interval = intervalPreset == 0 ? Int(customIntervalText.trimmingCharacters(in: .whitespacesAndNewlines)) : intervalPreset
+            interval = intervalPreset == 0 ? customIntervalMinutes : intervalPreset
             guard let interval, (5...1440).contains(interval) else {
                 errorMessage = "間隔は5分から24時間（1440分）で入力してください。"
                 return
