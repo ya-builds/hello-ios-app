@@ -284,8 +284,9 @@ enum TaskImportParser {
             guard (0...1440).contains(value) else {
                 return .failure("目安時間は0〜1440分にしてください。")
             }
-            // 0 minutes means no estimate, like manual entry.
-            estimate = value == 0 ? nil : value
+            // 0 minutes stays 0, like manual entry; only a
+            // missing value means no estimate.
+            estimate = value
         }
 
         let interval = entry.interval ?? 1

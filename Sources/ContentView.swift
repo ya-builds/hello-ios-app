@@ -6248,7 +6248,6 @@ struct ContentView: View {
                 previousCompletedTaskIDs = Set(taskStore.occurrences.filter { $0.status == .completed }.map(\.id))
                 wasAllDone = isAllBadgeTargetsDone
                 if !appLockGate.isLocked {
-                    openPendingLinkIfNeeded()
                     if UserDefaults.standard.bool(forKey: "pocketLink.pendingOpenSettings") {
                         openSettingsFromNotification()
                     }
@@ -6279,6 +6278,11 @@ struct ContentView: View {
                 updateBadge()
                 if !appLockGate.isLocked {
                     handlePendingIntentAction()
+                    // Notification destinations run after the
+                    // startup screen is restored, so the
+                    // tapped destination wins over it.
+                    openPendingLinkIfNeeded()
+                    openPendingListIfNeeded()
                     openPendingRemainingListIfNeeded()
                     openPomodoroIfNeeded()
                     applyPendingWatchActions()
@@ -6294,6 +6298,7 @@ struct ContentView: View {
             }
             .onOpenURL { url in openWidgetURL(url) }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openPendingLink"))) { _ in if !appLockGate.isLocked { openPendingLinkIfNeeded() } }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openList"))) { _ in if !appLockGate.isLocked { openPendingListIfNeeded() } }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openRemainingList"))) { _ in if !appLockGate.isLocked { openPendingRemainingListIfNeeded() } }
             .onReceive(NotificationCenter.default.publisher(for: WatchSyncManager.actionReceivedNotification)) { _ in if !appLockGate.isLocked { applyPendingWatchActions() } }
             .onReceive(NotificationCenter.default.publisher(for: WatchSyncManager.snapshotRequestedNotification)) { _ in publishWatchSnapshot() }
@@ -8797,6 +8802,7 @@ struct ContentView: View {
         processSavedPagePendingOnConnectivity()
         checkAppGroupAtLaunch()
         openPendingLinkIfNeeded()
+        openPendingListIfNeeded()
         if UserDefaults.standard.bool(forKey: "pocketLink.pendingOpenSettings") {
             openSettingsFromNotification()
         }
@@ -8883,13 +8889,6 @@ struct ContentView: View {
         UNUserNotificationCenter.current()
             .removeDeliveredNotifications(
                 withIdentifiers: [identifier])
-    }
-
-    /// The tapped destination no longer exists: keep the
-    /// delivered notification, forget the tap.
-    private func forgetTappedNotification() {
-        UserDefaults.standard.removeObject(
-            forKey: "pocketLink.pendingTappedNotificationID")
     }
 
     /// Delivered individual (task / site) notifications are
@@ -14634,15 +14633,43 @@ struct ContentView: View {
 
     private func openPendingLinkIfNeeded() {
         guard let string = UserDefaults.standard.string(forKey: "pocketLink.pendingOpenLinkID") else { return }
+        UserDefaults.standard.removeObject(forKey: "pocketLink.pendingOpenLinkID")
         guard let id = UUID(uuidString: string),
               let item = store.items.first(where: { $0.id == id }) else {
-            // Destination gone: keep the notification.
-            forgetTappedNotification()
+            // The chosen site is gone: the list opens
+            // instead, and the tapped notification is
+            // removed, as for the other entrances.
+            showListFromNotification()
+            removeTappedDeliveredNotification()
             return
         }
-        UserDefaults.standard.removeObject(forKey: "pocketLink.pendingOpenLinkID")
         open(item)
         removeTappedDeliveredNotification()
+    }
+
+    /// A reminder with no site to open lands on the list
+    /// as it was left: the tag and the search stay as
+    /// they are.
+    private func openPendingListIfNeeded() {
+        guard UserDefaults.standard.bool(
+            forKey: "pocketLink.pendingOpenList")
+        else { return }
+        UserDefaults.standard.removeObject(
+            forKey: "pocketLink.pendingOpenList")
+        showListFromNotification()
+        removeTappedDeliveredNotification()
+    }
+
+    /// Closes the screens above the list so a
+    /// notification tap actually lands on it. A Pomodoro
+    /// sheet waiting for the settings sheet to close
+    /// must not resurrect over the list.
+    private func showListFromNotification() {
+        pendingPomodoroAfterSettings = false
+        pomodoroOpenRequestGeneration += 1
+        showingSettings = false
+        showingReminders = false
+        browsingItem = nil
     }
 
     private func exactReminderDuplicate(_ imported: ReminderItem, backupLinks: [LinkItem]?) -> Bool {
@@ -18572,6 +18599,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.127", ["リマインダー通知をタップしたとき、開くサイトがなければ一覧を開くようにしました。", "タスクを取り込むとき、目安0分をそのまま残すようにしました。"]),
         ("7.126", ["キャラクターをくまのテイストの絵にそろえ、野菜と果物のキャラクターを追加しました。", "小説画面のメニューで文字サイズを変えられるようにし、テキストの目次にも効くようにしました。", "画面全体を拡大する設定の名前を『サイトの表示倍率』に変えました。", "目安時間などの分入力を、00:30表示をタップして時・分ホイールで選ぶ形にしました。"]),
         ("7.125", ["リンクで追加からWebサイトを開いて、基準ページや目次ページとして登録できるようにしました。", "小説の次の話の取得と本文テキスト抽出を見直し、表示が待たされにくくしました。", "実績の開始・終了時刻を分単位で保存するようにしました。", "Dynamic Islandをタップしたとき、対応する画面を開くようにしました。", "復元や保存でデータが黙って上書き・削除されないよう、扱いを見直しました。"]),
         ("7.124", ["予定一覧の合計を上に固定し、時間の表示を見やすくしました。"]),
@@ -22726,7 +22754,11 @@ final class ReminderStore: ObservableObject {
             content.body = AppLockStore.currentConfig().hidesNotificationContent
                 ? "お知らせがあります" : item.message
             content.sound = .default
-            if let linkID = item.linkID { content.userInfo = ["linkID": linkID.uuidString] }
+            var userInfo = ["kind": "reminder"]
+            if let linkID = item.linkID {
+                userInfo["linkID"] = linkID.uuidString
+            }
+            content.userInfo = userInfo
             let components = Calendar.current.dateComponents(
                 [.year, .month, .day, .hour, .minute], from: fireDate)
             let trigger = UNCalendarNotificationTrigger(
