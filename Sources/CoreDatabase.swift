@@ -1121,10 +1121,12 @@ enum CoreDatabaseSchema {
             let metaTables = try db.query(
                 "SELECT name FROM sqlite_master "
                     + "WHERE type = 'table' AND name = 'meta'")
-            let backfilled = !metaTables.isEmpty
-                && (try CoreDatabase.metaValue(
+            let backfilledMark = metaTables.isEmpty
+                ? nil
+                : try CoreDatabase.metaValue(
                     "sites_normalized_url_key_backfilled",
-                    in: db)) == "1"
+                    in: db)
+            let backfilled = backfilledMark == "1"
             if !backfilled {
                 for row in try db.query(
                     "SELECT id,url FROM sites "

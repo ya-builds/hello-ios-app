@@ -121,7 +121,7 @@ targets:
         CFBundleDisplayName: Mainichi Chotto
         CFBundleName: MainichiChotto
         CFBundleShortVersionString: "7.121"
-        CFBundleVersion: "323"
+        CFBundleVersion: "324"
         ALTAppGroups:
           - group.com.ya-builds.mainichi-chotto.widget
         NSSupportsLiveActivities: true
@@ -252,7 +252,7 @@ targets:
         # authorization is the whole requirement.
         OTHER_LDFLAGS: "-lsqlite3 -weak_framework AlarmKit"
         MARKETING_VERSION: "7.121"
-        CURRENT_PROJECT_VERSION: "323"
+        CURRENT_PROJECT_VERSION: "324"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "WhiteBear PawIcon BookStarIcon CheckIcon MaiIcon HeartPawIcon RibbonStarIcon PuddingIcon ProgressCheckIcon CalendarBookmarkIcon FlatCalendarBookmarkIcon GreenCalendarBookmarkIcon WideBookmarkCheckIcon ProgressCheckWhiteNavyIcon ProgressCheckWhiteBlueGrayIcon ProgressCheckWhiteTealIcon"
         ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: "YES"
@@ -288,7 +288,7 @@ targets:
         CFBundleDisplayName: Mainichi Chotto
         CFBundleName: MainichiChotto
         CFBundleShortVersionString: "7.121"
-        CFBundleVersion: "323"
+        CFBundleVersion: "324"
         CFBundleIconName: AppIcon
         WKApplication: true
         WKCompanionAppBundleIdentifier: com.example.helloapp
@@ -307,7 +307,7 @@ targets:
         TARGETED_DEVICE_FAMILY: "4"
         SWIFT_VERSION: "5.0"
         MARKETING_VERSION: "7.121"
-        CURRENT_PROJECT_VERSION: "323"
+        CURRENT_PROJECT_VERSION: "324"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SKIP_INSTALL: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"
@@ -324,7 +324,7 @@ targets:
         CFBundleDisplayName: Remaining Count
         CFBundleName: RemainingCount
         CFBundleShortVersionString: "7.121"
-        CFBundleVersion: "323"
+        CFBundleVersion: "324"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     entitlements:
@@ -338,7 +338,7 @@ targets:
         TARGETED_DEVICE_FAMILY: "4"
         SWIFT_VERSION: "5.0"
         MARKETING_VERSION: "7.121"
-        CURRENT_PROJECT_VERSION: "323"
+        CURRENT_PROJECT_VERSION: "324"
         SKIP_INSTALL: "YES"
   HelloWidget:
     type: app-extension
@@ -373,7 +373,7 @@ targets:
         CFBundleDisplayName: Mainichi Chotto
         CFBundleName: MainichiChotto
         CFBundleShortVersionString: "7.121"
-        CFBundleVersion: "323"
+        CFBundleVersion: "324"
         ALTAppGroups:
           - group.com.ya-builds.mainichi-chotto.widget
         NSExtension:
@@ -390,7 +390,7 @@ targets:
         SWIFT_VERSION: "5.0"
         OTHER_LDFLAGS: "-weak_framework AlarmKit"
         MARKETING_VERSION: "7.121"
-        CURRENT_PROJECT_VERSION: "323"
+        CURRENT_PROJECT_VERSION: "324"
         SKIP_INSTALL: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"
   HelloShare:
@@ -430,7 +430,7 @@ targets:
         NSFaceIDUsageDescription: 共有シートからサイトを追加するときに、本人かどうか確認するためにFace IDを使います。
         CFBundleName: MainichiChottoShare
         CFBundleShortVersionString: "7.121"
-        CFBundleVersion: "323"
+        CFBundleVersion: "324"
         ALTAppGroups:
           - group.com.ya-builds.mainichi-chotto.widget
         NSExtension:
@@ -455,6 +455,6 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
         MARKETING_VERSION: "7.121"
-        CURRENT_PROJECT_VERSION: "323"
+        CURRENT_PROJECT_VERSION: "324"
         SKIP_INSTALL: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"
