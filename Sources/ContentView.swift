@@ -5707,9 +5707,9 @@ struct ContentView: View {
         /// timing input, timeline and free time before
         /// it, plus the summary line at the top. Empty
         /// and nil in the other forms.
-        var scheduleInputByID: [UUID: ScheduleTimingInput]
-        var scheduleTimelineByID: [UUID: ScheduleTimeline?]
-        var scheduleFreeTimeByID: [UUID: ScheduleFreeTime?]
+        var scheduleInputByID: [String: ScheduleTimingInput]
+        var scheduleTimelineByID: [String: ScheduleTimeline?]
+        var scheduleFreeTimeByID: [String: ScheduleFreeTime?]
         var scheduleSummary: ScheduleSummary?
     }
 
