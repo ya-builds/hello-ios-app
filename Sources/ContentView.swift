@@ -829,11 +829,10 @@ private struct ActualTimingRow: View {
 
 /// The 実績 section shared by the task occurrence
 /// editor and the site editor, so both show and edit
-/// the actual start and end in the same form. The
-/// end can be changed only where a completion is
-/// already recorded (`canEditEnd`); entering an end
-/// while unfinished is not offered, because whether
-/// that completes the entry is not decided.
+/// the actual start and end in the same form.
+/// Entering an end while unfinished completes the
+/// entry at that end (`canEditEnd` says whether
+/// entering one is offered at all).
 struct ActualTimingEditSection: View {
     @Binding var startedAt: Date?
     @Binding var completedAt: Date?
@@ -847,8 +846,7 @@ struct ActualTimingEditSection: View {
                 canAdd: canAddStart)
             ActualTimingRow(
                 label: "実績終了時刻", value: $completedAt,
-                canAdd: false)
-                .disabled(!canEditEnd)
+                canAdd: canEditEnd)
             if let actual = editedActualSeconds(
                 startedAt: startedAt,
                 completedAt: completedAt) {
@@ -908,6 +906,16 @@ struct ScheduleFreeTime {
     var end: Date
     var minutes: Int {
         Int(end.timeIntervalSince(start) / 60)
+    }
+    /// 60分未満は分だけ、60分以上はn時間m分
+    /// (mが0のときはn時間だけ)。
+    var durationText: String {
+        if minutes < 60 { return "\(minutes)分" }
+        let hours = minutes / 60
+        let rest = minutes % 60
+        return rest == 0
+            ? "\(hours)時間"
+            : "\(hours)時間\(rest)分"
     }
 }
 
@@ -2404,6 +2412,7 @@ enum DisplayMode: String, CaseIterable {
     case card
     case simple
     case schedule
+    case bookshelf
 
     var label: String {
         // Choice names and order live in AppSettings (表示形式).
@@ -2416,6 +2425,7 @@ enum DisplayMode: String, CaseIterable {
         case .card: return "square.grid.2x2"
         case .simple: return "list.bullet.rectangle"
         case .schedule: return "clock"
+        case .bookshelf: return "books.vertical"
         }
     }
     var next: DisplayMode {
@@ -2423,7 +2433,8 @@ enum DisplayMode: String, CaseIterable {
         case .list: return .card
         case .card: return .simple
         case .simple: return .schedule
-        case .schedule: return .list
+        case .schedule: return .bookshelf
+        case .bookshelf: return .list
         }
     }
 }
@@ -4874,9 +4885,11 @@ struct ContentView: View {
     /// else is the one tag to show. Like the timing
     /// filter it is not persisted.
     @State private var siteTagFilter: String? = nil
-    /// Site-settings name search, combined with
-    /// the timing and tag filters.
-    @State private var siteNameSearch = ""
+    /// Site-settings name and domain filter, combined
+    /// with the timing and tag filters. The sites it
+    /// leaves showing are the bulk-tagging targets.
+    @State private var siteNameDomainFilter =
+        SiteNameDomainFilter()
     /// Missing on an existing install means off. A genuine first
     /// launch seeds this on before ContentView is created, and
     /// resetting settings turns it back on.
@@ -4963,6 +4976,13 @@ struct ContentView: View {
         [UUID: Int] = [:]
     @State private var showingTodayRemainingOnly = false
     @State private var showingPomodoro = false
+    /// A Pomodoro open requested while the
+    /// settings sheet was up: presenting the
+    /// Pomodoro sheet in the same turn as the
+    /// settings dismissal loses the race and
+    /// the settings sheet stays, so the open
+    /// waits for the settings onDismiss.
+    @State private var pendingPomodoroAfterSettings = false
     @State private var showingTimeouts = false
     @State private var showingAppGroupWarning = false
     @State private var didCheckAppGroup = false
@@ -5802,6 +5822,8 @@ struct ContentView: View {
                 } else if displayMode == .list || displayMode == .simple
                     || displayMode == .schedule {
                     listView(snapshot)
+                } else if displayMode == .bookshelf {
+                    bookshelfView(snapshot)
                 } else {
                     cardView(snapshot)
                 }
@@ -6689,6 +6711,10 @@ struct ContentView: View {
             .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(isPresented: $showingSettings, onDismiss: {
+            if pendingPomodoroAfterSettings {
+                pendingPomodoroAfterSettings = false
+                showingPomodoro = true
+            }
             refreshListNow()
             pomodoroSettings = PomodoroStore.loadSettings()
             settingsSessionActive = false
@@ -8102,9 +8128,13 @@ struct ContentView: View {
             // Directly to the Pomodoro screen, wherever the app
             // was left (list, settings, a site, records).
             browsingItem = nil
-            showingSettings = false
             showingRecords = false
-            showingPomodoro = true
+            if showingSettings {
+                pendingPomodoroAfterSettings = true
+                showingSettings = false
+            } else {
+                showingPomodoro = true
+            }
             return
         }
         if url.host == "task" {
@@ -10488,13 +10518,12 @@ struct ContentView: View {
     private var siteSettingsItems: [LinkItem] {
         let base = store.items.filter { item in
             item.isArchived != true &&
-            (siteNameSearch.isEmpty ||
-             item.title.localizedStandardContains(
-                siteNameSearch)) &&
-            (siteTagFilter == nil ||
-             (siteTagFilter == ""
-                ? item.tagNames.isEmpty
-                : item.tagNames.contains(siteTagFilter!))) &&
+            siteNameDomainFilter.matches(
+                title: item.title,
+                urlString: item.urlString) &&
+            SiteTagFilter.matches(
+                tagNames: item.tagNames,
+                selectedTag: siteTagFilter) &&
             (siteTimingFilterRaw == "all" ||
              (siteTimingFilterRaw == "excluded" ? item.isUpdateExcludedSite :
               (!item.isUpdateExcludedSite && store.effectiveTiming(for: item, global: globalCheckTiming).rawValue == siteTimingFilterRaw)))
@@ -10558,24 +10587,10 @@ struct ContentView: View {
             .disabled(uncheckedTodayItems.isEmpty || isBulkUpdateStartBlocked)
         }
         Section {
-            HStack {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                TextField("名前で検索", text: $siteNameSearch)
-                    .autocorrectionDisabled()
-                if !siteNameSearch.isEmpty {
-                    Button {
-                        siteNameSearch = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("検索を消す")
-                }
-            }
+            SiteNameDomainFilterDisclosure(
+                filter: $siteNameDomainFilter)
             if siteSettingsItems.isEmpty {
-                Text(siteTimingFilterRaw == "all" && siteTagFilter == nil && siteNameSearch.isEmpty ? "サイトはありません。" : "絞り込みに当てはまるサイトはありません。")
+                Text(siteTimingFilterRaw == "all" && siteTagFilter == nil && !siteNameDomainFilter.isActive ? "サイトはありません。" : "絞り込みに当てはまるサイトはありません。")
                     .foregroundStyle(.secondary)
             }
             ForEach(siteSettingsItems) { item in
@@ -11945,6 +11960,11 @@ struct ContentView: View {
     /// icon, name, duration, the update / page-count
     /// line and latest-check mark the simple list
     /// shows, and the timeline at the right edge.
+    /// A site with no start time and no estimate,
+    /// neither running, done, nor skipped, has no
+    /// start / complete icon to show, so its left
+    /// edge carries the site-kind mark (globe, or
+    /// book for a novel) instead of staying blank.
     /// Opening, swipes and the long press menu are
     /// the list's own, shared with the simple list.
     private func scheduleSiteRow(
@@ -11964,7 +11984,7 @@ struct ContentView: View {
         } else if let complete = completeAction(for: item) {
             icon = .complete(complete)
         } else {
-            icon = .none
+            icon = .site(isNovel: novelStore.isNovel(item))
         }
         let heldNumbers = heldNovelNumbers(for: item)
         return ScheduleRow(
@@ -12287,6 +12307,196 @@ struct ContentView: View {
             }
         }
         .refreshable { await pullToRefresh() }
+    }
+
+    /// The bookshelf form: one shelf row of spines,
+    /// left to right in the displayed order, scrolling
+    /// sideways. The entries are the snapshot's, so
+    /// the sort, tag filter, search, 今日の残りだけ
+    /// and 済み・やらないの表示 are the other forms'
+    /// own, and the sequence targets are the displayed
+    /// entries exactly as in the list and card forms.
+    /// A tap opens the site / edits the task and a
+    /// long press shows the same menu as the rows,
+    /// where 開始・完了・今日はやらない live; there
+    /// is no swipe action and no hand reordering here.
+    private func bookshelfView(
+        _ snapshot: ListRenderSnapshot
+    ) -> some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                ScrollView(.horizontal,
+                           showsIndicators: false) {
+                    LazyHStack(alignment: .bottom,
+                               spacing: 6) {
+                        ForEach(snapshot.entries) { entry in
+                            Group {
+                                switch entry {
+                                case .site(let item):
+                                    Button {
+                                        open(item)
+                                    } label: {
+                                        siteSpine(item)
+                                    }
+                                    .contextMenu {
+                                        itemMenu(item)
+                                    }
+                                case .task(let card):
+                                    Button {
+                                        openTaskOccurrence(
+                                            card,
+                                            navigationItems:
+                                                snapshot
+                                                .taskNavigationItems)
+                                    } label: {
+                                        taskSpine(card)
+                                    }
+                                    .contextMenu {
+                                        taskMenu(
+                                            card,
+                                            navigationItems:
+                                                snapshot
+                                                .taskNavigationItems)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .background(cardFrameReporter)
+                        }
+                    }
+                    .padding(.bottom, 8)
+                    .background(alignment: .bottom) {
+                        RoundedRectangle(cornerRadius: 4)
+                            .fill(Color.brown.opacity(0.35))
+                            .frame(height: 8)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.top, 4)
+                }
+                Color.clear
+                    .frame(height: 420)
+                    .contentShape(Rectangle())
+                    .highPriorityGesture(tagSwipeGesture)
+                    .accessibilityHidden(true)
+            }
+        }
+        .refreshable { await pullToRefresh() }
+    }
+
+    /// One site's spine. The numbers are the held
+    /// episode numbers the rows read (never counted
+    /// or read from files while drawing) for a novel
+    /// site, and the last update-check time for an
+    /// ordinary site, or for a novel site with no
+    /// held numbers yet.
+    private func siteSpine(_ item: LinkItem) -> BookshelfSpine {
+        let heldNumbers = heldNovelNumbers(for: item)
+        let difference = heldNumbers?.difference ?? 0
+        let numberLines: [String]
+        let numberLabel: String
+        if let progressText = heldNumbers?.progressText {
+            if let parenthesis =
+                progressText.firstIndex(of: "(") {
+                numberLines = [
+                    String(progressText[..<parenthesis]),
+                    String(progressText[parenthesis...])
+                ]
+            } else {
+                numberLines = [progressText]
+            }
+            numberLabel = "ページ数 \(progressText)"
+        } else if let lastCheckedAt = item.lastCheckedAt {
+            numberLines = [
+                lastCheckedAt.formatted(
+                    .dateTime.month(.twoDigits)
+                        .day(.twoDigits)),
+                timingTimeText(lastCheckedAt)
+            ]
+            numberLabel = lastCheckedText(lastCheckedAt)
+        } else {
+            numberLines = ["未確認"]
+            numberLabel = lastCheckedText(nil)
+        }
+        let mark: BookshelfSpineMark =
+            item.isDoneToday ? .done
+            : item.isSkippedToday ? .skipped
+            : item.isStartedToday ? .started
+            : item.isPinned ? .pinned : .none
+        var labelParts = [item.title]
+        if let markLabel = mark.label {
+            labelParts.append(markLabel)
+        }
+        if item.isOptionalSite {
+            labelParts.append("任意")
+        }
+        if item.isLinkBroken == true {
+            labelParts.append("リンク切れ")
+        }
+        if difference >= 1 {
+            labelParts.append(
+                "未読または未保存が\(difference)話あります")
+        }
+        labelParts.append(numberLabel)
+        return BookshelfSpine(
+            name: item.title,
+            mark: mark,
+            isOptional: item.isOptionalSite,
+            isLinkBroken: item.isLinkBroken == true,
+            novelDifference: difference,
+            numberLines: numberLines,
+            spineAccessibilityLabel:
+                labelParts.joined(separator: "、"),
+            isDimmed: item.isDoneToday
+                || item.isSkippedToday,
+            updateState: siteUpdateDisplayState(for: item),
+            prefetchProgressText:
+                prefetchProgressText(for: item),
+            onStopChecking: { stopCheckItem = item })
+    }
+
+    /// One task's spine: the scheduled start time and
+    /// the estimate, the values the row's schedule and
+    /// timing lines carry.
+    private func taskSpine(
+        _ card: TaskCardData
+    ) -> BookshelfSpine {
+        let effective = card.effective
+        var numberLines: [String] = []
+        var numberLabels: [String] = []
+        if effective.hasStartTime {
+            numberLines.append(effective.timeText)
+            numberLabels.append(
+                "開始時刻\(effective.timeText)")
+        }
+        if let estimate = effective.estimateMinutes {
+            numberLines.append("\(estimate)分")
+            numberLabels.append("目安\(estimate)分")
+        }
+        let mark: BookshelfSpineMark =
+            card.isCompleted ? .done
+            : card.isSkipped ? .skipped
+            : card.isExpired ? .expired
+            : (card.isPending
+               && card.occurrence.startedAt != nil)
+                ? .started : .none
+        var labelParts = [effective.text]
+        if let markLabel = mark.label {
+            labelParts.append(markLabel)
+        }
+        labelParts += numberLabels
+        return BookshelfSpine(
+            name: effective.text,
+            mark: mark,
+            isOptional: false,
+            isLinkBroken: false,
+            novelDifference: 0,
+            numberLines: numberLines,
+            spineAccessibilityLabel:
+                labelParts.joined(separator: "、"),
+            isDimmed: !(card.isPending && !card.isSkipped),
+            updateState: .idle,
+            prefetchProgressText: nil,
+            onStopChecking: nil)
     }
 
     private var listOverdueColor: RemainingOverdueColor {
@@ -13017,7 +13227,7 @@ struct ContentView: View {
         siteSettingsSortRaw = AppSettings.resetString(.siteSettingsSort)
         siteTimingFilterRaw = "all"
         siteTagFilter = nil
-        siteNameSearch = ""
+        siteNameDomainFilter = SiteNameDomainFilter()
         swipeSwapped = AppSettings.resetBool(.swipeSwapped)
         linkTaskAddAllowed = AppSettings.resetBool(.linkTaskAddAllowed)
         linkTaskAddConfirmation = AppSettings.resetBool(.linkTaskAddConfirmation)
@@ -17521,6 +17731,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.122", ["設定のサイト一覧とアーカイブ一覧で、名前とドメインで絞り込めるようにしました。", "表示形式に本棚を追加しました。", "予定一覧で、開始時刻も目安時間もないサイトにアイコンを表示するようにしました。", "予定一覧の空き時間が60分以上のとき、時間と分で表示するようにしました。", "小説で次の話へ移ったとき、標準の見た目がちらっと見えることがある問題を見直しました。", "小説で文字サイズを大きくしたとき、横スクロールになることがある問題を直しました。", "編集画面で実績終了時刻を入れられるようにしました。入れると、その時刻で完了になります。", "ポモドーロのLive Activityをタップしたとき、設定画面が表示されることがある問題を直しました。"]),
         ("7.121", ["更新中の並び順と一覧のスクロールを見直しました。", "小説の保存と話数の計算を見直しました。", "サイト確認と通知・ウィジェットの更新を見直しました。"]),
         ("7.120", ["ポモドーロのLive Activityを常に表示できるようにしました。設定はLive Activityの「ポモドーロ」にあります。"]),
         ("7.119", ["Live Activityで表示するタグを、未完了と開始中でそれぞれ選べるようにしました。", "「標準のバッジ対象」を「バッジの対象」に変えました。"]),
@@ -19017,39 +19228,27 @@ struct ArchiveListView: View {
     /// Same tag filter as the site settings list:
     /// nil shows every tag, "" tagless only.
     @State private var tagFilter: String? = nil
-    @State private var nameSearch = ""
+    /// Same name and domain filter as the site
+    /// settings list.
+    @State private var nameDomainFilter =
+        SiteNameDomainFilter()
     private var filteredItems: [LinkItem] {
         items.filter { item in
-            (nameSearch.isEmpty ||
-             item.title.localizedStandardContains(
-                nameSearch)) &&
-            (tagFilter == nil ||
-            (tagFilter == ""
-                ? item.tagNames.isEmpty
-                : item.tagNames.contains(tagFilter!)))
+            nameDomainFilter.matches(
+                title: item.title,
+                urlString: item.urlString) &&
+            SiteTagFilter.matches(
+                tagNames: item.tagNames,
+                selectedTag: tagFilter)
         }
     }
     var body: some View {
         NavigationStack {
             List {
-                HStack {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundStyle(.secondary)
-                    TextField("名前で検索", text: $nameSearch)
-                        .autocorrectionDisabled()
-                    if !nameSearch.isEmpty {
-                        Button {
-                            nameSearch = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("検索を消す")
-                    }
-                }
+                SiteNameDomainFilterDisclosure(
+                    filter: $nameDomainFilter)
                 if filteredItems.isEmpty {
-                    Text(tagFilter == nil && nameSearch.isEmpty
+                    Text(tagFilter == nil && !nameDomainFilter.isActive
                         ? "アーカイブはありません。"
                         : "絞り込みに当てはまるアーカイブはありません。")
                         .foregroundStyle(.secondary)
@@ -19338,13 +19537,46 @@ struct LinkRow: View {
 /// The schedule list's left icon: start while
 /// unstarted, complete once started, and the same
 /// finished marks as the other rows after that.
+/// A site that can neither start nor complete
+/// (no start time, no estimate, not running,
+/// done, or skipped) shows its kind instead:
+/// a globe, or a book for a novel. That mark is
+/// not a button of its own; tapping it opens the
+/// site, like tapping the rest of the row.
 enum ScheduleRowIcon {
     case start(() -> Void, Color?)
     case complete(() -> Void)
     case done
     case skipped
     case expired
+    case site(isNovel: Bool)
     case none
+}
+
+/// One schedule-list left icon at the shared size:
+/// the actionable start / complete buttons use it
+/// as their label, and the marks that do nothing
+/// on their own (done, skipped, expired, the
+/// site-kind mark, the free-time cup) use it
+/// directly, so every left icon is drawn the
+/// same way. Only the colour separates the
+/// actionable ones (teal / green) from the rest.
+private struct ScheduleRowStaticIcon: View {
+    let systemName: String
+    let color: Color
+    var label: String? = nil
+
+    @ViewBuilder
+    var body: some View {
+        let icon = Image(systemName: systemName)
+            .font(.title3)
+            .foregroundStyle(color)
+        if let label {
+            icon.accessibilityLabel(label)
+        } else {
+            icon
+        }
+    }
 }
 
 /// One schedule-list row, shared by tasks and sites:
@@ -19378,17 +19610,16 @@ struct ScheduleFreeTimeRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: "cup.and.saucer")
-                .font(.title3)
-                .foregroundStyle(palette.secondary)
+            ScheduleRowStaticIcon(
+                systemName: "cup.and.saucer",
+                color: palette.secondary)
                 .frame(width: iconWidth)
             VStack(alignment: .leading, spacing: 3) {
                 Text("空き時間")
                     .font(.body.weight(.semibold))
                     .foregroundStyle(palette.secondary)
                     .lineLimit(1)
-                Text(actualDurationText(
-                    freeTime.minutes * 60))
+                Text(freeTime.durationText)
                     .font(.caption)
                     .foregroundStyle(palette.secondary)
                     .lineLimit(1)
@@ -19430,7 +19661,7 @@ struct ScheduleFreeTimeRow: View {
                    height: timelineHeight)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(
-                "空き時間 \(actualDurationText(freeTime.minutes * 60))、\(timingTimeText(freeTime.start))から\(timingTimeText(freeTime.end))")
+                "空き時間 \(freeTime.durationText)、\(timingTimeText(freeTime.start))から\(timingTimeText(freeTime.end))")
         }
         .padding(.vertical, 1)
     }
@@ -19532,37 +19763,42 @@ struct ScheduleRow: View {
         switch icon {
         case .start(let action, let overdueColor):
             Button { action() } label: {
-                Image(systemName: "play.circle.fill")
-                    .font(.title3)
-                    .foregroundStyle(overdueColor ?? .teal)
+                ScheduleRowStaticIcon(
+                    systemName: "play.circle.fill",
+                    color: overdueColor ?? .teal)
             }
             .buttonStyle(.borderless)
             .fixedSize()
             .accessibilityLabel("\(iconAccessibilityName)を開始")
         case .complete(let action):
             Button { action() } label: {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.title3)
-                    .foregroundStyle(.green)
+                ScheduleRowStaticIcon(
+                    systemName: "checkmark.circle.fill",
+                    color: .green)
             }
             .buttonStyle(.borderless)
             .fixedSize()
             .accessibilityLabel("\(iconAccessibilityName)を完了")
         case .done:
-            Image(systemName: "checkmark.circle.fill")
-                .font(.title3)
-                .foregroundStyle(.green)
-                .accessibilityLabel("完了")
+            ScheduleRowStaticIcon(
+                systemName: "checkmark.circle.fill",
+                color: .green, label: "完了")
         case .skipped:
-            Image(systemName: "moon.fill")
-                .font(.title3)
-                .foregroundStyle(.indigo)
-                .accessibilityLabel("やらない")
+            ScheduleRowStaticIcon(
+                systemName: "moon.fill",
+                color: .indigo, label: "やらない")
         case .expired:
-            Image(systemName: "clock.badge.xmark")
-                .font(.title3)
-                .foregroundStyle(.red)
-                .accessibilityLabel("期限切れ")
+            ScheduleRowStaticIcon(
+                systemName: "clock.badge.xmark",
+                color: .red, label: "期限切れ")
+        case .site(let isNovel):
+            // The free-time cup's colour and size:
+            // muted, so it never reads as the teal
+            // start or green complete beside it.
+            ScheduleRowStaticIcon(
+                systemName: isNovel ? "book" : "globe",
+                color: palette.secondary,
+                label: isNovel ? "小説" : "サイト")
         case .none:
             Color.clear
         }
@@ -19753,6 +19989,242 @@ struct LinkCard: View {
     }
 }
 
+/// The state mark at the top of a bookshelf spine,
+/// in the rows' own shapes and colours: 完了 is the
+/// green check, やらない the indigo moon, 期限切れ
+/// the red clock, 開始中 the orange pause a running
+/// task row shows, and 固定中 the pin. A novel
+/// site's 新着 is the rows' blue dot, overlaid on
+/// the spine's corner beside this mark.
+enum BookshelfSpineMark {
+    case done, skipped, expired, started, pinned, none
+
+    var iconName: String? {
+        switch self {
+        case .done: return "checkmark.circle.fill"
+        case .skipped: return "moon.fill"
+        case .expired: return "clock.badge.xmark"
+        case .started: return "pause.circle.fill"
+        case .pinned: return "pin.fill"
+        case .none: return nil
+        }
+    }
+
+    var label: String? {
+        switch self {
+        case .done: return "完了"
+        case .skipped: return "やらない"
+        case .expired: return "期限切れ"
+        case .started: return "開始中"
+        case .pinned: return "固定中"
+        case .none: return nil
+        }
+    }
+}
+
+/// One spine on the bookshelf: the state mark at
+/// the top, the name written vertically in at most
+/// two columns (the first column on the right, the
+/// second on its left, a short name in one centred
+/// column, anything past two columns cut off with
+/// no ellipsis), and the numbers at the bottom.
+/// The width is fixed and the colour is the pale
+/// form of the name-derived colour the list icon
+/// uses. Every size is a scaled metric, so larger
+/// iPhone text makes the spine thicker and taller
+/// and the numbers larger with it, never smaller:
+/// at the standard size the spine is 60 wide (two
+/// body-size title columns plus padding) and 350
+/// tall (mark, eleven body-size characters a
+/// column, and two number lines).
+struct BookshelfSpine: View {
+    @Environment(\.themePalette) private var palette
+    @ScaledMetric(relativeTo: .body)
+    private var spineWidth: CGFloat = 60
+    @ScaledMetric(relativeTo: .body)
+    private var spineHeight: CGFloat = 350
+    @ScaledMetric(relativeTo: .body)
+    private var titleCellHeight: CGFloat = 22
+    @ScaledMetric(relativeTo: .body)
+    private var titleColumnWidth: CGFloat = 22
+    @ScaledMetric(relativeTo: .body)
+    private var markHeight: CGFloat = 24
+    @ScaledMetric(relativeTo: .caption2)
+    private var numberHeight: CGFloat = 30
+    /// Characters in one title column; two columns
+    /// at most, so a name shows its first 22
+    /// characters and the rest is cut off.
+    private let charactersPerColumn = 11
+
+    let name: String
+    let mark: BookshelfSpineMark
+    let isOptional: Bool
+    let isLinkBroken: Bool
+    var novelDifference: Int = 0
+    let numberLines: [String]
+    let spineAccessibilityLabel: String
+    let isDimmed: Bool
+    var updateState: SiteUpdateDisplayState = .idle
+    var prefetchProgressText: String? = nil
+    var onStopChecking: (() -> Void)? = nil
+
+    /// Title columns in display order, left to
+    /// right: the name's second column first, then
+    /// its first, as vertical Japanese reads. One
+    /// column while the name fits in it.
+    private var titleColumns: [[Character]] {
+        let characters = Array(
+            name.trimmingCharacters(
+                in: .whitespacesAndNewlines))
+        let first = Array(
+            characters.prefix(charactersPerColumn))
+        let second = Array(
+            characters.dropFirst(charactersPerColumn)
+                .prefix(charactersPerColumn))
+        return second.isEmpty ? [first] : [second, first]
+    }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            markView
+                .frame(height: markHeight)
+            if isOptional {
+                Text("任意")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(
+                        Color.orange.opacity(0.15),
+                        in: Capsule())
+            }
+            HStack(alignment: .top, spacing: 2) {
+                ForEach(
+                    Array(titleColumns.enumerated()),
+                    id: \.offset
+                ) { _, column in
+                    VStack(spacing: 0) {
+                        ForEach(
+                            Array(column.enumerated()),
+                            id: \.offset
+                        ) { _, character in
+                            Text(String(character))
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(palette.text)
+                                .rotationEffect(
+                                    Self.isSideways(character)
+                                        ? .degrees(90)
+                                        : .degrees(0))
+                                .frame(
+                                    width: titleColumnWidth,
+                                    height: titleCellHeight)
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+            Spacer(minLength: 0)
+            VStack(spacing: 1) {
+                ForEach(
+                    Array(numberLines.enumerated()),
+                    id: \.offset
+                ) { _, line in
+                    Text(line)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(palette.secondary)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+            }
+            .frame(height: numberHeight,
+                   alignment: .bottom)
+        }
+        .padding(.vertical, 10)
+        .padding(.horizontal, 6)
+        .frame(width: spineWidth, height: spineHeight)
+        .background(
+            palette.card.opacity(0.96),
+            in: RoundedRectangle(cornerRadius: 6))
+        .overlay {
+            RoundedRectangle(cornerRadius: 6)
+                .fill(nameDerivedColor(name)
+                    .opacity(0.22))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(nameDerivedColor(name)
+                    .opacity(0.45), lineWidth: 1)
+        }
+        .contentShape(Rectangle())
+        .opacity(updateState.showsSpinner ? 0.55
+                 : (isDimmed ? 0.5 : 1))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(spineAccessibilityLabel)
+        .overlay(alignment: .topTrailing) {
+            NovelUpdateDot(difference: novelDifference)
+                .padding(6)
+                .accessibilityHidden(true)
+        }
+        .overlay(alignment: .topLeading) {
+            if isLinkBroken {
+                Image(
+                    systemName:
+                        "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .padding(6)
+                    .accessibilityHidden(true)
+            }
+        }
+        .overlay {
+            SiteUpdateSpinnerOverlay(
+                state: updateState,
+                prefetchProgressText: prefetchProgressText,
+                onStop: onStopChecking)
+        }
+    }
+
+    @ViewBuilder
+    private var markView: some View {
+        if let iconName = mark.iconName {
+            Image(systemName: iconName)
+                .font(.body)
+                .foregroundStyle(markColor)
+        } else {
+            Color.clear
+        }
+    }
+
+    private var markColor: Color {
+        switch mark {
+        case .done: return .green
+        case .skipped: return .indigo
+        case .expired: return .red
+        case .started: return .orange
+        case .pinned, .none: return palette.secondary
+        }
+    }
+
+    /// Characters that lie on their side in vertical
+    /// writing, turned a quarter turn in the column.
+    private static func isSideways(
+        _ character: Character
+    ) -> Bool {
+        "ー－-〜~（()）「」『』【】〈〉《》"
+            .contains(character)
+    }
+}
+
+/// The colour a name maps to, shared by the list
+/// icon and the bookshelf spine (the spine uses
+/// its pale form), so a site keeps one colour
+/// between the display forms.
+func nameDerivedColor(_ name: String) -> Color {
+    let palette: [Color] = [.indigo, .teal, .orange, .pink, .green, .purple, .blue, .brown]
+    let value = name.unicodeScalars.reduce(0) { $0 + Int($1.value) }
+    return palette[value % palette.count]
+}
+
 /// Bottom line of a site row/card, shared by both layouts. One
 /// combined text (novel progress included, following the text
 /// instead of right-aligned) so it can use the full width to
@@ -19827,9 +20299,7 @@ struct LinkIcon: View {
     }
 
     private var color: Color {
-        let palette: [Color] = [.indigo, .teal, .orange, .pink, .green, .purple, .blue, .brown]
-        let value = item.title.unicodeScalars.reduce(0) { $0 + Int($1.value) }
-        return palette[value % palette.count]
+        nameDerivedColor(item.title)
     }
 }
 
@@ -20145,7 +20615,7 @@ struct LinkEditView: View {
                         canAddStart:
                             draft.initialActualStartedAt == nil,
                         canEditEnd:
-                            original?.isDoneToday == true)
+                            original?.isSkippedToday != true)
                 }
                 editTimingSection
                 Section("保存ページ") {
@@ -20683,6 +21153,29 @@ struct LinkEditView: View {
                             at: newEnd)
                     }
                 }
+            } else if let newEnd = draft.actualCompletedAt {
+                // An end entered while unfinished
+                // completes the site at that end,
+                // with the entered start as the
+                // actual start.
+                actualItem.actualStartedAt =
+                    draft.actualStartedAt
+                actualItem.doneAt = newEnd
+                actualItem.actualSeconds =
+                    editedActualSeconds(
+                        startedAt: draft.actualStartedAt,
+                        completedAt: newEnd)
+                actualItem.doneLogicalDay =
+                    DayBoundary
+                        .operationLogicalDay(at: newEnd)
+                actualItem.skippedAt = nil
+                actualItem.startedAt = nil
+                DoneHistoryStore.record(
+                    kind: .site, sourceID: original.id,
+                    name: finalTitle.isEmpty
+                        ? (url.host ?? "リンク")
+                        : finalTitle,
+                    at: newEnd)
             } else if let newStart = draft.actualStartedAt {
                 actualItem.applyStart(at: newStart)
                 DoneHistoryStore.remove(

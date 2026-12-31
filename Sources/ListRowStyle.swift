@@ -89,26 +89,183 @@ struct ListRowContentView: View {
 /// Search field row shared by the past list's detail
 /// conditions and the template list: magnifier, field, and
 /// a clear button while text is present. The query is
-/// caller state only and is never saved.
+/// caller state only and is never saved. Rows that sit
+/// beside a sibling field pass a label so the two fields
+/// stay tellable apart after text replaces the
+/// placeholder; the domain field also asks for the URL
+/// keyboard.
 struct ListSearchFieldRow: View {
     let placeholder: String
     @Binding var query: String
+    var label: String? = nil
+    var usesURLKeyboard = false
 
     var body: some View {
         HStack(spacing: 6) {
+            if let label {
+                Text(label)
+                    .fixedSize()
+            }
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(.secondary)
             TextField(placeholder, text: $query)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+                .keyboardType(usesURLKeyboard ? .URL : .default)
             if !query.isEmpty {
                 Button { query = "" } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("検索を消す")
+                .accessibilityLabel(label.map {
+                    "\($0)の検索を消す"
+                } ?? "検索を消す")
             }
         }
+    }
+}
+
+/// Name and domain filter shared by the site settings
+/// list and the archive list. Both fields are partial
+/// matches ignoring case, and a site must satisfy both
+/// when both are entered. The domain looks at the host
+/// part only, never the path. Caller state only; never
+/// saved.
+struct SiteNameDomainFilter {
+    var name = ""
+    var domain = ""
+
+    private var trimmedName: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var trimmedDomain: String {
+        domain.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var isActive: Bool {
+        !trimmedName.isEmpty || !trimmedDomain.isEmpty
+    }
+
+    /// What the closed disclosure row shows beside
+    /// 「絞り込み中」, e.g. 「ドメイン syosetu.com」.
+    var summaryText: String? {
+        var parts: [String] = []
+        if !trimmedName.isEmpty {
+            parts.append("名前 \(trimmedName)")
+        }
+        if !trimmedDomain.isEmpty {
+            parts.append("ドメイン \(trimmedDomain)")
+        }
+        return parts.isEmpty
+            ? nil : parts.joined(separator: "・")
+    }
+
+    func matches(title: String, urlString: String) -> Bool {
+        (trimmedName.isEmpty ||
+         title.localizedStandardContains(trimmedName)) &&
+        (trimmedDomain.isEmpty ||
+         Self.hostPart(of: urlString)
+            .localizedStandardContains(trimmedDomain))
+    }
+
+    /// The host part of a registered address. LinkItem.host
+    /// falls back to the whole urlString when no host can
+    /// be taken from it, so it cannot be used here: a
+    /// domain query would then match the path of such an
+    /// address. When URL gives no host (for example a
+    /// schemeless "example.com/path"), take the authority
+    /// part by hand instead: everything before the first
+    /// "/", "?" or "#", without user info or port.
+    static func hostPart(of urlString: String) -> String {
+        if let host = URL(string: urlString)?.host,
+           !host.isEmpty {
+            return host
+        }
+        var rest = urlString.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        if let schemeEnd = rest.range(of: "://") {
+            rest = String(rest[schemeEnd.upperBound...])
+        } else if rest.hasPrefix("//") {
+            rest = String(rest.dropFirst(2))
+        }
+        var authority = String(rest.prefix { character in
+            character != "/" && character != "?"
+                && character != "#"
+        })
+        if let atSign = authority.lastIndex(of: "@") {
+            authority = String(
+                authority[authority.index(after: atSign)...])
+        }
+        if authority.hasPrefix("["),
+           let closing = authority.firstIndex(of: "]") {
+            return String(authority[...closing])
+        }
+        if let colon = authority.firstIndex(of: ":") {
+            authority = String(authority[..<colon])
+        }
+        return authority
+    }
+}
+
+/// The closed-by-default 「絞り込み」 row shared by the
+/// site settings list and the archive list. Inside are
+/// only the name and domain fields, plus, while either
+/// holds text, one operation clearing both together.
+/// Tag and timing stay on their existing header icons.
+/// While closed with text left in a field, the row reads
+/// 「絞り込み中」 with the entered content, so a narrowed
+/// list never looks unfiltered.
+struct SiteNameDomainFilterDisclosure: View {
+    @Binding var filter: SiteNameDomainFilter
+    @State private var isExpanded = false
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $isExpanded) {
+            ListSearchFieldRow(placeholder: "名前で検索",
+                               query: $filter.name,
+                               label: "名前")
+            ListSearchFieldRow(placeholder: "ドメインで検索",
+                               query: $filter.domain,
+                               label: "ドメイン",
+                               usesURLKeyboard: true)
+            if filter.isActive {
+                Button {
+                    filter = SiteNameDomainFilter()
+                } label: {
+                    Label("名前とドメインをまとめて消す",
+                          systemImage: "xmark.circle")
+                }
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Text(!isExpanded && filter.isActive
+                     ? "絞り込み中" : "絞り込み")
+                    .fixedSize()
+                if !isExpanded, let summary = filter.summaryText {
+                    Spacer(minLength: 8)
+                    Text(summary)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+        }
+    }
+}
+
+/// Tag filter judgement shared by the site settings list
+/// and the archive list: nil shows every tag, "" shows
+/// tagless sites only, anything else is the one tag to
+/// show. The picker menus themselves stay at each screen,
+/// where their icons and placement differ.
+enum SiteTagFilter {
+    static func matches(tagNames: [String],
+                        selectedTag: String?) -> Bool {
+        guard let selectedTag else { return true }
+        return selectedTag.isEmpty
+            ? tagNames.isEmpty
+            : tagNames.contains(selectedTag)
     }
 }

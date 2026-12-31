@@ -6992,18 +6992,43 @@ enum NovelLinkDetector {
         // long URLs and wide elements wrap or shrink
         // instead of running off the side.
         let fontRule = settings.fontScale > 0
-            ? "html, body { max-width: 100% !important; overflow-x: hidden !important; } body { font-size: \(percent)% !important; line-height: 1.8 !important; overflow-wrap: anywhere !important; word-break: break-all !important; -webkit-text-size-adjust: 100% !important; } body p, body li, body h1, body h2, body h3 { max-width: 100% !important; overflow-wrap: anywhere !important; word-break: break-all !important; } body img { max-width: 100% !important; height: auto !important; }"
+            ? "html, body { max-width: 100% !important; overflow-x: hidden !important; } body { font-size: \(percent)% !important; line-height: 1.8 !important; overflow-wrap: anywhere !important; word-break: break-all !important; -webkit-text-size-adjust: 100% !important; } body p, body li, body h1, body h2, body h3, body div, body span, body pre, body blockquote { max-width: 100% !important; overflow-wrap: anywhere !important; word-break: break-all !important; box-sizing: border-box !important; } body table { max-width: 100% !important; table-layout: fixed !important; } body img { max-width: 100% !important; height: auto !important; }"
             : ""
+        // At document start there is no head yet,
+        // so the style lands on the document
+        // element; parsing can then drop or move
+        // it, and the site's own look shows until
+        // the post-load apply. Keep re-ensuring
+        // the style until the document is parsed:
+        // on DOMContentLoaded, and whenever the
+        // head changes before that.
         return """
         (function() {
           var id = 'pocket-novel-style';
-          var style = document.getElementById(id);
-          if (!style) {
-            style = document.createElement('style');
-            style.id = id;
-            (document.head || document.documentElement).appendChild(style);
+          var css = '\(fontRule) \(colorRules.replacingOccurrences(of: "\n", with: " "))';
+          function ensure() {
+            var style = document.getElementById(id);
+            if (!style) {
+              style = document.createElement('style');
+              style.id = id;
+            }
+            if (style.textContent !== css) {
+              style.textContent = css;
+            }
+            var parent = document.head || document.documentElement;
+            if (style.parentNode !== parent) {
+              parent.appendChild(style);
+            }
           }
-          style.textContent = '\(fontRule) \(colorRules.replacingOccurrences(of: "\n", with: " "))';
+          ensure();
+          if (document.readyState === 'loading') {
+            var observer = new MutationObserver(ensure);
+            observer.observe(document.documentElement, { childList: true, subtree: true });
+            document.addEventListener('DOMContentLoaded', function() {
+              ensure();
+              observer.disconnect();
+            });
+          }
           return true;
         })()
         """

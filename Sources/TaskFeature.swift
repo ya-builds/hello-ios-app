@@ -6394,6 +6394,37 @@ final class TaskStore: ObservableObject {
         var occurrence = occurrences[index]
         switch occurrence.status {
         case .pending:
+            if let completedAt {
+                // An end entered while unfinished
+                // completes the occurrence at that
+                // end, with the entered start as
+                // the actual start.
+                occurrence.status = .completed
+                occurrence.actualStartedAt =
+                    actualStartedAt
+                occurrence.completedAt = completedAt
+                occurrence.actualSeconds =
+                    editedActualSeconds(
+                        startedAt: actualStartedAt,
+                        completedAt: completedAt)
+                occurrence.finishedLogicalDay =
+                    DayBoundary.operationLogicalDay(
+                        at: completedAt)
+                occurrence.skippedAt = nil
+                occurrence.startedAt = nil
+                occurrences[index] = occurrence
+                save()
+                if let definition = currentState
+                    .displayDefinition(for: occurrence) {
+                    DoneHistoryStore.record(
+                        kind: .task, sourceID: cardID,
+                        name: EffectiveTaskValues(
+                            definition: definition,
+                            occurrence: occurrence).text,
+                        at: completedAt)
+                }
+                return
+            }
             if let actualStartedAt {
                 occurrence.applyStart(at: actualStartedAt)
             } else {
@@ -8789,7 +8820,8 @@ struct TaskOccurrenceEditView: View {
                             initialSnapshot.actualStartedAt == nil
                             && (card.isPending
                                 || card.isCompleted),
-                        canEditEnd: card.isCompleted)
+                        canEditEnd: card.isPending
+                                || card.isCompleted)
                 }
                 Section {
                     OptionalTaskDateRow(
