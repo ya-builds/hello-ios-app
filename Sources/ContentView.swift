@@ -895,6 +895,20 @@ struct ScheduleTimeline {
     var endIsLate: Bool = false
 }
 
+/// A schedule-list duration in minutes: 60分未満は
+/// 分だけ、60分以上はn時間m分 (mが0のときは
+/// n時間だけ). The free-time rows and the summary
+/// line at the top write the same form.
+func scheduleMinutesText(minutes: Int) -> String {
+    let value = max(0, minutes)
+    if value < 60 { return "\(value)分" }
+    let hours = value / 60
+    let rest = value % 60
+    return rest == 0
+        ? "\(hours)時間"
+        : "\(hours)時間\(rest)分"
+}
+
 /// Free time before one schedule-list entry: the
 /// previous entry's end to this entry's start,
 /// shown as its own row when it reaches the
@@ -907,15 +921,41 @@ struct ScheduleFreeTime {
     var minutes: Int {
         Int(end.timeIntervalSince(start) / 60)
     }
-    /// 60分未満は分だけ、60分以上はn時間m分
-    /// (mが0のときはn時間だけ)。
     var durationText: String {
-        if minutes < 60 { return "\(minutes)分" }
-        let hours = minutes / 60
-        let rest = minutes % 60
-        return rest == 0
-            ? "\(hours)時間"
-            : "\(hours)時間\(rest)分"
+        scheduleMinutesText(minutes: minutes)
+    }
+}
+
+/// The one summary line at the top of the schedule
+/// list. While anything is unstarted or running it
+/// totals the remaining estimate and the free time
+/// shown in the list, with the forecast finish; once
+/// nothing unfinished remains it totals the actual
+/// time and the free time between the completed
+/// entries instead, with the last completion time.
+struct ScheduleSummary {
+    enum Kind {
+        case unfinished
+        case completed
+    }
+    var kind: Kind
+    var workMinutes: Int
+    var freeMinutes: Int
+    var finishTime: Date?
+
+    var text: String {
+        let work = scheduleMinutesText(minutes: workMinutes)
+        let free = scheduleMinutesText(minutes: freeMinutes)
+        switch kind {
+        case .unfinished:
+            return "未完了 目安計 \(work)・空き計 \(free)"
+                + "・完了予定 "
+                + (finishTime.map(timingTimeText) ?? "—")
+        case .completed:
+            return "実績計 \(work)・空き計 \(free)"
+                + "・完了時刻 "
+                + (finishTime.map(timingTimeText) ?? "—")
+        }
     }
 }
 
@@ -1019,6 +1059,114 @@ enum ScheduleTimelineCalculator {
             }
         }
         return (timelines, freeTimes)
+    }
+
+    /// The summary line for the schedule list, from
+    /// the same stacking the rows show. The unfinished
+    /// form reads the displayed entries: an unstarted
+    /// entry counts its whole estimate, a running one
+    /// only what is left of it, the free total is the
+    /// free-time rows shown, and the forecast finish
+    /// is the last forecast end among the unfinished
+    /// entries with an estimate. The completed form
+    /// reads every entry under the tag filter, before
+    /// the 済み・やらない display hides or moves the
+    /// finished ones, so the line still shows when
+    /// they are hidden: the actual total is the
+    /// completed entries' recorded durations (seconds
+    /// below a minute dropped from the total), the
+    /// free total is the gaps between their actual
+    /// intervals that reach the configured minutes,
+    /// with overlapping intervals merged so no overlap
+    /// is subtracted twice, and the finish is the
+    /// last completion. No line when nothing is
+    /// unfinished and nothing is completed either.
+    static func summary(
+        displayedInputs: [ScheduleTimingInput],
+        timelines: [ScheduleTimeline?],
+        freeTimes: [ScheduleFreeTime?],
+        allInputs: [ScheduleTimingInput],
+        now: Date,
+        freeTimeMinutes: Int
+    ) -> ScheduleSummary? {
+        if allInputs.contains(where: {
+            $0.state == .unstarted || $0.state == .running
+        }) {
+            var remainingSeconds = 0
+            for input in displayedInputs {
+                guard let estimate = input.values.estimateMinutes
+                else { continue }
+                switch input.state {
+                case .unstarted:
+                    remainingSeconds += estimate * 60
+                case .running:
+                    if let startedAt =
+                        input.values.runningStartedAt {
+                        let elapsed = max(
+                            0,
+                            Int(now.timeIntervalSince(startedAt)))
+                        remainingSeconds += max(
+                            0, estimate * 60 - elapsed)
+                    } else {
+                        remainingSeconds += estimate * 60
+                    }
+                case .completed, .skipped:
+                    break
+                }
+            }
+            let finish = zip(displayedInputs, timelines)
+                .compactMap { input, timeline -> Date? in
+                    guard input.state == .unstarted
+                        || input.state == .running
+                    else { return nil }
+                    return timeline?.end
+                }
+                .max()
+            return ScheduleSummary(
+                kind: .unfinished,
+                workMinutes: remainingSeconds / 60,
+                freeMinutes: freeTimes
+                    .compactMap { $0?.minutes }
+                    .reduce(0, +),
+                finishTime: finish)
+        }
+        let completed = allInputs.filter {
+            $0.state == .completed
+        }
+        guard !completed.isEmpty else { return nil }
+        let actualSeconds = completed
+            .compactMap { $0.values.displayActualSeconds }
+            .reduce(0, +)
+        let intervals = completed
+            .compactMap { input -> (start: Date, end: Date)? in
+                guard let start = input.values.actualStartedAt,
+                      let end = input.values.completedAt,
+                      end >= start
+                else { return nil }
+                return (start: start, end: end)
+            }
+            .sorted { $0.start < $1.start }
+        var freeMinutes = 0
+        var mergedEnd: Date?
+        for interval in intervals {
+            if let end = mergedEnd {
+                let gap = interval.start.timeIntervalSince(end)
+                if gap >= TimeInterval(
+                    max(1, freeTimeMinutes) * 60) {
+                    freeMinutes += Int(gap / 60)
+                }
+                mergedEnd = max(end, interval.end)
+            } else {
+                mergedEnd = interval.end
+            }
+        }
+        return ScheduleSummary(
+            kind: .completed,
+            workMinutes: actualSeconds / 60,
+            freeMinutes: freeMinutes,
+            finishTime: completed
+                .compactMap { $0.values.completedAt }
+                .max())
     }
 
     /// An unstarted (or skipped) entry's planned
@@ -4981,8 +5129,19 @@ struct ContentView: View {
     /// Pomodoro sheet in the same turn as the
     /// settings dismissal loses the race and
     /// the settings sheet stays, so the open
-    /// waits for the settings onDismiss.
+    /// waits for the settings onDismiss. If
+    /// that dismissal notice never arrives
+    /// (seen on device in 7.122: the settings
+    /// sheet left open simply stayed), a
+    /// fallback in requestOpenPomodoro opens
+    /// the Pomodoro sheet anyway.
     @State private var pendingPomodoroAfterSettings = false
+    /// Generation of the latest Pomodoro open
+    /// request, so the fallback only acts for
+    /// that request and never resurrects an
+    /// older one after another destination
+    /// was chosen.
+    @State private var pomodoroOpenRequestGeneration = 0
     @State private var showingTimeouts = false
     @State private var showingAppGroupWarning = false
     @State private var didCheckAppGroup = false
@@ -5465,10 +5624,15 @@ struct ContentView: View {
     /// gathering, exactly as it applies over the other
     /// forms' order. The timeline stacking reads only
     /// these entries, so filtered-out rows never shift
-    /// the displayed ones.
+    /// the displayed ones. The summary line also gets
+    /// every entry's timing input from before that
+    /// display applies, in the same gathering, so its
+    /// completed form still totals the finished
+    /// entries while they are hidden.
     private func makeScheduleEntries(
         allCards: [TaskCardData]
-    ) -> [VisibleEntry] {
+    ) -> (entries: [VisibleEntry],
+          summaryInputs: [ScheduleTimingInput]) {
         let scheduleSites = store.sortedItems.filter {
             $0.isArchived != true
                 && matchesTagFilter(
@@ -5495,11 +5659,15 @@ struct ContentView: View {
         let inputs = ordered.map {
             scheduleTimingInput(for: $0)
         }
-        let upper = zip(ordered, inputs)
-            .filter { $1.isUpper }.map { $0.0 }
-        let lower = zip(ordered, inputs)
-            .filter { !$1.isUpper }.map { $0.0 }
-        return applyingDoneDisplay(to: upper + lower)
+        let pairs = Array(zip(ordered, inputs))
+        let upperPairs = pairs.filter { $0.1.isUpper }
+        let lowerPairs = pairs.filter { !$0.1.isUpper }
+        return (
+            entries: applyingDoneDisplay(
+                to: upperPairs.map { $0.0 }
+                    + lowerPairs.map { $0.0 }),
+            summaryInputs: upperPairs.map { $0.1 }
+                + lowerPairs.map { $0.1 })
     }
 
     /// Everything one list render needs, gathered once.
@@ -5534,6 +5702,15 @@ struct ContentView: View {
         var sequenceTaskCount: Int
         /// Stamps for the room background.
         var roomProgress: Int
+        /// Schedule list only, stacked once here for
+        /// this render in display order: each entry's
+        /// timing input, timeline and free time before
+        /// it, plus the summary line at the top. Empty
+        /// and nil in the other forms.
+        var scheduleInputByID: [UUID: ScheduleTimingInput]
+        var scheduleTimelineByID: [UUID: ScheduleTimeline?]
+        var scheduleFreeTimeByID: [UUID: ScheduleFreeTime?]
+        var scheduleSummary: ScheduleSummary?
     }
 
     private func makeListRenderSnapshot() -> ListRenderSnapshot {
@@ -5553,9 +5730,11 @@ struct ContentView: View {
         let taskCards = filteredVisibleTaskCards(
             allCards: allCards,
             todayTargetIDs: Set(taskTargets.map(\.id)))
-        let entries = displayMode == .schedule
+        let schedule = displayMode == .schedule
             ? makeScheduleEntries(allCards: allCards)
-            : makeVisibleEntries(
+            : nil
+        let entries = schedule?.entries
+            ?? makeVisibleEntries(
                 items: items, taskCards: taskCards)
         let counts = makeTagCounts(allCards: allCards)
         let timings = store.effectiveTimings(
@@ -5571,6 +5750,27 @@ struct ContentView: View {
         let targetCount = targets.count + taskTargets.count
         let badgeAllDone = isAllBadgeTargetsDone(
             targets: targets, taskTargets: taskTargets)
+        // The schedule list's timelines, stacked once
+        // for this render in display order. Stacking
+        // follows the upper gathering even when
+        // 済み・やらないの表示 moves finished entries
+        // below: they never shift the next entry, so
+        // the unfinished stacking is the same either way.
+        let scheduleInputs = schedule == nil
+            ? [] : entries.map { scheduleTimingInput(for: $0) }
+        let scheduleResult = ScheduleTimelineCalculator
+            .timelines(
+                for: scheduleInputs, now: listNow,
+                freeTimeMinutes: scheduleFreeTimeMinutes)
+        let scheduleSummary = schedule.map {
+            ScheduleTimelineCalculator.summary(
+                displayedInputs: scheduleInputs,
+                timelines: scheduleResult.timelines,
+                freeTimes: scheduleResult.freeTimes,
+                allInputs: $0.summaryInputs,
+                now: listNow,
+                freeTimeMinutes: scheduleFreeTimeMinutes)
+        } ?? nil
         return ListRenderSnapshot(
             entries: entries,
             taskNavigationItems: entries.compactMap { entry in
@@ -5615,7 +5815,20 @@ struct ContentView: View {
             sequenceTaskCount: entries.filter {
                 $0.siteID == nil && $0.isSequenceTarget
             }.count,
-            roomProgress: headerRoomProgress)
+            roomProgress: headerRoomProgress,
+            scheduleInputByID: Dictionary(
+                uniqueKeysWithValues: zip(
+                    entries, scheduleInputs
+                ).map { ($0.id, $1) }),
+            scheduleTimelineByID: Dictionary(
+                uniqueKeysWithValues: zip(
+                    entries, scheduleResult.timelines
+                ).map { ($0.id, $1) }),
+            scheduleFreeTimeByID: Dictionary(
+                uniqueKeysWithValues: zip(
+                    entries, scheduleResult.freeTimes
+                ).map { ($0.id, $1) }),
+            scheduleSummary: scheduleSummary)
     }
 
     /// One-line 「今日の一言＋写真」 row at the top of the list, with
@@ -5811,14 +6024,34 @@ struct ContentView: View {
                 }
                 Group {
                 if snapshot.entries.isEmpty {
-                    ContentUnavailableView(
-                        searchText.isEmpty ? "カードがありません" : "見つかりません",
-                        systemImage: "link",
-                        description: Text(hideDoneToday && snapshot.hiddenTodayCount > 0 && searchText.isEmpty ? "今日の分は消してあります。上のボタンや記録画面から戻せます。" : (searchText.isEmpty ? "検索バー横の＋から追加できます。" : "検索語を変えてみてください。"))
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .contentShape(Rectangle())
-                    .highPriorityGesture(tagSwipeGesture)
+                    VStack(spacing: 0) {
+                        // The schedule summary still shows
+                        // when every finished entry is
+                        // hidden and the list itself is
+                        // empty.
+                        if displayMode == .schedule,
+                           let summary =
+                            snapshot.scheduleSummary {
+                            ScheduleSummaryRow(summary: summary)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 3)
+                                .background(
+                                    RoundedRectangle(
+                                        cornerRadius: 14)
+                                        .fill(themePalette.card
+                                            .opacity(0.96)))
+                                .padding(.horizontal, 6)
+                                .padding(.top, 3)
+                        }
+                        ContentUnavailableView(
+                            searchText.isEmpty ? "カードがありません" : "見つかりません",
+                            systemImage: "link",
+                            description: Text(hideDoneToday && snapshot.hiddenTodayCount > 0 && searchText.isEmpty ? "今日の分は消してあります。上のボタンや記録画面から戻せます。" : (searchText.isEmpty ? "検索バー横の＋から追加できます。" : "検索語を変えてみてください。"))
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                        .highPriorityGesture(tagSwipeGesture)
+                    }
                 } else if displayMode == .list || displayMode == .simple
                     || displayMode == .schedule {
                     listView(snapshot)
@@ -6713,6 +6946,8 @@ struct ContentView: View {
         .sheet(isPresented: $showingSettings, onDismiss: {
             if pendingPomodoroAfterSettings {
                 pendingPomodoroAfterSettings = false
+                PomodoroDiagnostic.record(
+                    "ポモドーロ画面を開く 設定の閉じ終わり")
                 showingPomodoro = true
             }
             refreshListNow()
@@ -8116,6 +8351,14 @@ struct ContentView: View {
             pendingLockedURL = url
             return
         }
+        if url.host != "pomodoro" {
+            // Another destination was chosen, so a
+            // Pomodoro open still waiting for the
+            // settings sheet to close must not
+            // resurrect afterwards.
+            pendingPomodoroAfterSettings = false
+            pomodoroOpenRequestGeneration += 1
+        }
         if url.host == "add-task" {
             handleAddTaskLink(url)
             return
@@ -8127,14 +8370,7 @@ struct ContentView: View {
         if url.host == "pomodoro" {
             // Directly to the Pomodoro screen, wherever the app
             // was left (list, settings, a site, records).
-            browsingItem = nil
-            showingRecords = false
-            if showingSettings {
-                pendingPomodoroAfterSettings = true
-                showingSettings = false
-            } else {
-                showingPomodoro = true
-            }
+            requestOpenPomodoro(source: "リンク")
             return
         }
         if url.host == "task" {
@@ -9187,17 +9423,63 @@ struct ContentView: View {
     private func openPomodoroIfNeeded() {
         guard UserDefaults.standard.bool(forKey: "pocketLink.pendingOpenPomodoro") else { return }
         UserDefaults.standard.removeObject(forKey: "pocketLink.pendingOpenPomodoro")
-        browsingItem = nil
-        showingSettings = false
-        showingReminders = false
-        showingPomodoro = true
+        requestOpenPomodoro(source: "通知")
         removeTappedDeliveredNotification()
+    }
+
+    /// The one route to the Pomodoro screen from
+    /// outside it: the Dynamic Island and lock
+    /// screen link, a Pomodoro notification, and
+    /// a link held while the app was locked all
+    /// come through here, so the settings sheet
+    /// left open is handled the same way for
+    /// every entrance. The settings sheet closes
+    /// first and the Pomodoro sheet opens when
+    /// that dismissal finishes; if the dismissal
+    /// notice never arrives, the fallback opens
+    /// the Pomodoro sheet after one second
+    /// instead of leaving the last screen up.
+    /// The diagnostic log records which of the
+    /// two opened it.
+    private func requestOpenPomodoro(source: String) {
+        pomodoroOpenRequestGeneration += 1
+        let generation = pomodoroOpenRequestGeneration
+        browsingItem = nil
+        showingRecords = false
+        showingReminders = false
+        PomodoroDiagnostic.record(
+            "ポモドーロ画面を開く受付 経路=\(source) "
+                + "設定=\(showingSettings ? "開" : "閉")")
+        guard showingSettings else {
+            pendingPomodoroAfterSettings = false
+            showingPomodoro = true
+            return
+        }
+        pendingPomodoroAfterSettings = true
+        showingSettings = false
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1))
+            guard generation
+                    == pomodoroOpenRequestGeneration,
+                  pendingPomodoroAfterSettings
+            else { return }
+            pendingPomodoroAfterSettings = false
+            PomodoroDiagnostic.record(
+                "ポモドーロ画面を開く 保険 "
+                    + "設定=\(showingSettings ? "開" : "閉")")
+            showingPomodoro = true
+        }
     }
 
     private func openSettingsFromNotification() {
         let wasPending = UserDefaults.standard.bool(
             forKey: "pocketLink.pendingOpenSettings")
         UserDefaults.standard.removeObject(forKey: "pocketLink.pendingOpenSettings")
+        // Settings is the chosen destination, so a
+        // Pomodoro open waiting for the settings
+        // sheet to close must not resurrect.
+        pendingPomodoroAfterSettings = false
+        pomodoroOpenRequestGeneration += 1
         settingsTab = 4
         showingSettings = true
         if wasPending { removeTappedDeliveredNotification() }
@@ -9211,7 +9493,13 @@ struct ContentView: View {
         guard restoreSettingsAfterShortcutAt > 0 else { return }
         let age = Date().timeIntervalSince1970 - restoreSettingsAfterShortcutAt
         restoreSettingsAfterShortcutAt = 0
-        guard age >= 0, age < 30 * 60, !showingSettings, browsingItem == nil else { return }
+        // A Pomodoro open in flight wins over
+        // bringing settings back: reopening the
+        // settings sheet here would cancel its
+        // dismissal and leave the last screen up
+        // instead of the Pomodoro screen.
+        guard age >= 0, age < 30 * 60, !showingSettings, browsingItem == nil,
+              !pendingPomodoroAfterSettings, !showingPomodoro else { return }
         settingsTab = 4
         showingSettings = true
     }
@@ -12044,34 +12332,25 @@ struct ContentView: View {
     private func listView(
         _ snapshot: ListRenderSnapshot
     ) -> some View {
-        // The schedule list's timelines, stacked once
-        // for this render in display order. Stacking
-        // follows the upper gathering even when
-        // 済み・やらないの表示 moves finished entries
-        // below: they never shift the next entry, so
-        // the unfinished stacking is the same either way.
-        let scheduleInputs = displayMode == .schedule
-            ? snapshot.entries.map {
-                scheduleTimingInput(for: $0)
-            } : []
-        let scheduleResult = ScheduleTimelineCalculator
-            .timelines(
-                for: scheduleInputs, now: listNow,
-                freeTimeMinutes: scheduleFreeTimeMinutes)
-        let scheduleTimelines = scheduleResult.timelines
-        let scheduleFreeTimeByID = Dictionary(
-            uniqueKeysWithValues: zip(
-                snapshot.entries, scheduleResult.freeTimes
-            ).map { ($0.id, $1) })
-        let scheduleTimelineByID = Dictionary(
-            uniqueKeysWithValues: zip(
-                snapshot.entries, scheduleTimelines
-            ).map { ($0.id, $1) })
-        let scheduleInputByID = Dictionary(
-            uniqueKeysWithValues: zip(
-                snapshot.entries, scheduleInputs
-            ).map { ($0.id, $1) })
+        // The schedule list's timelines and summary
+        // line come stacked once in the snapshot.
+        let scheduleFreeTimeByID = snapshot.scheduleFreeTimeByID
+        let scheduleTimelineByID = snapshot.scheduleTimelineByID
+        let scheduleInputByID = snapshot.scheduleInputByID
         return List {
+            if displayMode == .schedule,
+               let summary = snapshot.scheduleSummary {
+                ScheduleSummaryRow(summary: summary)
+                    .listRowBackground(
+                        RoundedRectangle(cornerRadius: 14)
+                            .fill(themePalette.card.opacity(0.96))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3))
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(
+                        top: 3, leading: 14,
+                        bottom: 3, trailing: 14))
+            }
             ForEach(snapshot.entries) { entry in
                 if displayMode == .schedule,
                    let freeTime =
@@ -17731,6 +18010,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.123", ["予定一覧の一番上に、目安・空き時間・完了予定の合計を表示するようにしました。全部終わったら実績の合計を表示します。", "設定画面を開いたままポモドーロのDynamic Islandをタップしても、ポモドーロ画面が開くようにしました。"]),
         ("7.122", ["設定のサイト一覧とアーカイブ一覧で、名前とドメインで絞り込めるようにしました。", "表示形式に本棚を追加しました。", "予定一覧で、開始時刻も目安時間もないサイトにアイコンを表示するようにしました。", "予定一覧の空き時間が60分以上のとき、時間と分で表示するようにしました。", "小説で次の話へ移ったとき、標準の見た目がちらっと見えることがある問題を見直しました。", "小説で文字サイズを大きくしたとき、横スクロールになることがある問題を直しました。", "編集画面で実績終了時刻を入れられるようにしました。入れると、その時刻で完了になります。", "ポモドーロのLive Activityをタップしたとき、設定画面が表示されることがある問題を直しました。"]),
         ("7.121", ["更新中の並び順と一覧のスクロールを見直しました。", "小説の保存と話数の計算を見直しました。", "サイト確認と通知・ウィジェットの更新を見直しました。"]),
         ("7.120", ["ポモドーロのLive Activityを常に表示できるようにしました。設定はLive Activityの「ポモドーロ」にあります。"]),
@@ -19579,18 +19859,26 @@ private struct ScheduleRowStaticIcon: View {
     }
 }
 
-/// One schedule-list row, shared by tasks and sites:
-/// the start / complete icon on the left, the name
-/// (one line) over the duration (one line)
-/// in the middle, and the
-/// start / end timeline at the right edge. A site
-/// row adds the simple list's update / page-count
-/// line and latest-check mark under the duration;
-/// a task row keeps the two middle lines. Rows
-/// without a timeline keep the same right width empty
-/// so the names stay aligned. The timeline width
-/// grows with the text size instead of shrinking the
-/// times, so larger text makes the row taller.
+/// The summary line at the top of the schedule
+/// list, one line that shrinks a little rather
+/// than wrapping or truncating its totals.
+struct ScheduleSummaryRow: View {
+    @Environment(\.themePalette) private var palette
+    let summary: ScheduleSummary
+
+    var body: some View {
+        Text(summary.text)
+            .font(.subheadline.weight(.semibold))
+            .monospacedDigit()
+            .foregroundStyle(palette.text)
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 4)
+            .accessibilityLabel(summary.text)
+    }
+}
+
 /// One free-time row in the schedule list, the
 /// same shape as a schedule row: the label and
 /// length in the middle, a dashed timeline with
@@ -19667,6 +19955,18 @@ struct ScheduleFreeTimeRow: View {
     }
 }
 
+/// One schedule-list row, shared by tasks and sites:
+/// the start / complete icon on the left, the name
+/// (one line) over the duration (one line)
+/// in the middle, and the
+/// start / end timeline at the right edge. A site
+/// row adds the simple list's update / page-count
+/// line and latest-check mark under the duration;
+/// a task row keeps the two middle lines. Rows
+/// without a timeline keep the same right width empty
+/// so the names stay aligned. The timeline width
+/// grows with the text size instead of shrinking the
+/// times, so larger text makes the row taller.
 struct ScheduleRow: View {
     @Environment(\.themePalette) private var palette
     @ScaledMetric(relativeTo: .title3)
