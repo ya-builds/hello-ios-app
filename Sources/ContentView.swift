@@ -897,8 +897,8 @@ struct ScheduleTimeline {
 
 /// A schedule-list duration in minutes: 60分未満は
 /// 分だけ、60分以上はn時間m分 (mが0のときは
-/// n時間だけ). The free-time rows and the summary
-/// line at the top write the same form.
+/// n時間だけ). The free-time rows write this form,
+/// and the summary line's spoken form does too.
 func scheduleMinutesText(minutes: Int) -> String {
     let value = max(0, minutes)
     if value < 60 { return "\(value)分" }
@@ -907,6 +907,16 @@ func scheduleMinutesText(minutes: Int) -> String {
     return rest == 0
         ? "\(hours)時間"
         : "\(hours)時間\(rest)分"
+}
+
+/// The same duration as 時:分 (2:30, 0:45), the
+/// summary line's written form: short enough to
+/// stay on one line at large text sizes.
+func scheduleClockText(minutes: Int) -> String {
+    let value = max(0, minutes)
+    let rest = value % 60
+    return "\(value / 60):"
+        + (rest < 10 ? "0\(rest)" : "\(rest)")
 }
 
 /// Free time before one schedule-list entry: the
@@ -926,7 +936,7 @@ struct ScheduleFreeTime {
     }
 }
 
-/// The one summary line at the top of the schedule
+/// The one summary line fixed above the schedule
 /// list. While anything is unstarted or running it
 /// totals the remaining estimate and the free time
 /// shown in the list, with the forecast finish; once
@@ -944,8 +954,20 @@ struct ScheduleSummary {
     var finishTime: Date?
 
     var text: String {
-        let work = scheduleMinutesText(minutes: workMinutes)
-        let free = scheduleMinutesText(minutes: freeMinutes)
+        line(
+            work: scheduleClockText(minutes: workMinutes),
+            free: scheduleClockText(minutes: freeMinutes))
+    }
+
+    /// Spoken form, with the durations read out as
+    /// 時間・分 instead of 時:分.
+    var accessibilityText: String {
+        line(
+            work: scheduleMinutesText(minutes: workMinutes),
+            free: scheduleMinutesText(minutes: freeMinutes))
+    }
+
+    private func line(work: String, free: String) -> String {
         switch kind {
         case .unfinished:
             return "未完了 目安計 \(work)・空き計 \(free)"
@@ -6022,36 +6044,36 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                         .padding(.vertical, 4)
                 }
-                Group {
-                if snapshot.entries.isEmpty {
-                    VStack(spacing: 0) {
-                        // The schedule summary still shows
-                        // when every finished entry is
-                        // hidden and the list itself is
-                        // empty.
-                        if displayMode == .schedule,
-                           let summary =
-                            snapshot.scheduleSummary {
-                            ScheduleSummaryRow(summary: summary)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 3)
-                                .background(
-                                    RoundedRectangle(
-                                        cornerRadius: 14)
-                                        .fill(themePalette.card
-                                            .opacity(0.96)))
-                                .padding(.horizontal, 6)
-                                .padding(.top, 3)
-                        }
-                        ContentUnavailableView(
-                            searchText.isEmpty ? "カードがありません" : "見つかりません",
-                            systemImage: "link",
-                            description: Text(hideDoneToday && snapshot.hiddenTodayCount > 0 && searchText.isEmpty ? "今日の分は消してあります。上のボタンや記録画面から戻せます。" : (searchText.isEmpty ? "検索バー横の＋から追加できます。" : "検索語を変えてみてください。"))
-                        )
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                // The schedule summary is fixed above
+                // the list and does not scroll with it,
+                // so it also still shows when every
+                // finished entry is hidden and the list
+                // itself is empty.
+                if displayMode == .schedule,
+                   let summary = snapshot.scheduleSummary {
+                    ScheduleSummaryRow(summary: summary)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 3)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14)
+                                .fill(themePalette.card
+                                    .opacity(0.96)))
+                        .padding(.horizontal, 6)
+                        .padding(.top, 3)
+                        .padding(.bottom, 3)
                         .contentShape(Rectangle())
                         .highPriorityGesture(tagSwipeGesture)
-                    }
+                }
+                Group {
+                if snapshot.entries.isEmpty {
+                    ContentUnavailableView(
+                        searchText.isEmpty ? "カードがありません" : "見つかりません",
+                        systemImage: "link",
+                        description: Text(hideDoneToday && snapshot.hiddenTodayCount > 0 && searchText.isEmpty ? "今日の分は消してあります。上のボタンや記録画面から戻せます。" : (searchText.isEmpty ? "検索バー横の＋から追加できます。" : "検索語を変えてみてください。"))
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .highPriorityGesture(tagSwipeGesture)
                 } else if displayMode == .list || displayMode == .simple
                     || displayMode == .schedule {
                     listView(snapshot)
@@ -12338,19 +12360,6 @@ struct ContentView: View {
         let scheduleTimelineByID = snapshot.scheduleTimelineByID
         let scheduleInputByID = snapshot.scheduleInputByID
         return List {
-            if displayMode == .schedule,
-               let summary = snapshot.scheduleSummary {
-                ScheduleSummaryRow(summary: summary)
-                    .listRowBackground(
-                        RoundedRectangle(cornerRadius: 14)
-                            .fill(themePalette.card.opacity(0.96))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3))
-                    .listRowSeparator(.hidden)
-                    .listRowInsets(EdgeInsets(
-                        top: 3, leading: 14,
-                        bottom: 3, trailing: 14))
-            }
             ForEach(snapshot.entries) { entry in
                 if displayMode == .schedule,
                    let freeTime =
@@ -18010,6 +18019,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.124", ["予定一覧の合計を上に固定し、時間の表示を見やすくしました。"]),
         ("7.123", ["予定一覧の一番上に、目安・空き時間・完了予定の合計を表示するようにしました。全部終わったら実績の合計を表示します。", "設定画面を開いたままポモドーロのDynamic Islandをタップしても、ポモドーロ画面が開くようにしました。"]),
         ("7.122", ["設定のサイト一覧とアーカイブ一覧で、名前とドメインで絞り込めるようにしました。", "表示形式に本棚を追加しました。", "予定一覧で、開始時刻も目安時間もないサイトにアイコンを表示するようにしました。", "予定一覧の空き時間が60分以上のとき、時間と分で表示するようにしました。", "小説で次の話へ移ったとき、標準の見た目がちらっと見えることがある問題を見直しました。", "小説で文字サイズを大きくしたとき、横スクロールになることがある問題を直しました。", "編集画面で実績終了時刻を入れられるようにしました。入れると、その時刻で完了になります。", "ポモドーロのLive Activityをタップしたとき、設定画面が表示されることがある問題を直しました。"]),
         ("7.121", ["更新中の並び順と一覧のスクロールを見直しました。", "小説の保存と話数の計算を見直しました。", "サイト確認と通知・ウィジェットの更新を見直しました。"]),
@@ -19859,7 +19869,7 @@ private struct ScheduleRowStaticIcon: View {
     }
 }
 
-/// The summary line at the top of the schedule
+/// The summary line fixed above the schedule
 /// list, one line that shrinks a little rather
 /// than wrapping or truncating its totals.
 struct ScheduleSummaryRow: View {
@@ -19875,7 +19885,7 @@ struct ScheduleSummaryRow: View {
             .minimumScaleFactor(0.75)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.vertical, 4)
-            .accessibilityLabel(summary.text)
+            .accessibilityLabel(summary.accessibilityText)
     }
 }
 
