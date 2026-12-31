@@ -224,7 +224,7 @@ struct LinkItem: Identifiable, Codable, Equatable {
         self.isUpdateExcluded = isUpdateExcluded
         self.startHour = startHour.map { min(max($0, 0), 23) }
         self.startMinute = startMinute.map { min(max($0, 0), 59) }
-        self.estimateMinutes = estimateMinutes.map { min(max($0, 1), 1440) }
+        self.estimateMinutes = estimateMinutes.map { min(max($0, 0), 1440) }
         self.startedAt = startedAt
         self.lastActualSeconds = lastActualSeconds
         self.actualStartedAt = actualStartedAt
@@ -574,7 +574,7 @@ extension LinkItem {
             label: "サイトの開始時刻（分）", range: 0...59)
         estimateMinutes = container.tolerantOptionalInt(
             forKey: .estimateMinutes, label: "サイトの目安時間",
-            range: 1...1440)
+            range: 0...1440)
         startedAt = container.tolerantOptional(
             Date.self, forKey: .startedAt, label: "サイトの開始日時")
         lastActualSeconds = container.tolerantOptional(
@@ -10023,18 +10023,11 @@ struct ContentView: View {
                 }
             }
             .tint(.primary)
-            Stepper(
-                value: $scheduleFreeTimeMinutes,
-                in: 1...10080
-            ) {
-                HStack {
-                    Text(AppSettings.label(
-                        .scheduleFreeTimeMinutes))
-                    Spacer()
-                    Text("\(scheduleFreeTimeMinutes)分")
-                        .foregroundStyle(.secondary)
-                }
-            }
+            MinutesDurationField(
+                title: AppSettings.label(
+                    .scheduleFreeTimeMinutes),
+                minutes: $scheduleFreeTimeMinutes,
+                range: 1...10080)
             SettingsExplanationView("空き時間を表示する間隔：予定一覧で、予定と予定の間にこの分数以上の空きがあるところに、空き時間の行を出します。")
             Picker("並び替え", selection: $sortModeRaw) {
                 ForEach(AppSettings.choices(.sortMode),
@@ -18579,6 +18572,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.126", ["キャラクターをくまのテイストの絵にそろえ、野菜と果物のキャラクターを追加しました。", "小説画面のメニューで文字サイズを変えられるようにし、テキストの目次にも効くようにしました。", "画面全体を拡大する設定の名前を『サイトの表示倍率』に変えました。", "目安時間などの分入力を、00:30表示をタップして時・分ホイールで選ぶ形にしました。"]),
         ("7.125", ["リンクで追加からWebサイトを開いて、基準ページや目次ページとして登録できるようにしました。", "小説の次の話の取得と本文テキスト抽出を見直し、表示が待たされにくくしました。", "実績の開始・終了時刻を分単位で保存するようにしました。", "Dynamic Islandをタップしたとき、対応する画面を開くようにしました。", "復元や保存でデータが黙って上書き・削除されないよう、扱いを見直しました。"]),
         ("7.124", ["予定一覧の合計を上に固定し、時間の表示を見やすくしました。"]),
         ("7.123", ["予定一覧の一番上に、目安・空き時間・完了予定の合計を表示するようにしました。全部終わったら実績の合計を表示します。", "設定画面を開いたままポモドーロのDynamic Islandをタップしても、ポモドーロ画面が開くようにしました。"]),
@@ -19324,8 +19318,8 @@ struct RoomBackground: View {
     }
 }
 
-/// Large cute character portrait. The bear uses the app-icon artwork;
-/// other characters use the drawn figure at a large size.
+/// Large cute character portrait. Every character uses the
+/// artwork in the bear's taste at a large size.
 struct CharacterPortrait: View {
     let themeColor: Color
     let happy: Bool
@@ -19349,7 +19343,7 @@ struct CharacterPortrait: View {
                     .offset(x: -size * 0.72, y: -2)
             }
             Group {
-            if character == "bear", let image = BearPortraitImage.image {
+            if let image = CharacterImage.image(id: character) {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFit()
@@ -21220,7 +21214,7 @@ final class LinkEditDraft: ObservableObject {
     @Published var hasStartTime: Bool
     @Published var startTime: Date
     @Published var hasEstimate: Bool
-    @Published var estimateText: String
+    @Published var estimateMinutes: Int
     @Published var newTag = ""
     @Published var isFetchingTitle = false
     /// The site's identity from the start, so a
@@ -21294,7 +21288,7 @@ final class LinkEditDraft: ObservableObject {
             second: 0,
             of: Date()) ?? Date()
         hasEstimate = item?.estimateMinutes != nil
-        estimateText = String(item?.estimateMinutes ?? 10)
+        estimateMinutes = item?.estimateMinutes ?? 10
         savedPageDeleteMode = item?.savedPageDeleteScope ?? "never"
         skipRefetchIfSaved = item?.skipsRefetchIfSaved ?? true
         novelDisplayChoice =
@@ -21484,15 +21478,10 @@ struct LinkEditView: View {
                     }
                     Toggle("目安時間を設定", isOn: $draft.hasEstimate)
                     if draft.hasEstimate {
-                        HStack {
-                            Text("目安時間")
-                            Spacer()
-                            TextField("分", text: $draft.estimateText)
-                                .keyboardType(.numberPad)
-                                .multilineTextAlignment(.trailing)
-                                .frame(width: 80)
-                            Text("分").foregroundStyle(.secondary)
-                        }
+                        MinutesDurationField(
+                            title: "目安時間",
+                            minutes: $draft.estimateMinutes,
+                            range: 0...1440)
                     }
                     if let lastActual = original?.lastActualSeconds {
                         LabeledContent("前回の実際時間", value: actualDurationText(lastActual))
@@ -21929,12 +21918,11 @@ struct LinkEditView: View {
         }
         var estimateMinutes: Int?
         if draft.hasEstimate {
-            guard let estimate = Int(draft.estimateText.trimmingCharacters(in: .whitespacesAndNewlines)),
-                  (1...1440).contains(estimate) else {
-                draft.errorMessage = "目安時間は1分から1440分で入力してください。"
+            guard (0...1440).contains(draft.estimateMinutes) else {
+                draft.errorMessage = "目安時間は0分から1440分で入力してください。"
                 return
             }
-            estimateMinutes = estimate
+            estimateMinutes = draft.estimateMinutes
         }
         if !confirmedURLChange,
            urlChangeNeedsConfirmation {
@@ -24196,16 +24184,26 @@ enum NovelFailureContent {
     static func html(textDisplay: Bool) -> String {
         let name = textDisplay
             ? "NovelFailureText" : "NovelFailurePage"
+        // The shared wrapping rule is added here,
+        // the one place both fixed files pass
+        // through, so a long line wraps the same
+        // way as in the novel text itself.
+        let wrapStyle = "<style>body { "
+            + NovelTextWrapStyle.declarations
+            + " }</style>"
         if let url = Bundle.main.url(
             forResource: name, withExtension: "html"),
            let text = try? String(
                contentsOf: url, encoding: .utf8) {
-            return text
+            return text.replacingOccurrences(
+                of: "</head>",
+                with: wrapStyle + "</head>")
         }
         return """
         <!DOCTYPE html>
         <html lang="ja"><head><meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
+        \(wrapStyle)
         </head><body>
         <p>コンテンツの取得に失敗しました。</p>
         </body></html>
