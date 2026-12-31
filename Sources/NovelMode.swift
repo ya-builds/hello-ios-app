@@ -7687,7 +7687,7 @@ enum NovelLinkDetector {
         // long URLs and wide elements wrap or shrink
         // instead of running off the side.
         let fontRule = settings.fontScale > 0
-            ? "html, body { max-width: 100% !important; overflow-x: hidden !important; } body { font-size: \(percent)% !important; line-height: 1.8 !important; overflow-wrap: anywhere !important; word-break: break-all !important; -webkit-text-size-adjust: 100% !important; } body p, body li, body h1, body h2, body h3, body div, body span, body pre, body blockquote { max-width: 100% !important; overflow-wrap: anywhere !important; word-break: break-all !important; box-sizing: border-box !important; } body table { max-width: 100% !important; table-layout: fixed !important; } body img { max-width: 100% !important; height: auto !important; }"
+            ? "html, body { max-width: 100% !important; overflow-x: hidden !important; } body { font-size: \(percent)% !important; line-height: 1.8 !important; \(NovelTextWrapStyle.importantDeclarations) -webkit-text-size-adjust: 100% !important; } body p, body li, body h1, body h2, body h3, body div, body span, body pre, body blockquote { max-width: 100% !important; \(NovelTextWrapStyle.importantDeclarations) box-sizing: border-box !important; } body table { max-width: 100% !important; table-layout: fixed !important; } body img { max-width: 100% !important; height: auto !important; }"
             : ""
         // At document start there is no head yet,
         // so the style lands on the document

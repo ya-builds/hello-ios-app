@@ -7541,7 +7541,7 @@ struct TaskDefinitionEditView: View {
     @State private var isEnabled: Bool
     @State private var skipNextIfPendingExists: Bool
     @State private var hasEstimate: Bool
-    @State private var estimateText: String
+    @State private var estimateMinutes: Int
     @State private var hasStartTime: Bool
     @State private var deadlineKind: TaskDeadlineKind
     @State private var deadlineTime: Date
@@ -7683,9 +7683,9 @@ struct TaskDefinitionEditView: View {
         _hasEstimate = State(initialValue: definition == nil
             ? NewTaskDefaults.hasEstimate
             : definition?.estimateMinutes != nil)
-        _estimateText = State(initialValue: String(
+        _estimateMinutes = State(initialValue:
             definition?.estimateMinutes
-                ?? NewTaskDefaults.estimateMinutes))
+                ?? NewTaskDefaults.estimateMinutes)
         // A brand-new task starts with a start time at the
         // current time; an existing task (including one saved
         // before start times became optional) keeps the time
@@ -7801,11 +7801,8 @@ struct TaskDefinitionEditView: View {
         if let scheduleMessage = scheduleBinding.wrappedValue.validationMessage {
             return scheduleMessage
         }
-        if hasEstimate {
-            guard let estimate = Int(estimateText.trimmingCharacters(in: .whitespacesAndNewlines)),
-                  (0...1440).contains(estimate) else {
-                return "目安時間は0分から1440分で入力してください。"
-            }
+        if hasEstimate, !(0...1440).contains(estimateMinutes) {
+            return "目安時間は0分から1440分で入力してください。"
         }
         return nil
     }
@@ -7991,15 +7988,10 @@ struct TaskDefinitionEditView: View {
                     }
                     Toggle("目安時間を設定", isOn: $hasEstimate)
                     if hasEstimate {
-                        HStack {
-                            Text("目安時間")
-                            Spacer()
-                            TextField("分", text: $estimateText)
-                                .keyboardType(.numberPad)
-                                .multilineTextAlignment(.trailing)
-                                .frame(width: 80)
-                            Text("分").foregroundStyle(.secondary)
-                        }
+                        MinutesDurationField(
+                            title: "目安時間",
+                            minutes: $estimateMinutes,
+                            range: 0...1440)
                     }
                     if !isNewDraft,
                        let lastActual = definition?.lastActualSeconds {
@@ -8288,7 +8280,7 @@ struct TaskDefinitionEditView: View {
         isEnabled = template.repeatKind != .once
         skipNextIfPendingExists = template.skipsNextIfPendingExists
         hasEstimate = template.estimateMinutes != nil
-        estimateText = String(template.estimateMinutes ?? 10)
+        estimateMinutes = template.estimateMinutes ?? 10
         scheduledDateTime = DayBoundary.current.notificationStart(
             scheduledDay: logicalToday,
             hour: template.hour,
@@ -8378,9 +8370,7 @@ struct TaskDefinitionEditView: View {
             endDay: hasEndDay ? endDay : nil,
             isEnabled: repeatKind == .once ? false : isEnabled,
             createdAt: definition?.createdAt ?? Date(),
-            estimateMinutes: hasEstimate
-                ? Int(estimateText.trimmingCharacters(in: .whitespacesAndNewlines))
-                : nil,
+            estimateMinutes: hasEstimate ? estimateMinutes : nil,
             // A draft keeps its fresh ID (above) and none of
             // the source task's history.
             lastActualSeconds: isNewDraft
@@ -8434,9 +8424,7 @@ struct TaskDefinitionEditView: View {
             yearMonth: yearMonth,
             normalDayShift: normalDayShift,
             repeatStyleID: repeatStyleID,
-            estimateMinutes: hasEstimate
-                ? Int(estimateText.trimmingCharacters(in: .whitespacesAndNewlines))
-                : nil,
+            estimateMinutes: hasEstimate ? estimateMinutes : nil,
             skipNextIfPendingExists: skipNextIfPendingExists,
             photoFileName: photoFileName,
             createdAt: editingTemplate.createdAt,
@@ -8552,7 +8540,7 @@ struct TaskOccurrenceEditView: View {
     @State private var hasStartTime: Bool
     @State private var startTime: Date
     @State private var hasEstimate: Bool
-    @State private var estimateText: String
+    @State private var estimateMinutes: Int
     @State private var deadlineKind: TaskDeadlineKind
     @State private var deadlineTime: Date
     @State private var autoExpire: Bool
@@ -8590,7 +8578,7 @@ struct TaskOccurrenceEditView: View {
         var startHour: Int
         var startMinute: Int
         var hasEstimate: Bool
-        var estimateText: String
+        var estimateMinutes: Int
         var deadlineKind: TaskDeadlineKind
         var deadlineHour: Int
         var deadlineMinute: Int
@@ -8656,7 +8644,7 @@ struct TaskOccurrenceEditView: View {
             second: 0,
             of: Date()) ?? Date())
         _hasEstimate = State(initialValue: effective.estimateMinutes != nil)
-        _estimateText = State(initialValue: String(effective.estimateMinutes ?? 10))
+        _estimateMinutes = State(initialValue: effective.estimateMinutes ?? 10)
         _deadlineKind = State(initialValue: effective.storedDeadlineKind)
         _deadlineTime = State(initialValue: calendar.date(
             bySettingHour: effective.storedDeadlineHour ?? 23,
@@ -8702,7 +8690,7 @@ struct TaskOccurrenceEditView: View {
             startHour: effective.hour,
             startMinute: effective.minute,
             hasEstimate: effective.estimateMinutes != nil,
-            estimateText: String(effective.estimateMinutes ?? 10),
+            estimateMinutes: effective.estimateMinutes ?? 10,
             deadlineKind: effective.storedDeadlineKind,
             deadlineHour: effective.storedDeadlineHour ?? 23,
             deadlineMinute: effective.storedDeadlineMinute ?? 59,
@@ -8751,12 +8739,8 @@ struct TaskOccurrenceEditView: View {
                completedAt: actualCompletedAt) {
             return message
         }
-        if hasEstimate {
-            guard let estimate = Int(estimateText
-                    .trimmingCharacters(in: .whitespacesAndNewlines)),
-                  (0...1440).contains(estimate) else {
-                return "目安時間は0分から1440分で入力してください。"
-            }
+        if hasEstimate, !(0...1440).contains(estimateMinutes) {
+            return "目安時間は0分から1440分で入力してください。"
         }
         return nil
     }
@@ -8773,9 +8757,7 @@ struct TaskOccurrenceEditView: View {
             hasStartTime,
             startParts.hour ?? card.effective.hour,
             startParts.minute ?? card.effective.minute,
-            hasEstimate
-                ? Int(estimateText.trimmingCharacters(in: .whitespacesAndNewlines))
-                : nil,
+            hasEstimate ? estimateMinutes : nil,
             deadlineKind,
             deadlineKind == .time ? deadlineParts.hour : nil,
             deadlineKind == .time ? deadlineParts.minute : nil,
@@ -8807,7 +8789,7 @@ struct TaskOccurrenceEditView: View {
             startHour: startParts.hour ?? card.effective.hour,
             startMinute: startParts.minute ?? card.effective.minute,
             hasEstimate: hasEstimate,
-            estimateText: estimateText,
+            estimateMinutes: estimateMinutes,
             deadlineKind: deadlineKind,
             deadlineHour: deadlineParts.hour ?? 23,
             deadlineMinute: deadlineParts.minute ?? 59,
@@ -8856,9 +8838,7 @@ struct TaskOccurrenceEditView: View {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         parameters.memo = memo
         parameters.estimateMinutes = hasEstimate
-            ? Int(estimateText
-                .trimmingCharacters(in: .whitespacesAndNewlines))
-            : nil
+            ? estimateMinutes : nil
         // The date the link carries: a one-off task sends
         // its own day (the logical day its actual date and
         // start time fall in, as saving reads them; blank
@@ -9179,15 +9159,10 @@ struct TaskOccurrenceEditView: View {
                     }
                     Toggle("目安時間を設定", isOn: $hasEstimate)
                     if hasEstimate {
-                        HStack {
-                            Text("目安時間")
-                            Spacer()
-                            TextField("分", text: $estimateText)
-                                .keyboardType(.numberPad)
-                                .multilineTextAlignment(.trailing)
-                                .frame(width: 80)
-                            Text("分").foregroundStyle(.secondary)
-                        }
+                        MinutesDurationField(
+                            title: "目安時間",
+                            minutes: $estimateMinutes,
+                            range: 0...1440)
                     }
                 }
                 // Grouped so this Form stays within the

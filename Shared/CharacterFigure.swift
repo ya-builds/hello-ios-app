@@ -48,7 +48,14 @@ enum CharacterCatalog {
             Entry(id: "pumpkin", name: "かぼちゃ"),
             Entry(id: "corn", name: "とうもろこし"),
             Entry(id: "broccoli", name: "ブロッコリー"),
-            Entry(id: "eggplant", name: "なす")
+            Entry(id: "eggplant", name: "なす"),
+            Entry(id: "negi", name: "長ネギ"),
+            Entry(id: "cabbage", name: "キャベツ"),
+            Entry(id: "hakusai", name: "白菜"),
+            Entry(id: "tomato", name: "トマト"),
+            Entry(id: "cucumber", name: "きゅうり"),
+            Entry(id: "goya", name: "ゴーヤ"),
+            Entry(id: "komatsuna", name: "小松菜")
         ]),
         Group(title: "パン", entries: [
             Entry(id: "shokupan", name: "食パン", isFree: true),
@@ -91,7 +98,11 @@ enum CharacterCatalog {
             Entry(id: "grapes", name: "ぶどう"),
             Entry(id: "watermelon", name: "すいか"),
             Entry(id: "cherry", name: "さくらんぼ"),
-            Entry(id: "lemon", name: "レモン")
+            Entry(id: "lemon", name: "レモン"),
+            Entry(id: "melon", name: "メロン"),
+            Entry(id: "pear", name: "梨"),
+            Entry(id: "orange", name: "オレンジ"),
+            Entry(id: "pineapple", name: "パイナップル")
         ]),
         Group(title: "空・天気", entries: [
             Entry(id: "star", name: "ほし", isFree: true),
@@ -133,12 +144,14 @@ enum CharacterCatalog {
 
 /// The one shared drawing of every character, used by the app, the
 /// home/lock-screen widgets, Live Activities and Watch so a
-/// character looks the same everywhere. Drawn in a 100x110 design
-/// box and scaled to `size` (the width). The bear is the one
-/// exception: it uses the same portrait artwork as the main
-/// screen (`BearPortraitImage`, shared from Shared/) instead of a
-/// simplified drawn bear, so it does not look like a different
-/// character on small surfaces.
+/// character looks the same everywhere. Every character is the
+/// artwork in the bear's taste (`CharacterImage`, shared from
+/// Shared/), fitted in a 100x110 design box and scaled to `size`
+/// (the width). The drawn figures below remain only as the
+/// fallback for a character whose artwork cannot be loaded, so
+/// a character never disappears. The artwork has one fixed
+/// expression; the happy heart and sleeping Zzz overlays in
+/// `body` still apply on top of it.
 struct CharacterFigureView: View {
     var character: String = "bear"
     var size: CGFloat = 56
@@ -280,9 +293,21 @@ struct CharacterFigureView: View {
 
     // MARK: - Characters
 
-    // AnyView erasure: with 81 characters the opaque type of one
+    // AnyView erasure: with 92 characters the opaque type of one
     // switch over every figure is too large for the type checker.
     private var figure: AnyView {
+        // Pre-resized to this display size: handing the
+        // original bitmap to a small Live Activity
+        // presentation renders as a grey square there.
+        if let image = CharacterImage.image(
+            id: character,
+            fitting: CGSize(width: size, height: size * 1.1)) {
+            return AnyView(
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: size, height: size * 1.1))
+        }
         if Self.richSeriesIDs.contains(character) {
             return richFigure
         }

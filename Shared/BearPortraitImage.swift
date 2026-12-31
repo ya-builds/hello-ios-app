@@ -226,75 +226,12 @@ enum BearPortraitImage {
         return UIImage(data: data)
     }()
 
-    /// Resized copies keyed by their pixel size, so small
-    /// surfaces do not redraw the portrait on every render.
-    private static let resizedCache = NSCache<NSString, UIImage>()
-
-    /// The portrait pre-resized to fit `targetSize` points.
-    ///
-    /// Live Activities reject image assets larger than the
-    /// presentation they are shown in, and `.resizable()`
-    /// does not help: the full bitmap is what gets archived,
-    /// so the original portrait rendered as a grey square in
-    /// the Dynamic Island compact presentation. Drawing the
-    /// copy at the display size (at the highest iPhone pixel
-    /// scale, so it stays sharp) keeps the bitmap within the
-    /// presentation while showing the same artwork. A target
-    /// at least as large as the original returns the original
-    /// instead of upscaling it.
+    /// Pre-resized to the display size, through the
+    /// one resizing path every character shares
+    /// (`CharacterImage.resized`).
     static func image(fitting targetSize: CGSize) -> UIImage? {
-        guard let image,
-              targetSize.width > 0, targetSize.height > 0
-        else { return image }
-        let pixelScale: CGFloat = 3
-        let targetPixels = CGSize(
-            width: (targetSize.width * pixelScale).rounded(),
-            height: (targetSize.height * pixelScale).rounded())
-        let originalPixels = CGSize(
-            width: image.size.width * image.scale,
-            height: image.size.height * image.scale)
-        guard targetPixels.width < originalPixels.width,
-              targetPixels.height < originalPixels.height
-        else { return image }
-        let key = "\(Int(targetPixels.width))x\(Int(targetPixels.height))" as NSString
-        if let cached = resizedCache.object(forKey: key) {
-            return cached
-        }
-        // CoreGraphics instead of UIGraphicsImageRenderer:
-        // this file is shared with the Watch targets, where
-        // UIGraphicsImageRenderer is unavailable.
-        guard let cgImage = image.cgImage,
-              let context = CGContext(
-                data: nil,
-                width: Int(targetPixels.width),
-                height: Int(targetPixels.height),
-                bitsPerComponent: 8,
-                bytesPerRow: 0,
-                space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        else { return image }
-        context.interpolationQuality = .high
-        // Aspect-fit, centred, matching the scaledToFit
-        // the views apply to the original.
-        let scale = min(targetPixels.width / originalPixels.width,
-                        targetPixels.height / originalPixels.height)
-        let fitted = CGSize(width: originalPixels.width * scale,
-                            height: originalPixels.height * scale)
-        // Flip vertically so the portrait is not upside down
-        // in the Quartz coordinate system.
-        context.translateBy(x: 0, y: targetPixels.height)
-        context.scaleBy(x: 1, y: -1)
-        context.draw(cgImage, in: CGRect(
-            x: (targetPixels.width - fitted.width) / 2,
-            y: (targetPixels.height - fitted.height) / 2,
-            width: fitted.width, height: fitted.height))
-        guard let resizedCGImage = context.makeImage() else {
-            return image
-        }
-        let resized = UIImage(cgImage: resizedCGImage,
-                              scale: pixelScale,
-                              orientation: .up)
-        resizedCache.setObject(resized, forKey: key)
-        return resized
+        guard let image else { return nil }
+        return CharacterImage.resized(
+            image, cacheKey: "bear", fitting: targetSize)
     }
 }
