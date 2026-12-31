@@ -453,24 +453,12 @@ struct CharacterFigureView: View {
     // Animals
 
     private var bear: some View {
-        // Same artwork as the main screen, fitted inside the
-        // design box so small surfaces keep their planned width.
-        // The happy heart / sleeping Zzz overlays in `body` still
-        // apply on top of the image.
-        Group {
-            // Pre-resized to this display size: handing the
-            // original bitmap to a small Live Activity
-            // presentation renders as a grey square there.
-            if let image = BearPortraitImage.image(
-                fitting: CGSize(width: size, height: size * 1.1)) {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFit()
-            } else {
-                drawnBear
-            }
-        }
-        .frame(width: size, height: size * 1.1)
+        // Only reached when the artwork could not be loaded
+        // (`figure` already tried `CharacterImage` for the
+        // bear like every other character), so this is the
+        // drawn fallback.
+        drawnBear
+            .frame(width: size, height: size * 1.1)
     }
 
     /// Fallback if the embedded portrait cannot be decoded.

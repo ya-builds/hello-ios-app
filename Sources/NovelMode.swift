@@ -12524,7 +12524,7 @@ struct NovelDomainSettingsView: View {
     private var loginSection: some View {
         if !registeredSites.isEmpty {
             Section {
-                ForEach(registeredSites) { site in
+                ForEach(Array(registeredSites.prefix(3))) { site in
                     Button {
                         confirmationSite = site
                     } label: {
@@ -12548,7 +12548,7 @@ struct NovelDomainSettingsView: View {
             } header: {
                 Text("ログイン・確認")
             } footer: {
-                SettingsExplanationView("ログイン・確認：登録サイトを開いて進められます。Cookieはアプリのブラウザに保存され、更新確認や先取りでも使われます。ここで開いただけでは保存ページや続き位置は変わらず、閉じても自動更新しません。")
+                SettingsExplanationView("ログイン・確認：登録サイトを開いて進められます。Cookieはアプリのブラウザに保存され、更新確認や先取りでも使われます。ここで開いただけでは保存ページや続き位置は変わらず、閉じても自動更新しません。登録サイトが多い場合は先頭3件だけ表示します。")
             }
         }
     }

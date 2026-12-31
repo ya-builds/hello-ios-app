@@ -8,7 +8,11 @@ import UIKit
 /// The PNG has a transparent background so the character can sit directly
 /// in the room without a square card behind it.
 enum BearPortraitImage {
-    static let image: UIImage? = {
+    /// The PNG data only. The decoded image is made by
+    /// `CharacterImage` at the size each display needs,
+    /// so the original is not kept in memory just
+    /// because the bear exists.
+    static let data: Data? = {
         let base64 =
         "iVBORw0KGgoAAAANSUhEUgAAAUQAAAGWCAMAAAA3wgrQAAADAFBMVEX20K275dv2zKvNmXn758jS6c77uK7TpYWu07rQnIHmuJeu" +
         "1sLHmnvOoHz96MzIm4LJp4vN1LizzbWWZE7+89eRW0jYs5K4po/R2cfmyKvEmXvNx7Ly1bnQ49C6lnfNya7NooO6lnjTtJi7l3nF" +
@@ -222,16 +226,13 @@ enum BearPortraitImage {
         "gsRlaLTLFMI7ApE4O/j8efyimh31+PzzF8dXNHJUusG7CxAJxvc0NG7w+KnPX62T8O8XX/RezsVluBsQ6cmJBtBOx3VtYZ//6Kjd" +
         "fu96ar+HEHkocp04+0fxIgemP737eZ4u/x2DyOJnbP31r6sE3tx9/rsH8VrWJ4ifIH6CeGfW/wcbhtHMkL3xoQAAAABJRU5ErkJg" +
         "gg=="
-        guard let data = Data(base64Encoded: base64) else { return nil }
-        return UIImage(data: data)
+        return Data(base64Encoded: base64)
     }()
 
-    /// Pre-resized to the display size, through the
-    /// one resizing path every character shares
-    /// (`CharacterImage.resized`).
+    /// Decoded at the display size, through the one
+    /// loading path every character shares
+    /// (`CharacterImage`).
     static func image(fitting targetSize: CGSize) -> UIImage? {
-        guard let image else { return nil }
-        return CharacterImage.resized(
-            image, cacheKey: "bear", fitting: targetSize)
+        CharacterImage.image(id: "bear", fitting: targetSize)
     }
 }

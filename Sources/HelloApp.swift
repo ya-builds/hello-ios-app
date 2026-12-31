@@ -217,6 +217,39 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             NotificationCenter.default.post(name: Notification.Name("pocketLink.openSettings"), object: nil)
             return
         }
+        // A reminder opens its chosen site, or the list as it
+        // was left when it has none. Reminders delivered
+        // before the kind was recorded are recognised by
+        // their identifier, so they land in the same place.
+        if userInfo["kind"] as? String == "reminder"
+            || response.notification.request.identifier
+                .hasPrefix("reminder.") {
+            let defaults = UserDefaults.standard
+            defaults.removeObject(
+                forKey: "pocketLink.pendingOpenSettings")
+            if let linkID = userInfo["linkID"] as? String,
+               !linkID.isEmpty {
+                defaults.removeObject(
+                    forKey: "pocketLink.pendingOpenList")
+                defaults.set(
+                    linkID,
+                    forKey: "pocketLink.pendingOpenLinkID")
+                NotificationCenter.default.post(
+                    name: Notification.Name(
+                        "pocketLink.openPendingLink"),
+                    object: nil)
+            } else {
+                defaults.removeObject(
+                    forKey: "pocketLink.pendingOpenLinkID")
+                defaults.set(
+                    true, forKey: "pocketLink.pendingOpenList")
+                NotificationCenter.default.post(
+                    name: Notification.Name(
+                        "pocketLink.openList"),
+                    object: nil)
+            }
+            return
+        }
         if let linkID = response.notification.request.content.userInfo["linkID"] as? String, !linkID.isEmpty {
             UserDefaults.standard.set(linkID, forKey: "pocketLink.pendingOpenLinkID")
             NotificationCenter.default.post(name: Notification.Name("pocketLink.openPendingLink"), object: nil)

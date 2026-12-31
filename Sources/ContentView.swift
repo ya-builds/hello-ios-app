@@ -11624,6 +11624,10 @@ struct ContentView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("閉じる") { showingCharacter = false } } }
         }
+        // The grid loads a small image of every character;
+        // once the sheet closes, only the selected
+        // character's original stays in memory.
+        .onDisappear { CharacterImage.discardImages(except: characterRaw) }
     }
 
     /// One character in the grouped grid. Locked characters are
@@ -18554,6 +18558,12 @@ struct BulkTagView: View {
     let onApply: (Set<UUID>, Set<String>) -> Void
     @State private var selectedIDs: Set<UUID> = []
     @State private var selectedTags: Set<String> = []
+    private var selectedItemCount: Int {
+        items.filter { selectedIDs.contains($0.id) }.count
+    }
+    private var allItemsSelected: Bool {
+        !items.isEmpty && selectedItemCount == items.count
+    }
     var body: some View {
         NavigationStack {
             List {
@@ -18568,11 +18578,28 @@ struct BulkTagView: View {
                         }.padding(.vertical, 2)
                     }
                 }
-                Section("サイト") {
+                Section {
                     ForEach(items) { item in
                         Button { if selectedIDs.contains(item.id) { selectedIDs.remove(item.id) } else { selectedIDs.insert(item.id) } } label: {
                             HStack { Image(systemName: selectedIDs.contains(item.id) ? "checkmark.circle.fill" : "circle"); Text(item.title).foregroundStyle(.primary); Spacer() }
                         }
+                    }
+                } header: {
+                    HStack {
+                        Text("サイト（\(selectedItemCount)/\(items.count)件選択中）")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        Spacer()
+                        Button(allItemsSelected ? "全解除" : "全選択") {
+                            if allItemsSelected {
+                                selectedIDs.removeAll()
+                            } else {
+                                selectedIDs = Set(items.map(\.id))
+                            }
+                        }
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .disabled(items.isEmpty)
                     }
                 }
             }
@@ -18599,6 +18626,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.128", ["リマインダー通知をタップしたとき、開くサイトがなければ一覧を開くようにしました。", "キャラクター画像のメモリの持ち方を見直し、使っているものだけ持つようにしました。", "小説ドメイン設定のログイン・確認は、登録サイトを先頭3件だけ表示するようにしました。", "テキスト抽出に失敗したときの通知を、本文が表示された後に出すようにしました。", "一括タグ付けで、サイトを全部選んだり全部外したりできるようにしました。", "診断画面に使用メモリを表示するようにしました。"]),
         ("7.127", ["リマインダー通知をタップしたとき、開くサイトがなければ一覧を開くようにしました。", "タスクを取り込むとき、目安0分をそのまま残すようにしました。"]),
         ("7.126", ["キャラクターをくまのテイストの絵にそろえ、野菜と果物のキャラクターを追加しました。", "小説画面のメニューで文字サイズを変えられるようにし、テキストの目次にも効くようにしました。", "画面全体を拡大する設定の名前を『サイトの表示倍率』に変えました。", "目安時間などの分入力を、00:30表示をタップして時・分ホイールで選ぶ形にしました。"]),
         ("7.125", ["リンクで追加からWebサイトを開いて、基準ページや目次ページとして登録できるようにしました。", "小説の次の話の取得と本文テキスト抽出を見直し、表示が待たされにくくしました。", "実績の開始・終了時刻を分単位で保存するようにしました。", "Dynamic Islandをタップしたとき、対応する画面を開くようにしました。", "復元や保存でデータが黙って上書き・削除されないよう、扱いを見直しました。"]),
@@ -18906,7 +18934,8 @@ struct IconPreviewView: View {
         if let iconName {
             return UIImage(named: "\(iconName)60x60") ?? UIImage(named: iconName)
         }
-        return BearPortraitImage.image
+        return BearPortraitImage.image(
+            fitting: CGSize(width: size, height: size))
     }
 
     var body: some View {
@@ -19129,7 +19158,8 @@ struct IconOptionRow: View {
         if let iconName {
             return UIImage(named: "\(iconName)60x60") ?? UIImage(named: iconName)
         }
-        return BearPortraitImage.image
+        return BearPortraitImage.image(
+            fitting: CGSize(width: 48, height: 48))
     }
 
     var body: some View {
@@ -19371,7 +19401,13 @@ struct CharacterPortrait: View {
                     .offset(x: -size * 0.72, y: -2)
             }
             Group {
-            if let image = CharacterImage.image(id: character) {
+            // Decoded at this display size, so the small
+            // settings/selection displays never load the
+            // original; only the large main-screen display
+            // (at least the original's size) keeps it.
+            if let image = CharacterImage.image(
+                id: character,
+                fitting: CGSize(width: size * 0.86, height: size)) {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFit()
@@ -23394,6 +23430,38 @@ struct ReminderEditView: View {
     }
 }
 
+
+/// App memory measured from the process itself
+/// (phys_footprint), in one place so the row, the
+/// opened diagnostic and the copied text agree.
+enum AppMemoryUsage {
+    static var currentMB: Int { values.current }
+    static var summaryText: String {
+        let v = values
+        return "使用メモリ 現在 約\(v.current)MB／起動後最大 約\(v.lifetimeMax)MB"
+    }
+    private static var values: (current: Int, lifetimeMax: Int) {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<task_vm_info_data_t>.size
+                / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(
+                to: integer_t.self, capacity: Int(count)
+            ) {
+                task_info(
+                    mach_task_self_, task_flavor_t(TASK_VM_INFO),
+                    $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return (0, 0) }
+        let mb = 1024 * 1024
+        return (
+            Int(info.phys_footprint) / mb,
+            Int(info.ledger_phys_footprint_peak) / mb)
+    }
+}
+
 /// Diagnostic + reset sections of Settings -> Data, split out of
 /// ContentView to keep type checking fast.
 struct DataDiagnosticResetSectionsView: View {
@@ -23415,11 +23483,17 @@ struct DataDiagnosticResetSectionsView: View {
     @State private var diagnosticCopyToken = UUID()
     @State private var showingClearConfirm = false
     @State private var rebuildingLiveActivities = false
+    // Memory is read only when this screen appears,
+    // when the diagnostic is opened, and when copying;
+    // never on redraw or on a timer.
+    @State private var memoryCurrentMB = 0
+    @State private var memorySummaryText = ""
 
     /// Whole diagnostic for copying, in the same combined
     /// shape as before so a pasted log reads the same way.
     private var wholeDiagnosticText: String {
-        pageDiagnosticText + "\n--- ポモドーロ ---\n"
+        AppMemoryUsage.summaryText + "\n"
+            + pageDiagnosticText + "\n--- ポモドーロ ---\n"
             + pomodoroDiagnosticText
             + "\n--- 裏処理 ---\n"
             + backgroundDiagnosticText
@@ -23433,9 +23507,16 @@ struct DataDiagnosticResetSectionsView: View {
             || backgroundDiagnosticText != "まだありません。"
     }
 
+    private func refreshMemoryUsage() {
+        memoryCurrentMB = AppMemoryUsage.currentMB
+        memorySummaryText = AppMemoryUsage.summaryText
+    }
+
     var body: some View {
         Section {
-            DisclosureGroup("診断", isExpanded: $diagnosticExpanded) {
+            DisclosureGroup(isExpanded: $diagnosticExpanded) {
+                Text(memorySummaryText)
+                    .fixedSize(horizontal: false, vertical: true)
                 // The switches together at the top and
                 // the copy/delete row right under them:
                 // the diagnostic is mostly sent as it
@@ -23523,6 +23604,9 @@ struct DataDiagnosticResetSectionsView: View {
                 Text("ロック画面表示が一度消えて戻ることがあります。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            } label: {
+                Text("診断（使用メモリ 約\(memoryCurrentMB)MB）")
+                    .fixedSize(horizontal: false, vertical: true)
             }
             // On the row, not the section: a presentation
             // modifier on a Form section makes SwiftUI
@@ -23532,6 +23616,10 @@ struct DataDiagnosticResetSectionsView: View {
                 Button("消す", role: .destructive) { onClearDiagnostics() }
             } message: {
                 Text("サイト・保存ページとポモドーロ・Live Activityと裏処理の診断を消します。タスクや保存ページは消えません。消した診断は戻せません。")
+            }
+            .onAppear { refreshMemoryUsage() }
+            .onChange(of: diagnosticExpanded) { _, expanded in
+                if expanded { refreshMemoryUsage() }
             }
         }
         Section("初期化") {
@@ -24258,6 +24346,34 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         extractionFailureMessage: String?
     private var extractionFailureMessageToken =
         UUID()
+    /// A failure notice held until the display
+    /// it belongs to is actually on screen:
+    /// while the display gate is up, a display
+    /// load is still running, or a menu action
+    /// that will decide the display holds it,
+    /// the notice waits instead of appearing
+    /// over the spinner or the previous
+    /// display. The page it belongs to is
+    /// kept so a move to another episode can
+    /// drop it instead of carrying it over.
+    private var pendingExtractionFailurePageURL:
+        URL?
+    /// The episode the notice on screen
+    /// belongs to, so the queue notification
+    /// and the display side reporting the
+    /// same failure show it once, with the
+    /// five seconds counted from that one
+    /// display.
+    private var extractionFailureMessagePageURL:
+        URL?
+    /// Menu actions (テキスト抽出 / HTML再取得)
+    /// hold the notice from before their
+    /// extraction until the display they
+    /// decide is issued; the gate alone does
+    /// not cover them, because no gate is up
+    /// while the shown page is being read.
+    private var extractionFailureMessageHoldCount
+        = 0
     @Published var canGoBack = false
     @Published var canGoForward = false
     let webView: WKWebView
@@ -24912,6 +25028,10 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// rises and the navigation is recorded,
     /// like every other display entrance.
     func loadDisplayRequest(_ request: URLRequest) {
+        if let requestURL = request.url {
+            clearPendingExtractionFailureMessage(
+                unlessShowing: requestURL)
+        }
         showingNovelText = false
         showingFailureContent = false
         loadedFromArchive = false
@@ -24963,6 +25083,13 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     ) {
         guard novelGateHost != nil else { return }
         showingFailureContent = false
+        // A new display processing supersedes
+        // a held failure notice: a move to
+        // another episode must not carry the
+        // previous episode's notice over, and
+        // this processing's own extraction
+        // reports again if it fails.
+        pendingExtractionFailurePageURL = nil
         displayCoverGeneration += 1
         displayExtractionPending = extractionPending
         // Hide the web view itself in the same
@@ -25000,6 +25127,13 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 Date().timeIntervalSince(coverStartedAt)
             self.coverStartedAt = nil
         }
+        // The display is decided and on
+        // screen now: a held failure notice
+        // for it shows from here, so its
+        // five seconds run after the body
+        // text or page display, never over
+        // the spinner before them.
+        showPendingExtractionFailureMessage()
     }
 
     /// A display load replacing whatever the
@@ -25078,7 +25212,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             self.displayStage?.extractionSeconds +=
                 result.extractionSeconds
             if result.outcome == .failed {
-                self.showExtractionFailureMessage()
+                self.showExtractionFailureMessage(
+                    pageURL: pageURL)
             }
             var text = self.groupSavedNovelText(
                 expectedURL: pageURL)
@@ -25127,6 +25262,10 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         guard novelGateHost != nil,
               allowsSavedPageFallback
         else { return false }
+        if let pageURL {
+            clearPendingExtractionFailureMessage(
+                unlessShowing: pageURL)
+        }
         displayLoadGeneration += 1
         showingFailureContent = true
         showingNovelText = novelTextPriority
@@ -25304,9 +25443,112 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         }
     }
 
-    func showExtractionFailureMessage() {
+    /// The one entrance for the extraction
+    /// failure notice. Every reporter — the
+    /// extraction queue's notification, the
+    /// display entrances, the menu actions —
+    /// comes through here, so the notice is
+    /// held in one place while the display
+    /// it belongs to is not on screen yet
+    /// (gate up, display load running, or a
+    /// menu action holding it), and shown
+    /// at once over a page already being
+    /// read, as a background update's
+    /// failure is.
+    func showExtractionFailureMessage(
+        pageURL: URL
+    ) {
+        if isDisplayCovered || isLoading
+            || extractionFailureMessageHoldCount
+                > 0 {
+            pendingExtractionFailurePageURL =
+                pageURL
+            return
+        }
+        showExtractionFailureMessageNow(
+            pageURL: pageURL)
+    }
+
+    /// Holds the failure notice while a menu
+    /// action extracts and then decides the
+    /// display, so neither the queue
+    /// notification nor the action itself
+    /// puts the notice over the previous
+    /// display before the decided one shows.
+    func beginHoldingExtractionFailureMessage() {
+        extractionFailureMessageHoldCount += 1
+    }
+
+    func endHoldingExtractionFailureMessage() {
+        extractionFailureMessageHoldCount = max(
+            0, extractionFailureMessageHoldCount - 1)
+        // A display load the action issued is
+        // still running: the notice waits for
+        // it to finish (the gate lifting, or
+        // the load's terminal handling), as a
+        // covered display's does.
+        guard extractionFailureMessageHoldCount
+                == 0,
+              !isLoading
+        else { return }
+        showPendingExtractionFailureMessage()
+    }
+
+    /// Shows the held notice once the display
+    /// is on screen. Called where the gate
+    /// lifts and where a load ends with the
+    /// shown display staying, so every
+    /// terminal path releases it exactly
+    /// once.
+    private func showPendingExtractionFailureMessage() {
+        guard extractionFailureMessageHoldCount
+                == 0,
+              !isDisplayCovered,
+              let pageURL =
+                pendingExtractionFailurePageURL
+        else { return }
+        pendingExtractionFailurePageURL = nil
+        showExtractionFailureMessageNow(
+            pageURL: pageURL)
+    }
+
+    /// A display load for another episode
+    /// starting drops a held notice: it
+    /// belongs to the episode being left,
+    /// not to the one now showing.
+    private func clearPendingExtractionFailureMessage(
+        unlessShowing pageURL: URL
+    ) {
+        guard let pending =
+                pendingExtractionFailurePageURL,
+              PageArchiveStore.normalizedPageKey(
+                  pending)
+                  != PageArchiveStore
+                      .normalizedPageKey(pageURL)
+        else { return }
+        pendingExtractionFailurePageURL = nil
+    }
+
+    private func showExtractionFailureMessageNow(
+        pageURL: URL
+    ) {
+        // The queue notification and the
+        // display side both report the same
+        // failure: already showing for this
+        // episode is the one display, and its
+        // five seconds are not restarted.
+        if extractionFailureMessage != nil,
+           let shown =
+               extractionFailureMessagePageURL,
+           PageArchiveStore.normalizedPageKey(
+               shown)
+               == PageArchiveStore
+                   .normalizedPageKey(pageURL) {
+            return
+        }
         extractionFailureMessage =
             "テキスト抽出に失敗しました"
+        extractionFailureMessagePageURL = pageURL
         let token = UUID()
         extractionFailureMessageToken = token
         Task { @MainActor [weak self] in
@@ -25316,6 +25558,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                       == token
             else { return }
             self.extractionFailureMessage = nil
+            self.extractionFailureMessagePageURL =
+                nil
         }
     }
 
@@ -25389,6 +25633,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         _ record: NovelExtractedPage, pageURL: URL,
         showImages: Bool
     ) {
+        clearPendingExtractionFailureMessage(
+            unlessShowing: pageURL)
         displayLoadGeneration += 1
         supersedeDisplayCoverIfCovered()
         restoreOnlineAfterArchiveDisplay = false
@@ -26029,7 +26275,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                     if extractionResult.outcome
                         == .failed {
                         self
-                            .showExtractionFailureMessage()
+                            .showExtractionFailureMessage(
+                                pageURL: targetURL)
                     }
                     var text = self.groupSavedNovelText(
                         expectedURL: targetURL)
@@ -26318,6 +26565,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             return false
         }
         PageDiagnostic.record("本文取り出し=成功 " + String(html.count) + "文字")
+        clearPendingExtractionFailureMessage(
+            unlessShowing: saved.pageURL)
         archiveFallbackAttempted = true
         pageOrigin = .archive
         loadedFromArchive = true
@@ -26364,6 +26613,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// saved-page display and takes a novel
     /// domain slot like every manual load.
     func loadUnsavedPage(url: URL) {
+        clearPendingExtractionFailureMessage(
+            unlessShowing: url)
         endNetworkActivity()
         displayLoadGeneration += 1
         restoreOnlineAfterArchiveDisplay = false
@@ -26396,6 +26647,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         restoreOnlineAfterDisplay: Bool = false,
         preferNovelText: Bool? = nil
     ) -> Bool {
+        clearPendingExtractionFailureMessage(
+            unlessShowing: url)
         endNetworkActivity()
         // Every entrance shows the chosen display
         // method unless a caller names one: a
@@ -26455,6 +26708,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         _ record: NovelExtractedPage, url: URL,
         restoreOnlineAfterDisplay: Bool
     ) -> Bool {
+        clearPendingExtractionFailureMessage(
+            unlessShowing: url)
         displayLoadGeneration += 1
         supersedeDisplayCoverIfCovered()
         savedPageFallbackAttempted = false
@@ -26505,6 +26760,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         _ saved: (data: Data, pageURL: URL),
         restoreOnlineAfterDisplay: Bool = false
     ) -> Bool {
+        clearPendingExtractionFailureMessage(
+            unlessShowing: saved.pageURL)
         endNetworkActivity()
         displayLoadGeneration += 1
         supersedeDisplayCoverIfCovered()
@@ -26561,6 +26818,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         else {
             return false
         }
+        clearPendingExtractionFailureMessage(
+            unlessShowing: targetURL)
         // Shown because fetching failed: this
         // display stays offline, whatever display
         // switch came before it.
@@ -26700,6 +26959,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     ) {
         guard let targetURL = targetURL ?? webView.url ?? url
         else { return }
+        clearPendingExtractionFailureMessage(
+            unlessShowing: targetURL)
         // A checking-only page, and a check reload of an
         // open page, are automatic fetches; a reload the
         // user asked for on the shown page is theirs.
@@ -26838,6 +27099,14 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         } else if lastFinishedURL == nil,
                   !showingNovelText {
             loadFailed = true
+        }
+        // A replacement load still running
+        // releases a held notice when it
+        // finishes; with the shown display
+        // staying, it shows now instead of
+        // waiting for a gate that never lifts.
+        if !isLoading {
+            showPendingExtractionFailureMessage()
         }
         if pendingNetworkCheck {
             pendingNetworkCheck = false
@@ -27665,7 +27934,8 @@ struct BrowserView: View {
                         == PageArchiveStore
                             .normalizedPageKey(currentURL)
                 else { return }
-                page.showExtractionFailureMessage()
+                page.showExtractionFailureMessage(
+                    pageURL: failedURL)
             }
             .onDisappear {
                 novelController.stop(
@@ -28436,6 +28706,12 @@ private struct BrowserSiteMenuView: View, Equatable {
                         if state.hasArchive {
                             Button {
                                 Task { @MainActor in
+                                    page
+                                        .beginHoldingExtractionFailureMessage()
+                                    defer {
+                                        page
+                                            .endHoldingExtractionFailureMessage()
+                                    }
                                     let result = await
                                         NovelExtractionQueue
                                         .shared
@@ -28456,7 +28732,8 @@ private struct BrowserSiteMenuView: View, Equatable {
                                         // restore), not that
                                         // extraction failed.
                                         page
-                                            .showExtractionFailureMessage()
+                                            .showExtractionFailureMessage(
+                                                pageURL: pageURL)
                                     }
                                 }
                             } label: {
@@ -28482,6 +28759,12 @@ private struct BrowserSiteMenuView: View, Equatable {
                             pageURL: pageURL) != nil {
                             Button {
                                 Task { @MainActor in
+                                    page
+                                        .beginHoldingExtractionFailureMessage()
+                                    defer {
+                                        page
+                                            .endHoldingExtractionFailureMessage()
+                                    }
                                     let outcome = await
                                         NovelStore.shared
                                         .refetchSavedPage(
@@ -28511,7 +28794,8 @@ private struct BrowserSiteMenuView: View, Equatable {
                                             if result.outcome
                                                 == .failed {
                                                 page
-                                                    .showExtractionFailureMessage()
+                                                    .showExtractionFailureMessage(
+                                                        pageURL: pageURL)
                                             }
                                             if result.outcome
                                                 != .login,
