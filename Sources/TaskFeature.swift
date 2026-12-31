@@ -8777,9 +8777,26 @@ struct TaskOccurrenceEditView: View {
         }
     }
 
+    /// The validation reasons outside the actual
+    /// times, kept apart so the actual-time rows can
+    /// freeze while one of these stands yet stay
+    /// editable to correct the actual times
+    /// themselves. The combined message keeps the
+    /// order it always had: name, actual, estimate.
+    private var nameValidationMessage: String? {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty ? "名前を入力してください。" : nil
+    }
+
+    private var estimateValidationMessage: String? {
+        hasEstimate && !(0...1440).contains(estimateMinutes)
+            ? "目安時間は0分から1440分で入力してください。"
+            : nil
+    }
+
     private var validationMessage: String? {
-        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return "名前を入力してください。"
+        if let nameValidationMessage {
+            return nameValidationMessage
         }
         if mode == .editOccurrence,
            let message = actualTimingValidationMessage(
@@ -8787,10 +8804,52 @@ struct TaskOccurrenceEditView: View {
                completedAt: actualCompletedAt) {
             return message
         }
-        if hasEstimate, !(0...1440).contains(estimateMinutes) {
-            return "目安時間は0分から1440分で入力してください。"
+        return estimateValidationMessage
+    }
+
+    /// The start / complete action the toolbar icon
+    /// offers, judged from the actual values on
+    /// screen: no start yet offers start, a start
+    /// with no end offers complete, and an end
+    /// standing offers neither. A completed
+    /// occurrence whose end was cleared on screen
+    /// follows the screen values again; skipped and
+    /// expired occurrences never offer it.
+    private enum ActualTimingAction {
+        case start
+        case complete
+    }
+
+    private var actualTimingAction: ActualTimingAction? {
+        guard mode == .editOccurrence,
+              card.isPending || card.isCompleted,
+              actualCompletedAt == nil else { return nil }
+        return actualStartedAt == nil ? .start : .complete
+    }
+
+    /// The toolbar icon: stamps the actual start or
+    /// end with this moment (seconds zeroed, the
+    /// same form as every actual time; completing
+    /// never lands before a start corrected into
+    /// the future), then saves the whole screen
+    /// through the same `saveAll()` as the save
+    /// button and closes.
+    private func performActualTimingAction() {
+        guard validationMessage == nil,
+              let action = actualTimingAction else { return }
+        let now = dateWithSecondsZeroed(Date())
+        switch action {
+        case .start:
+            actualStartedAt = now
+            actualCompletedAt = nil
+        case .complete:
+            actualCompletedAt = max(
+                now,
+                optionalDateWithSecondsZeroed(actualStartedAt)
+                    ?? now)
         }
-        return nil
+        saveAll()
+        dismiss()
     }
 
     private func saveAll() {
@@ -9034,11 +9093,30 @@ struct TaskOccurrenceEditView: View {
                 }
                 if mode != .preview {
                     ToolbarItem(placement: .confirmationAction) {
-                        Button(mode == .createFromRepeat ? "作成" : "保存") {
-                            saveAll()
-                            dismiss()
+                        HStack(spacing: 16) {
+                            if let action = actualTimingAction {
+                                Button {
+                                    performActualTimingAction()
+                                } label: {
+                                    Image(systemName: action == .start
+                                        ? "play.circle.fill"
+                                        : "checkmark.circle.fill")
+                                        .foregroundStyle(
+                                            action == .start
+                                                ? Color.teal
+                                                : Color.green)
+                                }
+                                .disabled(validationMessage != nil)
+                                .accessibilityLabel(
+                                    action == .start
+                                        ? "開始" : "完了")
+                            }
+                            Button(mode == .createFromRepeat ? "作成" : "保存") {
+                                saveAll()
+                                dismiss()
+                            }
+                            .disabled(validationMessage != nil)
                         }
-                        .disabled(validationMessage != nil)
                     }
                 }
             }
@@ -9156,7 +9234,14 @@ struct TaskOccurrenceEditView: View {
                             && (card.isPending
                                 || card.isCompleted),
                         canEditEnd: card.isPending
-                                || card.isCompleted)
+                                || card.isCompleted,
+                        // While the name or the estimate
+                        // cannot be saved, the actual
+                        // rows freeze too; an actual-time
+                        // problem alone leaves them
+                        // editable so it can be corrected.
+                        isEnabled: nameValidationMessage == nil
+                            && estimateValidationMessage == nil)
                 }
                 Section {
                     OptionalTaskDateRow(

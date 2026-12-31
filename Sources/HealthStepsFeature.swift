@@ -46,7 +46,9 @@ struct HealthStepsState: Codable, Equatable {
     var mode: HealthStepsMode = .daily
     var goal: Int = 5_000
     /// Logical day the current run of the integration was turned on.
-    /// Steps before this day never earn points.
+    /// Kept as a record (and to seed the first segment); it is not a
+    /// lower bound for judging, which goes back 60 days regardless
+    /// of when the integration was on or off.
     var activatedLogicalDay: Date?
     var segments: [HealthStepsSegment] = []
     /// "daily|2026-12-24" / "weekly|2026-12-21" (Monday) keys that
@@ -347,7 +349,12 @@ final class HealthStepsStore: ObservableObject {
 
         let sameDayReenable = state.disabledLogicalDay == today && state.activatedLogicalDay != nil
         if !sameDayReenable {
-            // A fresh run: steps before today do not count.
+            // A fresh run records today as the activation day, but
+            // judging still goes back 60 days, including days before
+            // today and days while the integration was off. Segments
+            // before today are kept, so past periods are judged with
+            // the configuration that applied to them (the earliest
+            // segment for days before the first activation).
             let previousSegment = segment(forPeriodStart: today)
             let wasEnabledThisWeek = state.lastEnabledLogicalDay.map {
                 $0 >= Self.monday(of: today)
@@ -502,16 +509,26 @@ final class HealthStepsStore: ObservableObject {
         return formatter.string(from: logicalDay)
     }
 
-    private func periods(today: Date, activated: Date) -> [Period] {
+    /// How far back judging reaches: 60 days before today, whether
+    /// or not the integration was on then. This is the only lower
+    /// bound; the query start and the per-day counting both derive
+    /// from the periods built here.
+    private static let lookbackDays = 60
+
+    private func periods(today: Date) -> [Period] {
         let calendar = Calendar.current
-        // Far enough back to catch up after time away, without
-        // querying years of history on every launch.
-        let earliest = max(activated, calendar.date(byAdding: .day, value: -370, to: today) ?? today)
+        let earliest = calendar.date(
+            byAdding: .day, value: -Self.lookbackDays, to: today) ?? today
         var result: [Period] = []
         var cursor = earliest
         while cursor <= today {
-            guard let segment = segment(forPeriodStart: cursor)
-                    ?? state.segments.first(where: { $0.effectiveLogicalDay > cursor }) else { break }
+            // Days before the first segment (before the integration
+            // was first turned on) use that earliest segment; a state
+            // with no segments at all uses the selected configuration.
+            let segment = segment(forPeriodStart: cursor)
+                ?? state.segments.first(where: { $0.effectiveLogicalDay > cursor })
+                ?? HealthStepsSegment(
+                    effectiveLogicalDay: earliest, mode: state.mode, goal: state.goal)
             if segment.mode == .daily {
                 result.append(Period(startLogicalDay: cursor, mode: .daily, goal: segment.goal))
                 cursor = calendar.date(byAdding: .day, value: 1, to: cursor) ?? cursor
@@ -543,7 +560,7 @@ final class HealthStepsStore: ObservableObject {
     }
 
     private func performCheck(points: RewardPointsStore, boundary: DayBoundary) async -> [String] {
-        guard state.enabled, let activated = state.activatedLogicalDay else { return [] }
+        guard state.enabled else { return [] }
         // Another instance may have paid a period since this
         // store was created; the database ledger wins.
         state.awardedPeriodKeys = Array(
@@ -551,10 +568,13 @@ final class HealthStepsStore: ObservableObject {
                 .union(CoreDatabase.loadHealthAwards())).sorted()
         let calendar = Calendar.current
         let today = boundary.logicalDate(for: Date())
-        let periods = periods(today: today, activated: activated)
+        let periods = periods(today: today)
         guard let first = periods.first, let current = periods.last else { return [] }
 
-        let queryStartDay = max(first.startLogicalDay, activated)
+        // The first period's start is the query start. In weekly
+        // mode that is the Monday of the week containing the day
+        // 60 days ago, so a few extra days may be read.
+        let queryStartDay = first.startLogicalDay
         let queryEndDay = calendar.date(byAdding: .day, value: 1, to: today) ?? today
         let buckets: [String: Int?]
         do {
@@ -576,21 +596,25 @@ final class HealthStepsStore: ObservableObject {
             return []
         }
 
-        var messages: [String] = []
+        var awardedMessages: [String] = []
+        var awardedPointsTotal = 0
         var awarded = Set(state.awardedPeriodKeys)
-        // Every period from activation through the current one is
-        // judged here, oldest first. In particular the first check
-        // after rollover (morning launch / foreground) always judges
-        // yesterday in daily mode and last week in weekly mode, even
-        // if the app was not opened at all during that period. A
-        // period whose steps are not readable yet stays unawarded
-        // and is judged again on the next check.
+        // Every period from 60 days ago through the current one is
+        // judged here, oldest first, including days before the
+        // integration was turned on and days while it was off. In
+        // particular the first check after rollover (morning launch
+        // / foreground) always judges yesterday in daily mode and
+        // last week in weekly mode, even if the app was not opened
+        // at all during that period. A period whose steps are not
+        // readable yet stays unawarded and is judged again on the
+        // next check, while it is still within the 60 days.
         for period in periods {
-            let (steps, _) = steps(for: period, buckets: buckets, activated: activated, today: today)
+            let (steps, _) = steps(for: period, buckets: buckets, today: today)
             guard let steps, steps >= period.target, !awarded.contains(period.key) else { continue }
             // The points store also refuses a key it has already
             // paid, which covers backups restored in pieces.
             if points.award(key: "health|\(period.key)", points: period.mode.points) {
+                awardedPointsTotal += period.mode.points
                 let isCurrentPeriod = period.key == current.key
                 let previousStart = calendar.date(
                     byAdding: .day, value: -period.mode.periodDays,
@@ -598,21 +622,27 @@ final class HealthStepsStore: ObservableObject {
                 let isPreviousPeriod = period.startLogicalDay == previousStart
                 switch (period.mode, isCurrentPeriod, isPreviousPeriod) {
                 case (.daily, true, _):
-                    messages.append("歩数目標達成！ +1ポイント")
+                    awardedMessages.append("歩数目標達成！ +1ポイント")
                 case (.daily, false, true):
-                    messages.append("昨日の歩数目標達成！ +1ポイント")
+                    awardedMessages.append("昨日の歩数目標達成！ +1ポイント")
                 case (.daily, false, false):
-                    messages.append("\(period.startLogicalDay.formatted(.dateTime.month().day()))の歩数目標達成！ +1ポイント")
+                    awardedMessages.append("\(period.startLogicalDay.formatted(.dateTime.month().day()))の歩数目標達成！ +1ポイント")
                 case (.weekly, true, _):
-                    messages.append("今週の歩数目標達成！ +7ポイント")
+                    awardedMessages.append("今週の歩数目標達成！ +7ポイント")
                 case (.weekly, false, true):
-                    messages.append("先週の歩数目標達成！ +7ポイント")
+                    awardedMessages.append("先週の歩数目標達成！ +7ポイント")
                 case (.weekly, false, false):
-                    messages.append("\(period.startLogicalDay.formatted(.dateTime.month().day()))の週の歩数目標達成！ +7ポイント")
+                    awardedMessages.append("\(period.startLogicalDay.formatted(.dateTime.month().day()))の週の歩数目標達成！ +7ポイント")
                 }
             }
             awarded.insert(period.key)
         }
+        // Several periods paid at once (for example the first check
+        // after turning on, which can pay the past 60 days) are
+        // reported as one line instead of one line per period.
+        let messages = awardedMessages.count > 1
+            ? ["歩数の過去分で\(awardedPointsTotal)ポイント付きました"]
+            : awardedMessages
         if awarded != Set(state.awardedPeriodKeys) {
             state.awardedPeriodKeys = awarded.sorted()
         }
@@ -620,7 +650,7 @@ final class HealthStepsStore: ObservableObject {
         save()
 
         let (steps, hasUnavailableDay) = steps(
-            for: current, buckets: buckets, activated: activated, today: today)
+            for: current, buckets: buckets, today: today)
         currentSteps = steps
         currentTarget = current.target
         currentMode = current.mode
@@ -645,18 +675,18 @@ final class HealthStepsStore: ObservableObject {
         return messages
     }
 
-    /// Steps inside a period, counting only days from the day the
-    /// integration was turned on and not beyond today. Nil when no
-    /// day in the period has any step data at all.
+    /// Steps inside a period, counting every day of the period up
+    /// to today, including days before the integration was turned
+    /// on. Nil when no day in the period has any step data at all.
     private func steps(for period: Period, buckets: [String: Int?],
-                       activated: Date, today: Date) -> (steps: Int?, hasUnavailableDay: Bool) {
+                       today: Date) -> (steps: Int?, hasUnavailableDay: Bool) {
         let calendar = Calendar.current
         var total = 0
         var sawData = false
         var hasUnavailableDay = false
         for offset in 0..<period.mode.periodDays {
             guard let day = calendar.date(byAdding: .day, value: offset, to: period.startLogicalDay),
-                  day >= activated, day <= today else { continue }
+                  day <= today else { continue }
             if let value = buckets[Self.dayKey(day)] ?? nil {
                 total += value
                 sawData = true

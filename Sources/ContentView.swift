@@ -917,40 +917,95 @@ func actualTimingValidationMessage(
 /// One actual date-time row in an editor: a date-time
 /// picker with a clear button when a value is
 /// recorded, an empty field that tapping fills with
-/// the current moment when adding is allowed, and
+/// an initial moment when adding is allowed, and
 /// the same empty field without the tap when it is
-/// not. Clearing only the end returns the entry to
+/// not. The picker carries the selectable range the
+/// section derives from the other actual time, so
+/// an end before the start (or a start after the
+/// end) cannot be chosen in the first place.
+/// Clearing only the end returns the entry to
 /// running from the kept start, clearing both
-/// returns it to unstarted, and an end without a
-/// start is a validation error; the save paths land
+/// returns it to unstarted; the save paths land
 /// in the same state as undoing a completion.
 private struct ActualTimingRow: View {
     let label: String
     @Binding var value: Date?
     var canAdd: Bool
+    /// Selectable bounds from the other actual time;
+    /// nil on a side means unbounded there.
+    var minimumDate: Date? = nil
+    var maximumDate: Date? = nil
+    /// False while clearing this side alone would
+    /// leave an end without a start.
+    var canClear: Bool = true
+    /// The moment tapping the empty field fills in,
+    /// already inside the selectable range.
+    var initialDate: () -> Date = { Date() }
+
+    private var selection: Binding<Date> {
+        Binding(
+            get: { value ?? initialDate() },
+            set: { picked in
+                var date = dateWithSecondsZeroed(picked)
+                if let minimumDate {
+                    date = max(date, dateWithSecondsZeroed(
+                        minimumDate))
+                }
+                if let maximumDate {
+                    date = min(date, dateWithSecondsZeroed(
+                        maximumDate))
+                }
+                value = date
+            })
+    }
+
+    @ViewBuilder
+    private var picker: some View {
+        if let minimumDate, let maximumDate {
+            DatePicker(
+                "", selection: selection,
+                in: dateWithSecondsZeroed(minimumDate)...dateWithSecondsZeroed(maximumDate),
+                displayedComponents: [.date, .hourAndMinute])
+                .labelsHidden()
+        } else if let minimumDate {
+            DatePicker(
+                "", selection: selection,
+                in: dateWithSecondsZeroed(minimumDate)...,
+                displayedComponents: [.date, .hourAndMinute])
+                .labelsHidden()
+        } else if let maximumDate {
+            DatePicker(
+                "", selection: selection,
+                in: ...dateWithSecondsZeroed(maximumDate),
+                displayedComponents: [.date, .hourAndMinute])
+                .labelsHidden()
+        } else {
+            DatePicker(
+                "", selection: selection,
+                displayedComponents: [.date, .hourAndMinute])
+                .labelsHidden()
+        }
+    }
 
     var body: some View {
         HStack {
             Text(label)
             Spacer()
             if value != nil {
-                DatePicker(
-                    "", selection: Binding(
-                        get: { value ?? Date() },
-                        set: { value = dateWithSecondsZeroed($0) }),
-                    displayedComponents: [.date, .hourAndMinute])
-                    .labelsHidden()
-                Button {
-                    value = nil
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
+                picker
+                if canClear {
+                    Button {
+                        value = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(label)を消す")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("\(label)を消す")
             } else if canAdd {
                 Button {
-                    value = dateWithSecondsZeroed(Date())
+                    value = dateWithSecondsZeroed(initialDate())
                 } label: {
                     Text("")
                         .frame(minWidth: 110, minHeight: 28)
@@ -977,21 +1032,59 @@ private struct ActualTimingRow: View {
 /// the actual start and end in the same form.
 /// Entering an end while unfinished completes the
 /// entry at that end (`canEditEnd` says whether
-/// entering one is offered at all).
+/// entering one is offered at all). The two rows
+/// bound each other here, in the one shared place:
+/// no end can be entered while the start is blank,
+/// the end is selectable only at or after the
+/// start, the start only at or before the end, and
+/// the start cannot be cleared alone while an end
+/// stands. An old record that already holds an end
+/// without a start can still edit or clear that end
+/// and add a start at or before it, and a pair that
+/// is already start-after-end is left unbounded so
+/// it can be corrected, with the save-time
+/// validation still stopping it until it is.
+/// `isEnabled` false freezes both rows (the task
+/// editor uses it while another field cannot be
+/// saved); the site editor leaves it enabled.
 struct ActualTimingEditSection: View {
     @Binding var startedAt: Date?
     @Binding var completedAt: Date?
     var canAddStart: Bool
     var canEditEnd: Bool
+    var isEnabled: Bool = true
+
+    /// A pair already out of order when the editor
+    /// opened (or left so by old data): the ranges
+    /// stay off so either side can be moved back
+    /// into order instead of being trapped.
+    private var hasOutOfOrderPair: Bool {
+        guard let startedAt = optionalDateWithSecondsZeroed(
+                startedAt),
+              let completedAt = optionalDateWithSecondsZeroed(
+                completedAt) else { return false }
+        return startedAt > completedAt
+    }
 
     var body: some View {
         Section("実績") {
             ActualTimingRow(
                 label: "実績開始時刻", value: $startedAt,
-                canAdd: canAddStart)
+                canAdd: canAddStart,
+                maximumDate: hasOutOfOrderPair
+                    ? nil : completedAt,
+                canClear: completedAt == nil,
+                initialDate: {
+                    min(Date(), completedAt ?? Date())
+                })
             ActualTimingRow(
                 label: "実績終了時刻", value: $completedAt,
-                canAdd: canEditEnd)
+                canAdd: canEditEnd && startedAt != nil,
+                minimumDate: hasOutOfOrderPair
+                    ? nil : startedAt,
+                initialDate: {
+                    max(Date(), startedAt ?? Date())
+                })
             if let actual = editedActualSeconds(
                 startedAt: startedAt,
                 completedAt: completedAt) {
@@ -1000,6 +1093,7 @@ struct ActualTimingEditSection: View {
                     value: actualDurationText(actual))
             }
         }
+        .disabled(!isEnabled)
     }
 }
 
@@ -19055,6 +19149,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.130", ["タスクの編集画面で、開始・完了をその場で記録できるようにしました。", "ヘルスケアの歩数は、オンにする前の分も含めて60日前まで判定するようにしました。"]),
         ("7.129", ["小説画面のメニューがちらちらする問題を直しました。", "サイトの全更新を見直し、更新中でも画面操作が返りやすくしました。"]),
         ("7.128", ["リマインダー通知をタップしたとき、開くサイトがなければ一覧を開くようにしました。", "キャラクター画像のメモリの持ち方を見直し、使っているものだけ持つようにしました。", "小説ドメイン設定のログイン・確認は、登録サイトを先頭3件だけ表示するようにしました。", "テキスト抽出に失敗したときの通知を、本文が表示された後に出すようにしました。", "一括タグ付けで、サイトを全部選んだり全部外したりできるようにしました。", "診断画面に使用メモリを表示するようにしました。"]),
         ("7.127", ["リマインダー通知をタップしたとき、開くサイトがなければ一覧を開くようにしました。", "タスクを取り込むとき、目安0分をそのまま残すようにしました。"]),
