@@ -16,7 +16,7 @@ import Foundation
 /// same way, just without recording (the ordinary on-device loads
 /// rely on that: a broken field falls back to its initial value
 /// and the rest keeps loading).
-final class DecodeIssueCollector {
+final class DecodeIssueCollector: @unchecked Sendable {
     /// Labels of fields whose key was absent.
     var missing: [String] = []
     /// Labels of fields whose value was present but could not be

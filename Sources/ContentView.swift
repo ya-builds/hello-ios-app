@@ -25216,7 +25216,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         func flush() {
             webView.callAsyncJavaScript(
                 SavedPageStorageBridge.flushScript,
-                arguments: nil, in: nil, in: .page
+                arguments: [:], in: nil, in: .page
             ) { outcome in
                 switch outcome {
                 case .success(let result):
@@ -25327,7 +25327,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         // Saved pages are shared between same-URL
         // registrations, so the store answers for the
         // whole group when the registered URL is given.
-        PageArchiveStore.hasSavedPage(
+        return PageArchiveStore.hasSavedPage(
             itemID: itemID, registeredURL: url, pageURL: pageURL)
             ? itemID : nil
     }

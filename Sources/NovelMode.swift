@@ -6249,7 +6249,9 @@ final class NovelStore: ObservableObject {
                 next: links.next)
             applyNextEpisodeExists(
                 item: item, targetURL: targetURL,
-                readingURL: readingURL, links: links)
+                readingURL: readingURL,
+                links: (previous: links.previous,
+                        next: links.next))
         }
         return NovelUpdateCheckOutcome(
             kind: .queued, isLinkBroken: nil,
@@ -6467,7 +6469,7 @@ final class NovelStore: ObservableObject {
             // the episode unextracted. Other
             // saved pages are not touched.
             if job.heldHasNovelText != true,
-               compared.record != nil {
+               let comparedRecord = compared.record {
                 let expected =
                     PageArchiveStore.htmlFingerprint(
                         archiveData: archiveData)
@@ -6476,7 +6478,7 @@ final class NovelStore: ObservableObject {
                         itemID: item.id,
                         registeredURL: item.url,
                         pageURL: pageURL,
-                        record: compared.record,
+                        record: comparedRecord,
                         linkRecord: compared.linkRecord,
                         expectedHTMLFingerprint:
                             expected,

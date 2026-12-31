@@ -6785,7 +6785,7 @@ enum PageStorageCapture {
             continuation in
             webView.callAsyncJavaScript(
                 SavedPageStorageBridge.flushScript,
-                arguments: nil, in: nil, in: .page
+                arguments: [:], in: nil, in: .page
             ) { outcome in
                 switch outcome {
                 case .success(let result):
