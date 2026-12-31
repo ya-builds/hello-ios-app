@@ -1662,8 +1662,8 @@ enum SavedPageStorageBridge {
           function indexedDBDeletionIdentity(entry) {
             var key = entry.clear ? 'clear'
               : (entry.keyJSON || canonicalJSON(entry.key));
-            return entry.database + '\u0001' + entry.store
-              + '\u0001' + key;
+            return entry.database + '\\u0001' + entry.store
+              + '\\u0001' + key;
           }
           function addIndexedDBEntry(list, entry) {
             var identity = indexedDBDeletionIdentity(entry);
