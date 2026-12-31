@@ -252,6 +252,15 @@ enum BackgroundSiteChecker {
                     counts: "見送り=\(wifiSkippedCount)")
             }
         }
+        // The shared bulk-update target order,
+        // the same as the screen's: unrecorded
+        // (not done yet, so the oldest of all)
+        // first, then page-increase date oldest
+        // first. The order chosen above
+        // (oldest / newest checked, registered)
+        // is the secondary order between equal
+        // dates and among the unrecorded.
+        targets = LinkItem.orderedForBulkUpdate(targets)
         diagnostic.stage(
             "対象選定",
             result: targets.isEmpty ? "対象0" : "成功",
@@ -278,81 +287,145 @@ enum BackgroundSiteChecker {
                 deadline: deadline)
             return
         }
-        var index = 0
-        var checkedCount = 0
-        var checkQueuedCount = 0
-        var checkFailedCount = 0
-        diagnostic.stage(
-            "サイト確認", result: "開始",
-            counts: "対象=\(targets.count)")
-        await withTaskGroup(of: CheckOutcome.self) { group in
-            func startNext() {
-                guard index < targets.count, Date() < deadline else { return }
-                let item = targets[index]
-                index += 1
-                group.addTask {
-                    await BackgroundDiagnosticRun.$current
-                        .withValue(diagnostic) {
-                            await checkOne(
-                                item, deadline: deadline)
-                        }
-                }
-            }
-            for _ in 0..<min(max(1, parameters.parallelCount),
-                             targets.count) { startNext() }
-            while let outcome = await group.next() {
-                switch outcome {
-                case .confirmed: checkedCount += 1
-                case .queued: checkQueuedCount += 1
-                case .failed: checkFailedCount += 1
-                }
-                startNext()
-            }
-        }
-        diagnostic.stage(
-            "サイト確認",
-            result: index < targets.count
-                ? "時間切れ"
-                : (checkFailedCount > 0
-                    ? "失敗"
-                    : (checkQueuedCount > 0
-                        ? "判定待ち" : "成功")),
-            reason: index < targets.count
-                ? "全体期限超過"
-                : (checkFailedCount > 0
-                    ? "通信失敗または時間切れ"
-                    : (checkQueuedCount > 0
-                        ? "抽出キューで判定継続" : nil)),
-            counts: "対象=\(targets.count) 開始=\(index)"
-                + " 成功=\(checkedCount)"
-                + " 判定待ち=\(checkQueuedCount)"
-                + " 失敗=\(checkFailedCount)"
-                + " 未開始=\(targets.count - index)")
-        // Prefetch only after every update check has settled, in
-        // registered (list) order, within the same time budget.
-        let targetIDs = Set(targets.map(\.id))
-        let prefetchItems = items.filter { item in
-            guard targetIDs.contains(item.id) else { return false }
+        // Prefetch targets in target order, by the
+        // same fetch-condition judgement as before.
+        let prefetchItems = targets.filter { item in
             switch effectiveTiming(item) {
             case .always: return true
             case .wifiOnly: return isWiFi
             case .cache, .manual: return false
             }
         }
-        if !prefetchItems.isEmpty, Date() < deadline {
-            await BackgroundDiagnosticRun.$current
-                .withValue(diagnostic) {
-                    await NovelPrefetchCoordinator.shared.run(
-                        items: prefetchItems, mode: .batch,
-                        context: .batch,
-                        deadline: deadline,
-                        diagnostic: diagnostic)
-                }
-        } else if !prefetchItems.isEmpty {
-            diagnostic.skip(
-                stage: "先取り", reason: "時間切れ",
-                counts: "対象=\(prefetchItems.count)")
+        // The update's one prefetch run, opened
+        // now so its diagnostics, progress,
+        // cancellation marks and clear generation
+        // span the whole update; each site
+        // prefetches inside it right after its
+        // own check.
+        let prefetchSession: NovelPrefetchCoordinator
+            .RunSession? = prefetchItems.isEmpty
+            ? nil
+            : await NovelPrefetchCoordinator.shared
+                .beginRun(
+                    items: prefetchItems, mode: .batch,
+                    context: .batch, deadline: deadline,
+                    diagnostic: diagnostic)
+        var startedCount = 0
+        var checkedCount = 0
+        var checkQueuedCount = 0
+        var checkFailedCount = 0
+        diagnostic.stage(
+            "サイト確認", result: "開始",
+            counts: "対象=\(targets.count)")
+        // One lane per host, in the order hosts
+        // first appear in the target order: a
+        // lane runs its sites one at a time, each
+        // site's check then its prefetch, while
+        // other hosts' lanes run beside it up to
+        // the batch 並列数. A site never waits
+        // inside a parallel slot for its host's
+        // gate, and the deadline is judged before
+        // each site starts, so sites not reached
+        // stay unstarted for the next run.
+        var hosts: [String] = []
+        var byHost: [String: [LinkItem]] = [:]
+        for item in targets {
+            let host = item.updateHostKey
+            if byHost[host] == nil { hosts.append(host) }
+            byHost[host, default: []].append(item)
         }
+        await BackgroundDiagnosticRun.$current
+            .withValue(diagnostic) {
+                await withTaskGroup(
+                    of: LaneOutcome.self
+                ) { group in
+                    var nextHost = 0
+                    var running = 0
+                    func startNextLane() {
+                        guard nextHost < hosts.count
+                        else { return }
+                        let works =
+                            byHost[hosts[nextHost]] ?? []
+                        nextHost += 1
+                        running += 1
+                        group.addTask {
+                            var outcome = LaneOutcome()
+                            for item in works {
+                                guard Date() < deadline
+                                else { break }
+                                outcome.started += 1
+                                switch await checkOne(
+                                    item, deadline: deadline)
+                                {
+                                case .confirmed:
+                                    outcome.confirmed += 1
+                                case .queued:
+                                    outcome.queued += 1
+                                case .failed:
+                                    outcome.failed += 1
+                                }
+                                // This site's prefetch,
+                                // right after its check
+                                // and without waiting
+                                // for the extraction
+                                // queue's judgement; a
+                                // failed or 判定待ち
+                                // check prefetches too,
+                                // as before.
+                                if let prefetchSession,
+                                   prefetchSession
+                                       .contains(item.id),
+                                   Date() < deadline {
+                                    await NovelPrefetchCoordinator
+                                        .shared.prefetch(
+                                            item,
+                                            in: prefetchSession)
+                                }
+                            }
+                            return outcome
+                        }
+                    }
+                    while nextHost < hosts.count
+                        || running > 0 {
+                        while nextHost < hosts.count,
+                              running < max(
+                                  1, parameters.parallelCount) {
+                            startNextLane()
+                        }
+                        if running > 0,
+                           let outcome = await group.next() {
+                            running -= 1
+                            startedCount += outcome.started
+                            checkedCount += outcome.confirmed
+                            checkQueuedCount += outcome.queued
+                            checkFailedCount += outcome.failed
+                        }
+                    }
+                }
+            }
+        if let prefetchSession {
+            await NovelPrefetchCoordinator.shared
+                .finishRun(prefetchSession)
+        }
+        diagnostic.stage(
+            "サイト確認",
+            result: startedCount < targets.count
+                ? "時間切れ"
+                : (checkFailedCount > 0
+                    ? "失敗"
+                    : (checkQueuedCount > 0
+                        ? "判定待ち" : "成功")),
+            reason: startedCount < targets.count
+                ? "全体期限超過"
+                : (checkFailedCount > 0
+                    ? "通信失敗または時間切れ"
+                    : (checkQueuedCount > 0
+                        ? "抽出キューで判定継続" : nil)),
+            counts: "対象=\(targets.count) 開始=\(startedCount)"
+                + " 成功=\(checkedCount)"
+                + " 判定待ち=\(checkQueuedCount)"
+                + " 失敗=\(checkFailedCount)"
+                + " 未開始=\(targets.count - startedCount)")
         // Queued saved pages due at this update opportunity
         // (常時, and Wi-Fi時のみ on Wi-Fi), within the same
         // time budget. 手動 entries wait for a manual
@@ -396,6 +469,15 @@ enum BackgroundSiteChecker {
     /// continue in their queue), or failed.
     private enum CheckOutcome {
         case confirmed, queued, failed
+    }
+
+    /// One host lane's tally for the diagnostic:
+    /// sites started, and how their checks ended.
+    private struct LaneOutcome {
+        var started = 0
+        var confirmed = 0
+        var queued = 0
+        var failed = 0
     }
 
     private static func checkOne(

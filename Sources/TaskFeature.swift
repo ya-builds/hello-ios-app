@@ -2978,31 +2978,79 @@ struct DayPeriodTaskReflectionPlan: Equatable {
 
 @MainActor
 final class TaskStore: ObservableObject {
+    /// Bumped whenever the task data the list's
+    /// filtering, sorting and tag counts are
+    /// built from changes, so the list can hold
+    /// its built snapshot across changes that
+    /// touch none of it (a site update's stamps)
+    /// and rebuild when a task actually changes.
+    /// Not `@Published`: the change that bumped
+    /// it already published, and readers only
+    /// compare the value while drawing.
+    /// Templates never reach the list, so they
+    /// do not bump it.
+    private(set) var listDataVersion = 0
     /// Only current task tags are stored; a missing tag is
     /// `.normal`. A deleted tag's row keeps its kind on the
     /// database side, so recreating the same name revives
     /// it as a task tag, and the tasks under it are never
     /// deleted with the tag.
-    @Published var tagKinds: [String: TagKind] = [:]
+    @Published var tagKinds: [String: TagKind] = [:] {
+        didSet {
+            if oldValue != tagKinds {
+                listDataVersion += 1
+            }
+        }
+    }
     /// Definitions that still exist. Deleted definitions are
     /// in `deletedDefinitions`, never mixed in here, so every
     /// existing list, count and generation loop that reads
     /// `definitions` keeps meaning "current tasks only".
-    @Published var definitions: [TaskDefinition] = []
+    @Published var definitions: [TaskDefinition] = [] {
+        didSet {
+            if oldValue != definitions {
+                listDataVersion += 1
+            }
+        }
+    }
     /// Definitions the user deleted. They generate nothing
     /// new, but every occurrence they left behind (past,
     /// today, pending and future) stays and is shown from
     /// the version frozen at deletion time.
-    @Published var deletedDefinitions: [TaskDefinition] = []
-    @Published var occurrences: [TaskOccurrence] = []
+    @Published var deletedDefinitions: [TaskDefinition] = [] {
+        didSet {
+            if oldValue != deletedDefinitions {
+                listDataVersion += 1
+            }
+        }
+    }
+    @Published var occurrences: [TaskOccurrence] = [] {
+        didSet {
+            if oldValue != occurrences {
+                listDataVersion += 1
+            }
+        }
+    }
     /// Frozen definition versions. A finished occurrence,
     /// and every occurrence left behind by a deleted
     /// definition, points at one of these. A version
     /// nothing points at any more is dropped by the
     /// load/save repair, so it never accumulates.
-    @Published var definitionVersions: [TaskDefinitionVersion] = []
+    @Published var definitionVersions: [TaskDefinitionVersion] = [] {
+        didSet {
+            if oldValue != definitionVersions {
+                listDataVersion += 1
+            }
+        }
+    }
     @Published var templates: [TaskTemplate] = []
-    @Published var dayBoundaryMinutes: Int = 0
+    @Published var dayBoundaryMinutes: Int = 0 {
+        didSet {
+            if oldValue != dayBoundaryMinutes {
+                listDataVersion += 1
+            }
+        }
+    }
 
     /// The whole task state in one value, so the instance
     /// store and the nonisolated entrances (notification

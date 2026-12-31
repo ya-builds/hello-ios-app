@@ -325,6 +325,58 @@ struct LinkItem: Identifiable, Codable, Equatable {
         }.map(\.element)
     }
 
+    /// The host a bulk update groups this site
+    /// under: the same lowercased-host judgement
+    /// the prefetch grouping and the domain gate
+    /// already use, so one bulk-update flow per
+    /// host never queues behind its own gate.
+    /// A site with no host groups under the empty
+    /// host, exactly as prefetch groups it.
+    var updateHostKey: String {
+        url?.host?.lowercased() ?? ""
+    }
+
+    /// The one bulk-update target order, shared
+    /// by the screen bulk update and the
+    /// background bulk update: sites whose pages
+    /// increased longest ago first
+    /// (`lastPageIncreasedAt`, the date
+    /// 直近順（更新日時） sorts by — never
+    /// `lastCheckedAt`), with the caller's order
+    /// (the list's display order on screen, the
+    /// background target list's own order)
+    /// kept between equal dates. A site with no
+    /// page-increase date recorded has not been
+    /// done yet, so it counts as the oldest of
+    /// all and goes ahead of every recorded
+    /// site, keeping the caller's order among
+    /// the unrecorded. This is the bulk-update
+    /// order only; the list's own
+    /// 直近順（更新日時） display order still
+    /// puts unrecorded sites behind recorded
+    /// ones. Pinning does not jump this order:
+    /// it is already reflected in the display
+    /// order the caller hands in.
+    static func orderedForBulkUpdate(
+        _ pool: [LinkItem]
+    ) -> [LinkItem] {
+        pool.enumerated().sorted { lhs, rhs in
+            switch (lhs.element.lastPageIncreasedAt,
+                    rhs.element.lastPageIncreasedAt) {
+            case let (leftDate?, rightDate?)
+                where leftDate != rightDate:
+                return leftDate < rightDate
+            case (nil, _?):
+                // Not done yet: the oldest of all.
+                return true
+            case (_?, nil):
+                return false
+            default:
+                return lhs.offset < rhs.offset
+            }
+        }.map(\.element)
+    }
+
     var tagNames: [String] {
         let source = tags ?? [category ?? ""]
         var result: [String] = []
@@ -364,6 +416,55 @@ struct LinkItem: Identifiable, Codable, Equatable {
         novelOpeningDisplay.flatMap {
             NovelOpeningDisplay(rawValue: $0)?.rawValue
         } ?? "domain"
+    }
+    /// A copy with the stamps an update writes
+    /// removed (last check time, link-broken mark,
+    /// page-increase stamp, page zoom). The one
+    /// definition of "update metadata", shared by
+    /// the list's metadata-only change judgement
+    /// and the site menu's rebuild judgement, so
+    /// the two cannot drift apart. The stamps
+    /// themselves stay recorded (and in backups)
+    /// exactly as before; this only decides what
+    /// counts as a change worth reacting to.
+    func strippingUpdateMetadata() -> LinkItem {
+        var copy = self
+        copy.lastCheckedAt = nil
+        copy.isLinkBroken = nil
+        copy.lastPageIncreasedAt = nil
+        copy.pageZoom = nil
+        return copy
+    }
+
+    /// Whether two site lists differ only in
+    /// update metadata (see
+    /// `strippingUpdateMetadata`): stamps an
+    /// update writes site by site, none of which
+    /// move points, records, badge, notifications
+    /// or the list's filtering and sorting by
+    /// themselves. Order and identity must be
+    /// unchanged. A change carrying anything
+    /// else — done, started, deleted, edited —
+    /// is not metadata-only, however it arrived.
+    /// The one definition, shared by the list's
+    /// side-effect judgement and the store's
+    /// list-data version, so the two cannot
+    /// drift apart.
+    static func isUpdateMetadataOnlyChange(
+        from oldItems: [LinkItem],
+        to newItems: [LinkItem]
+    ) -> Bool {
+        guard oldItems.count == newItems.count else {
+            return false
+        }
+        for (old, new) in zip(oldItems, newItems) {
+            if old == new { continue }
+            guard old.id == new.id,
+                  old.strippingUpdateMetadata()
+                    == new.strippingUpdateMetadata()
+            else { return false }
+        }
+        return true
     }
     var hasStartTime: Bool { startHour != nil && startMinute != nil }
     var startTimeText: String? {
@@ -1588,8 +1689,26 @@ final class LinkStore: ObservableObject {
     /// which writes the whole link data in one transaction;
     /// multi-step mutations use `performBatch` so they save
     /// once, never half-way.
+    /// Bumped whenever the data the list's
+    /// filtering, sorting and tag counts are
+    /// built from changes. A stamp-only change
+    /// an update writes site by site (see
+    /// `LinkItem.isUpdateMetadataOnlyChange`)
+    /// does not bump it, so the list can hold
+    /// its built snapshot across a bulk update
+    /// and rebuild once when the update ends.
+    /// Not `@Published`: the change that bumped
+    /// it already published, and readers only
+    /// compare the value while drawing.
+    private(set) var listDataVersion = 0
     @Published var items: [LinkItem] = [] {
-        didSet { save() }
+        didSet {
+            if !LinkItem.isUpdateMetadataOnlyChange(
+                    from: oldValue, to: items) {
+                listDataVersion += 1
+            }
+            save()
+        }
     }
     /// Sites the user deleted whose undo moment has not passed
     /// yet. They are hidden everywhere; once the moment passes
@@ -1598,10 +1717,20 @@ final class LinkStore: ObservableObject {
     /// This survives an app restart, so a deletion is never
     /// forgotten half-way.
     @Published var deletionPendingItems: [LinkItem] = [] {
-        didSet { save() }
+        didSet {
+            if oldValue != deletionPendingItems {
+                listDataVersion += 1
+            }
+            save()
+        }
     }
     @Published var categories: [String] = ["勉強", "ゲーム", "ナレッジ"] {
-        didSet { save() }
+        didSet {
+            if oldValue != categories {
+                listDataVersion += 1
+            }
+            save()
+        }
     }
     @Published var tagColors: [String: String] = [:] {
         didSet { save() }
@@ -1611,7 +1740,12 @@ final class LinkStore: ObservableObject {
     /// editing). Missing from this set means "show", so existing tags
     /// and older backups show by default.
     @Published var hiddenFromTagBarTags: Set<String> = [] {
-        didSet { save() }
+        didSet {
+            if oldValue != hiddenFromTagBarTags {
+                listDataVersion += 1
+            }
+            save()
+        }
     }
     /// Tags switched off for 「すべて」: entries carrying one
     /// are left out of the 「すべて」 list (and search, widget
@@ -1619,13 +1753,23 @@ final class LinkStore: ObservableObject {
     /// under the tag itself. Missing means included, so
     /// existing tags and older backups are included.
     @Published var excludedFromAllTags: Set<String> = [] {
-        didSet { save() }
+        didSet {
+            if oldValue != excludedFromAllTags {
+                listDataVersion += 1
+            }
+            save()
+        }
     }
     /// Tag display order including the pseudo tags すべて / なし,
     /// as stored in the database. Readers reconcile it against
     /// `categories` (missing tags take their default position).
     @Published var displayOrder: [String] = [] {
-        didSet { save() }
+        didSet {
+            if oldValue != displayOrder {
+                listDataVersion += 1
+            }
+            save()
+        }
     }
 
     /// Presentation of deleted tags, remembered so recreating a
@@ -4911,7 +5055,7 @@ struct ContentView: View {
     /// 「今日済みを隠す」 setting is on. The button cycles
     /// mixed (in place) -> finished at the bottom -> hidden
     /// -> mixed ...; it starts hidden each launch.
-    private enum FinishedTodayDisplay {
+    private enum FinishedTodayDisplay: Equatable {
         case hidden, mixed, bottom
         var next: FinishedTodayDisplay {
             switch self {
@@ -5031,7 +5175,18 @@ struct ContentView: View {
     @State private var showingPastTasks = false
     @State private var showingFutureTasks = false
     @State private var showingRepeatingTasks = false
-    @State private var dayRecords: [String: DayRecord] = [:]
+    @State private var dayRecords: [String: DayRecord] = [:] {
+        didSet {
+            if oldValue != dayRecords {
+                dayRecordsVersion += 1
+            }
+        }
+    }
+    /// Bumped when the day records change, so
+    /// the held list snapshot (whose room
+    /// progress is built from them) rebuilds
+    /// then and only then.
+    @State private var dayRecordsVersion = 0
     @State private var dayRecordsLoaded = false
     @State private var showingCompletionToast = false
     @State private var completionToastToken = UUID()
@@ -5041,17 +5196,13 @@ struct ContentView: View {
     @State private var pendingTaskImport: TaskImportPreviewData?
     @State private var checkAllIDs: Set<UUID> = []
     /// Batch targets whose row/card still shows the
-    /// update spinner: queued, being checked, or
-    /// waiting for / running prefetch. Display only;
+    /// update spinner: queued for their host's
+    /// turn, or in their own check-then-prefetch
+    /// unit. Display only;
     /// `browserSession.checkingIDs` remains the set
     /// actually being checked or prefetched, and is
     /// what parallelism and completion judge by.
     @State private var checkBatchUnfinishedIDs: Set<UUID> = []
-    /// Batch targets whose check has been started
-    /// (or attempted), so a spinner row can tell
-    /// 順番待ち from 先取り待ち without scanning
-    /// the queue for every row.
-    @State private var checkBatchStartedIDs: Set<UUID> = []
     /// Batch targets that were never attempted
     /// (stopped while queued, dropped at the
     /// deadline, or not claimable): counted as
@@ -5180,10 +5331,33 @@ struct ContentView: View {
     /// never changes, so reporting new frames into it
     /// redraws nothing.
     @State private var cardFrameStore = CardFrameStore()
+    /// The held list snapshot, in the same kind
+    /// of non-redrawing box: rebuilding it is
+    /// the expensive filtering / sorting / tag
+    /// counting, done only when its inputs
+    /// change, never per fetched page.
+    @State private var listSnapshotBox = ListSnapshotBox()
+    /// Snapshot rebuilds counted when the
+    /// running batch began, for its diagnostic.
+    @State private var checkBatchListRebuildsAtStart = 0
     @State private var savedPageDeleteItem: LinkItem?
     @State private var stopCheckItem: LinkItem?
     @State private var checkBatchItems: [LinkItem] = []
-    @State private var checkBatchPrefetchStarted = false
+    /// Each batch target's host, judged once when
+    /// the batch begins: one unit per host runs
+    /// at a time, in target order, while other
+    /// hosts run beside it up to the 並列数.
+    @State private var checkBatchHostKeys:
+        [UUID: String] = [:]
+    /// The batch's one prefetch run, opened when
+    /// the batch begins and closed when it ends:
+    /// each novel site prefetches inside it right
+    /// after its own check, so progress,
+    /// diagnostics, cancellation and the
+    /// saved-page clear generation span the whole
+    /// batch. Nil when no target prefetches.
+    @State private var checkBatchPrefetchSession:
+        NovelPrefetchCoordinator.RunSession?
     /// Whether this batch is a manual update (the user
     /// pressed update) rather than the automatic Wi-Fi
     /// update; 手動 saved-page pending entries are fetched
@@ -5200,11 +5374,16 @@ struct ContentView: View {
     /// from settings; fewer may actually be fetched.
     @State private var checkBatchProgressID: UUID?
     @State private var checkBatchExpectedEpisodes = 0
-    @State private var checkBatchEpisodeDone: [UUID: Int] = [:]
+    /// Episodes fetched so far per site, for the
+    /// top progress bar only. Held in a
+    /// non-redrawing box: nothing on screen
+    /// renders from these counts, so a fetched
+    /// page must not redraw the list for them.
+    @State private var episodeProgressBox =
+        EpisodeProgressBox()
     @State private var checkBatchSiteDonePeak = 0
     @State private var individualProgressIDs: [UUID: UUID] = [:]
     @State private var individualExpectedEpisodes: [UUID: Int] = [:]
-    @State private var individualEpisodeDone: [UUID: Int] = [:]
     @State private var stoppedCheckIDs: Set<UUID> = []
     /// Sort keys held still while a site's own update
     /// (its check and prefetch) is running, so saving
@@ -5337,32 +5516,63 @@ struct ContentView: View {
     /// start that follows must not recapture a key
     /// an earlier page already moved.
     private func freezeSiteSortOrder(for item: LinkItem) {
-        guard frozenSiteSortOwners[item.id] == nil
-        else { return }
-        let group = SameURLSiteGroup.registrations(
-            of: item, in: store.allRegistrations)
-        var heldIDs: [UUID] = []
-        for registration in group
-        where !heldIDs.contains(registration.id) {
-            heldIDs.append(registration.id)
-            frozenSiteSortOwnerCounts[registration.id,
-                default: 0] += 1
-            if frozenSiteSortKeys[registration.id]
-                == nil {
-                // The live registration carries the
-                // newest key; the passed item can be
-                // the copy a queue was built from.
-                let live = store.allRegistrations.first {
-                    $0.id == registration.id
-                } ?? registration
-                frozenSiteSortKeys[registration.id] =
-                    FrozenSiteSortKey(
-                        lastPageIncreasedAt:
-                            live.lastPageIncreasedAt,
-                        lastCheckedAt: live.lastCheckedAt)
+        freezeSiteSortOrder(for: [item])
+    }
+
+    /// The same hold for a whole batch at once:
+    /// same-URL registrations are grouped in one
+    /// pass over every registration, instead of
+    /// scanning (and URL-normalising) every
+    /// registration once per target — at a few
+    /// hundred targets that scan was the square
+    /// of the list, all of it before the first
+    /// site could start.
+    private func freezeSiteSortOrder(
+        for targets: [LinkItem]
+    ) {
+        let pending = targets.filter {
+            frozenSiteSortOwners[$0.id] == nil
+        }
+        guard !pending.isEmpty else { return }
+        let all = store.allRegistrations
+        var liveByID: [UUID: LinkItem] = [:]
+        var byKey: [String: [LinkItem]] = [:]
+        for registration in all {
+            if liveByID[registration.id] == nil {
+                liveByID[registration.id] = registration
+            }
+            if let key = SameURLSiteGroup.key(
+                for: registration) {
+                byKey[key, default: []].append(registration)
             }
         }
-        frozenSiteSortOwners[item.id] = heldIDs
+        for item in pending {
+            let group = SameURLSiteGroup.key(for: item)
+                .flatMap { byKey[$0] } ?? [item]
+            var heldIDs: [UUID] = []
+            for registration in group
+            where !heldIDs.contains(registration.id) {
+                heldIDs.append(registration.id)
+                frozenSiteSortOwnerCounts[registration.id,
+                    default: 0] += 1
+                if frozenSiteSortKeys[registration.id]
+                    == nil {
+                    // The live registration carries
+                    // the newest key; the passed
+                    // item can be the copy a queue
+                    // was built from.
+                    let live = liveByID[registration.id]
+                        ?? registration
+                    frozenSiteSortKeys[registration.id] =
+                        FrozenSiteSortKey(
+                            lastPageIncreasedAt:
+                                live.lastPageIncreasedAt,
+                            lastCheckedAt:
+                                live.lastCheckedAt)
+                }
+            }
+            frozenSiteSortOwners[item.id] = heldIDs
+        }
     }
 
     /// Releases one updating site's hold. The row
@@ -5389,7 +5599,7 @@ struct ContentView: View {
     /// running, for the paths that can end without
     /// the checking removal being seen here (the
     /// app was away, the screen was left). A batch
-    /// target waiting for its prefetch phase is
+    /// target still queued or in its unit is
     /// still in `checkAllIDs`, and an individual
     /// update in `pendingIndividualCheckIDs`, so
     /// neither is dropped early.
@@ -5784,9 +5994,14 @@ struct ContentView: View {
     /// check, the list/card body, the tag bar, the
     /// progress bar, the background character and the
     /// decorations, generating the task cards again each
-    /// time. `mainView` builds this once per render and
-    /// hands it to those parts; drawing or scrolling
-    /// still reads only the held table/memory values.
+    /// time. `mainView` holds one snapshot and rebuilds
+    /// it only when an input the filtering, sorting or
+    /// tag counts are built from changes (see
+    /// `currentListRenderSnapshot`): a page an update
+    /// fetches changes none of those inputs, so the
+    /// list is never rebuilt per page — the affected
+    /// row's numbers, dates and spinner are read live
+    /// at draw time instead.
     private struct ListRenderSnapshot {
         var entries: [VisibleEntry]
         var taskNavigationItems: [TaskEditNavigationItem]
@@ -5818,6 +6033,78 @@ struct ContentView: View {
         var scheduleTimelineByID: [String: ScheduleTimeline?]
         var scheduleFreeTimeByID: [String: ScheduleFreeTime?]
         var scheduleSummary: ScheduleSummary?
+        /// The summary's own inputs, held so the
+        /// schedule timelines and summary can be
+        /// restacked for a new minute without
+        /// rebuilding the snapshot's filtering
+        /// and sorting.
+        var scheduleSummaryInputs: [ScheduleTimingInput]
+    }
+
+    /// Every input the snapshot's filtering,
+    /// sorting, tag counts and today's-target
+    /// judgement are built from. A fetched page
+    /// changes none of these: the stamps an
+    /// update writes are excluded from the site
+    /// data version by the one metadata-only
+    /// judgement, and episode numbers, progress
+    /// and spinner state are read live by the
+    /// rows. The minute is an input only while
+    /// no site update is running (直近順 follows
+    /// the clock then); during an update it is
+    /// held at the snapshot's minute, so the
+    /// list rebuilds once when the update ends
+    /// instead of once per minute or per page.
+    private struct ListSnapshotFingerprint: Equatable {
+        var siteDataVersion: Int
+        var taskDataVersion: Int
+        var dayRecordsVersion: Int
+        var searchText: String
+        var selectedTags: Set<String>
+        var showUntaggedOnly: Bool
+        var sortModeRaw: String
+        var displayModeRaw: String
+        var showingTodayRemainingOnly: Bool
+        var hideDoneToday: Bool
+        var moveDoneToBottom: Bool
+        var finishedTodayDisplay: FinishedTodayDisplay
+        var hideEmptyTags: Bool
+        var globalCheckTimingRaw: String
+        var scheduleFreeTimeMinutes: Int
+        var badgeTarget: String
+        var badgeTargetsByWeekdayRaw: String
+        var badgeWeekdaysByTagRaw: String
+        var badgeDaySelectionsByTagRaw: String
+        var dayPeriods: [DayPeriodOverride]
+        var nearRangeMinutes: Int
+        var nearPriority: String
+        var logicalDay: Date
+        var minute: Int
+    }
+
+    /// The held snapshot and the fingerprint it
+    /// was built from, in a plain reference-type
+    /// box like `cardFrameStore`: writing here
+    /// during a render redraws nothing, and the
+    /// next render reuses the snapshot while
+    /// the fingerprint stands. `rebuildCount`
+    /// counts snapshot rebuilds so a bulk
+    /// update's diagnostic can show the list
+    /// was rebuilt at most a handful of times,
+    /// never once per fetched page.
+    private final class ListSnapshotBox {
+        var snapshot: ListRenderSnapshot?
+        var fingerprint: ListSnapshotFingerprint?
+        var scheduleMinute: Int?
+        var rebuildCount = 0
+    }
+
+    /// Fetched-episode counts for the top
+    /// progress bar, in a non-redrawing box
+    /// like `ListSnapshotBox`.
+    private final class EpisodeProgressBox {
+        var batch: [UUID: Int] = [:]
+        var individual: [UUID: Int] = [:]
     }
 
     private func makeListRenderSnapshot() -> ListRenderSnapshot {
@@ -5935,7 +6222,134 @@ struct ContentView: View {
                 uniqueKeysWithValues: zip(
                     entries, scheduleResult.freeTimes
                 ).map { ($0.id, $1) }),
-            scheduleSummary: scheduleSummary)
+            scheduleSummary: scheduleSummary,
+            scheduleSummaryInputs:
+                schedule?.summaryInputs ?? [])
+    }
+
+    /// The list snapshot for this render: the
+    /// held one while every input it was built
+    /// from stands, rebuilt once when one
+    /// changes. Page fetches, episode numbers,
+    /// progress and spinner changes rebuild
+    /// nothing here; the rows read those live.
+    /// The schedule list's timelines and summary
+    /// follow the minute from the held inputs,
+    /// without touching the filtering or order.
+    private func currentListRenderSnapshot()
+        -> ListRenderSnapshot {
+        let minute = Int(
+            listNow.timeIntervalSince1970 / 60)
+        let fingerprint = ListSnapshotFingerprint(
+            siteDataVersion: store.listDataVersion,
+            taskDataVersion: taskStore.listDataVersion,
+            dayRecordsVersion: dayRecordsVersion,
+            searchText: searchText,
+            selectedTags: selectedTags,
+            showUntaggedOnly: showUntaggedOnly,
+            sortModeRaw: sortModeRaw,
+            displayModeRaw: displayModeRaw,
+            showingTodayRemainingOnly:
+                showingTodayRemainingOnly,
+            hideDoneToday: hideDoneToday,
+            moveDoneToBottom: moveDoneToBottom,
+            finishedTodayDisplay: finishedTodayDisplay,
+            hideEmptyTags: hideEmptyTags,
+            globalCheckTimingRaw: globalCheckTimingRaw,
+            scheduleFreeTimeMinutes:
+                scheduleFreeTimeMinutes,
+            badgeTarget: badgeTarget,
+            badgeTargetsByWeekdayRaw:
+                badgeTargetsByWeekdayRaw,
+            badgeWeekdaysByTagRaw:
+                badgeWeekdaysByTagRaw,
+            badgeDaySelectionsByTagRaw:
+                badgeDaySelectionsByTagRaw,
+            dayPeriods: dayPeriods,
+            nearRangeMinutes:
+                pomodoroSettings.remainingNearMinutes,
+            nearPriority: String(describing:
+                pomodoroSettings.remainingNearPriority),
+            logicalDay: DayBoundary.logicalDate(
+                for: listNow),
+            minute: isSiteUpdateRunning
+                ? (listSnapshotBox.fingerprint?.minute
+                    ?? minute)
+                : minute)
+        if var snapshot = listSnapshotBox.snapshot,
+           listSnapshotBox.fingerprint == fingerprint {
+            if displayMode == .schedule,
+               listSnapshotBox.scheduleMinute != minute {
+                let inputs = snapshot.entries.compactMap {
+                    snapshot.scheduleInputByID[$0.id]
+                }
+                let result = ScheduleTimelineCalculator
+                    .timelines(
+                        for: inputs, now: listNow,
+                        freeTimeMinutes:
+                            scheduleFreeTimeMinutes)
+                snapshot.scheduleTimelineByID = Dictionary(
+                    uniqueKeysWithValues: zip(
+                        snapshot.entries, result.timelines
+                    ).map { ($0.id, $1) })
+                snapshot.scheduleFreeTimeByID = Dictionary(
+                    uniqueKeysWithValues: zip(
+                        snapshot.entries, result.freeTimes
+                    ).map { ($0.id, $1) })
+                snapshot.scheduleSummary =
+                    ScheduleTimelineCalculator.summary(
+                        displayedInputs: inputs,
+                        timelines: result.timelines,
+                        freeTimes: result.freeTimes,
+                        allInputs:
+                            snapshot.scheduleSummaryInputs,
+                        now: listNow,
+                        freeTimeMinutes:
+                            scheduleFreeTimeMinutes)
+                listSnapshotBox.snapshot = snapshot
+                listSnapshotBox.scheduleMinute = minute
+            }
+            return snapshot
+        }
+        let snapshot = makeListRenderSnapshot()
+        listSnapshotBox.snapshot = snapshot
+        listSnapshotBox.fingerprint = fingerprint
+        listSnapshotBox.scheduleMinute = minute
+        listSnapshotBox.rebuildCount += 1
+        return snapshot
+    }
+
+    /// The snapshot's entries with each site
+    /// replaced by its latest registration: the
+    /// snapshot fixes which entries show and in
+    /// what order, while a row's dates, marks
+    /// and actions always read the live site.
+    /// A site that vanished since the snapshot
+    /// keeps its snapshot copy until the next
+    /// rebuild, which its deletion triggers.
+    private func liveEntries(
+        _ snapshot: ListRenderSnapshot
+    ) -> [VisibleEntry] {
+        let liveByID = Dictionary(
+            store.items.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first })
+        return snapshot.entries.map { entry in
+            guard case .site(let item) = entry,
+                  let live = liveByID[item.id]
+            else { return entry }
+            return .site(live)
+        }
+    }
+
+    /// Drops the held snapshot so the next
+    /// render rebuilds the list's filtering and
+    /// sorting once, when no site update is
+    /// running any more: the update-end rebuild,
+    /// held across overlapping updates so their
+    /// endings rebuild once between them.
+    private func invalidateListSnapshotIfUpdateFinished() {
+        guard !isSiteUpdateRunning else { return }
+        listSnapshotBox.fingerprint = nil
     }
 
     /// One-line 「今日の一言＋写真」 row at the top of the list, with
@@ -6096,10 +6510,12 @@ struct ContentView: View {
     }
 
     private var mainView: some View {
-        // Gathered once for this render and shared by the
-        // background, progress bar, tag bar, list/card
-        // body and overlays below.
-        let snapshot = makeListRenderSnapshot()
+        // The held snapshot, rebuilt only when an
+        // input its filtering and sorting are
+        // built from changes, shared by the
+        // background, progress bar, tag bar,
+        // list/card body and overlays below.
+        let snapshot = currentListRenderSnapshot()
         return NavigationStack {
             ZStack {
                 mainBackground(snapshot)
@@ -6468,8 +6884,9 @@ struct ContentView: View {
                 // the user's complete, start, delete or
                 // edit -- runs the chain at once, held
                 // rebuild included.
-                guard !Self.isUpdateMetadataOnlyChange(
-                    from: oldItems, to: newItems)
+                guard !LinkItem
+                    .isUpdateMetadataOnlyChange(
+                        from: oldItems, to: newItems)
                 else { return }
                 publishShareSiteCatalog()
                 reconcilePoints()
@@ -7290,7 +7707,7 @@ struct ContentView: View {
                     SameURLSiteGroup.deleteHardness(of: $0) < SameURLSiteGroup.deleteHardness(of: $1)
                 } ?? "all"
                 return (scope, group.map(\.id))
-            }, onCardChanged: { cardDidChange() }, updateResultText: checkResultText, requestSiteUpdate: { requestSiteUpdateFromNovelScreen($0) }, confirmSiteUpdate: { confirmSiteUpdateFromNovelScreen($0) }, requestAllSitesUpdate: { requestAllSitesUpdateFromNovelScreen() }, confirmAllSitesUpdate: { confirmAllSitesUpdateFromNovelScreen(includeWiFiOnly: $0) })
+            }, onCardChanged: { cardDidChange() }, latestItem: { id in store.allRegistrations.first { $0.id == id } }, updateResultText: checkResultText, requestSiteUpdate: { requestSiteUpdateFromNovelScreen($0) }, confirmSiteUpdate: { confirmSiteUpdateFromNovelScreen($0) }, requestAllSitesUpdate: { requestAllSitesUpdateFromNovelScreen() }, confirmAllSitesUpdate: { confirmAllSitesUpdateFromNovelScreen(includeWiFiOnly: $0) })
                 .preferredColorScheme(appearanceColorScheme)
         }
         .fullScreenCover(
@@ -7331,6 +7748,11 @@ struct ContentView: View {
                     return (scope, group.map(\.id))
                 },
                 onCardChanged: { cardDidChange() },
+                latestItem: { id in
+                    store.allRegistrations.first {
+                        $0.id == id
+                    }
+                },
                 updateResultText: checkResultText,
                 requestSiteUpdate: {
                     requestSiteUpdateFromNovelScreen($0)
@@ -12574,8 +12996,12 @@ struct ContentView: View {
         let scheduleFreeTimeByID = snapshot.scheduleFreeTimeByID
         let scheduleTimelineByID = snapshot.scheduleTimelineByID
         let scheduleInputByID = snapshot.scheduleInputByID
+        // Order and membership from the snapshot,
+        // each site's values from its latest
+        // registration.
+        let entries = liveEntries(snapshot)
         return List {
-            ForEach(snapshot.entries) { entry in
+            ForEach(entries) { entry in
                 if displayMode == .schedule,
                    let freeTime =
                     scheduleFreeTimeByID[entry.id] ?? nil {
@@ -12678,7 +13104,6 @@ struct ContentView: View {
                 // site lands just before/after the nearest
                 // displayed site to the drop position, so tag
                 // filtering jumps over hidden sites the same way.
-                let entries = snapshot.entries
                 let movedIDs = offsets.compactMap {
                     entries.indices.contains($0)
                         ? entries[$0].siteID : nil
@@ -12734,10 +13159,11 @@ struct ContentView: View {
     private func cardView(
         _ snapshot: ListRenderSnapshot
     ) -> some View {
-        ScrollView {
+        let entries = liveEntries(snapshot)
+        return ScrollView {
             VStack(spacing: 0) {
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
-                ForEach(snapshot.entries) { entry in
+                ForEach(entries) { entry in
                     Group {
                         switch entry {
                         case .site(let item):
@@ -12826,13 +13252,14 @@ struct ContentView: View {
     private func bookshelfView(
         _ snapshot: ListRenderSnapshot
     ) -> some View {
-        ScrollView {
+        let entries = liveEntries(snapshot)
+        return ScrollView {
             VStack(spacing: 0) {
                 ScrollView(.horizontal,
                            showsIndicators: false) {
                     LazyHStack(alignment: .bottom,
                                spacing: 6) {
-                        ForEach(snapshot.entries) { entry in
+                        ForEach(entries) { entry in
                             Group {
                                 switch entry {
                                 case .site(let item):
@@ -13944,41 +14371,6 @@ struct ContentView: View {
         refreshNotifications(origin: .immediate)
     }
 
-    /// Whether two site lists differ only in update
-    /// metadata (last check time, link-broken mark,
-    /// page-increase stamp, page zoom): stamps an
-    /// update writes site by site, none of which move
-    /// points, records, badge or notifications by
-    /// themselves. Order and identity must be
-    /// unchanged. A change carrying anything else --
-    /// done, started, deleted, edited -- is not
-    /// metadata-only, however it arrived, and takes
-    /// the immediate path.
-    private static func isUpdateMetadataOnlyChange(
-        from oldItems: [LinkItem], to newItems: [LinkItem]
-    ) -> Bool {
-        guard oldItems.count == newItems.count else {
-            return false
-        }
-        for (old, new) in zip(oldItems, newItems) {
-            guard old.id == new.id else { return false }
-            var strippedOld = old
-            var strippedNew = new
-            strippedOld.lastCheckedAt = nil
-            strippedNew.lastCheckedAt = nil
-            strippedOld.isLinkBroken = nil
-            strippedNew.isLinkBroken = nil
-            strippedOld.lastPageIncreasedAt = nil
-            strippedNew.lastPageIncreasedAt = nil
-            strippedOld.pageZoom = nil
-            strippedNew.pageZoom = nil
-            guard strippedOld == strippedNew else {
-                return false
-            }
-        }
-        return true
-    }
-
     private func clearSavedPages() {
         // The settings clear deletes every saved page,
         // shared same-URL pages included. A site's
@@ -14074,21 +14466,19 @@ struct ContentView: View {
     }
 
     /// How a site row/card presents its update:
-    /// actually being checked or prefetched
-    /// (`checkingIDs`), queued in a batch, or
-    /// checked and waiting for the batch prefetch
-    /// phase. The last two are display states
-    /// only and never enter `checkingIDs`.
+    /// actually in its check-then-prefetch unit
+    /// (`checkingIDs`), or queued in a batch
+    /// waiting for its host's turn. Queued is a
+    /// display state only and never enters
+    /// `checkingIDs`.
     private func siteUpdateDisplayState(
         for item: LinkItem
     ) -> SiteUpdateDisplayState {
         if browserSession.checkingIDs.contains(item.id) {
             return .updating
         }
-        guard checkBatchUnfinishedIDs.contains(item.id)
-        else { return .idle }
-        return checkBatchStartedIDs.contains(item.id)
-            ? .awaitingPrefetch : .queued
+        return checkBatchUnfinishedIDs.contains(item.id)
+            ? .queued : .idle
     }
 
     /// Cancels whatever work is actually running
@@ -14125,7 +14515,7 @@ struct ContentView: View {
             startQueuedChecks()
         }
         if checkAllIDs.contains(item.id) {
-            scheduleCheckBatchAdvance(hapticOnFinish: true)
+            scheduleCheckBatchFinish(hapticOnFinish: true)
         }
         // Stopping the last running update resolves a
         // held surface rebuild here; stopping one of
@@ -14167,7 +14557,7 @@ struct ContentView: View {
         novelPrefetch.cancelAll()
         refreshCheckBatchProgress()
         if !checkAllIDs.isEmpty {
-            scheduleCheckBatchAdvance(hapticOnFinish: false)
+            scheduleCheckBatchFinish(hapticOnFinish: false)
         }
         // Stopping everything resolves a held surface
         // rebuild: at once when nothing is left
@@ -14190,6 +14580,30 @@ struct ContentView: View {
         case .always: return true
         case .wifiOnly: return browserSession.isWiFi
         case .cache, .manual: return false
+        }
+    }
+
+    /// The same eligibility judgement for a
+    /// whole batch at once: fetch conditions
+    /// come from the one grouped same-URL pass,
+    /// instead of scanning every registration
+    /// per target at the batch's start.
+    private func prefetchEligibleItems(
+        _ items: [LinkItem],
+        context: NovelPrefetchContext
+    ) -> [LinkItem] {
+        let timings = store.effectiveTimings(
+            for: items, global: globalCheckTiming)
+        return items.filter { item in
+            guard novelStore.isNovel(item),
+                  novelStore.domainSettings(for: item)
+                    .prefetchCount(for: context) > 0
+            else { return false }
+            switch timings[item.id] ?? globalCheckTiming {
+            case .always: return true
+            case .wifiOnly: return browserSession.isWiFi
+            case .cache, .manual: return false
+            }
         }
     }
 
@@ -14299,23 +14713,22 @@ struct ContentView: View {
 
     private func refreshCheckBatchProgress() {
         guard let progressID = checkBatchProgressID else { return }
-        let siteDone: Int
-        if checkBatchPrefetchStarted {
-            siteDone = checkBatchItems.count
-        } else {
-            let checking = browserSession.checkingIDs
-                .intersection(checkAllIDs).count
-            siteDone = max(
-                checkBatchSiteDonePeak,
-                checkBatchItems.count
-                    - checkBatchQueue.count - checking)
-        }
-        checkBatchSiteDonePeak = max(
-            checkBatchSiteDonePeak, siteDone)
+        // A site counts as done when its whole
+        // check-then-prefetch unit has ended (or
+        // it was stopped / dropped from the
+        // queue): exactly the targets no longer
+        // unfinished. The peak keeps the bar
+        // from ever moving backwards.
+        let siteDone = max(
+            checkBatchSiteDonePeak,
+            checkBatchItems.count
+                - checkBatchUnfinishedIDs
+                    .intersection(checkAllIDs).count)
+        checkBatchSiteDonePeak = siteDone
         UpdateProgressCenter.shared.update(
             progressID,
             completed: siteDone
-                + checkBatchEpisodeDone.values.reduce(0, +),
+                + episodeProgressBox.batch.values.reduce(0, +),
             total: checkBatchItems.count
                 + checkBatchExpectedEpisodes)
     }
@@ -14325,25 +14738,38 @@ struct ContentView: View {
         else { return }
         UpdateProgressCenter.shared.update(
             progressID,
-            completed: individualEpisodeDone[itemID] ?? 0,
+            completed: episodeProgressBox.individual[itemID] ?? 0,
             total: 1 + (individualExpectedEpisodes[itemID] ?? 0))
     }
 
-    /// One update = site checks, then prefetch, then one
-    /// re-notification at the very end (finishCheckBatch).
-    /// Screen parameters cap how many checks run at once and
-    /// how long the whole update may take.
+    /// One bulk update = one check-then-prefetch
+    /// unit per site, hosts running beside each
+    /// other and each host's sites in target
+    /// order, then one re-notification at the
+    /// very end (finishCheckBatch). The target
+    /// order is the shared bulk-update order
+    /// (page-increase date oldest first, the
+    /// caller's order — the list's display order
+    /// for a manual update — between equals);
+    /// the list's own display order never
+    /// changes. Screen parameters cap how many
+    /// hosts run at once and how long the whole
+    /// update may take.
     private func beginCheckBatch(
         targets: [LinkItem], skippedCount: Int, manual: Bool
     ) {
         let parameters = TimeoutSettingsStore.parameters(for: .screen)
+        let targets = LinkItem.orderedForBulkUpdate(targets)
         checkBatchGeneration += 1
         let generation = checkBatchGeneration
         checkBatchItems = targets
         checkBatchQueue = targets
+        checkBatchHostKeys = Dictionary(
+            targets.map { ($0.id, $0.updateHostKey) },
+            uniquingKeysWith: { first, _ in first })
         checkBatchDeadline = Date().addingTimeInterval(
             TimeInterval(parameters.overallSeconds))
-        checkBatchPrefetchStarted = false
+        checkBatchPrefetchSession = nil
         checkBatchManual = manual
         prefetchBodyFailureIDs.subtract(targets.map(\.id))
         for target in targets {
@@ -14351,7 +14777,6 @@ struct ContentView: View {
         }
         checkAllIDs = Set(targets.map(\.id))
         checkBatchUnfinishedIDs = checkAllIDs
-        checkBatchStartedIDs = []
         checkBatchSkippedTargetIDs = []
         checkBatchTargetCount = targets.count + skippedCount
         checkBatchSkippedCount = skippedCount
@@ -14360,18 +14785,45 @@ struct ContentView: View {
         checkBatchCacheIDs = []
         checkBatchQueuedIDs = []
         successfulCheckIDs.subtract(checkAllIDs)
-        checkBatchExpectedEpisodes =
-            expectedPrefetchEpisodes(
-                targets, context: .bulk)
-        checkBatchEpisodeDone = [:]
+        let prefetchItems = prefetchEligibleItems(
+            targets, context: .bulk)
+        checkBatchExpectedEpisodes = prefetchItems.reduce(0) {
+            $0 + max(0, novelStore.domainSettings(for: $1)
+                .prefetchCount(for: .bulk))
+        }
+        episodeProgressBox.batch = [:]
         checkBatchSiteDonePeak = 0
         checkBatchProgressID = targets.isEmpty ? nil
             : UpdateProgressCenter.shared.begin(
                 total: targets.count
                     + checkBatchExpectedEpisodes)
+        checkBatchListRebuildsAtStart =
+            listSnapshotBox.rebuildCount
         PageDiagnostic.record(
             "一括開始 種別=サイト更新 機会=\(manual ? "手動" : "自動")"
                 + " 対象=\(targets.count) 見送り=\(skippedCount)")
+        // The batch's one prefetch run, opened
+        // now so its diagnostics, progress,
+        // cancellation marks and clear generation
+        // span the whole batch; each site
+        // prefetches inside it after its own
+        // check. Eligibility is judged again at
+        // that site's unit, so a site that stops
+        // being eligible mid-batch does not
+        // prefetch, and one that becomes eligible
+        // only mid-batch prefetches through the
+        // one-site entrance instead.
+        if !prefetchItems.isEmpty {
+            checkBatchPrefetchSession =
+                novelPrefetch.beginRun(
+                    items: prefetchItems, mode: .screen,
+                    context: .bulk,
+                    deadline: checkBatchDeadline
+                ) { itemID, done, _ in
+                    episodeProgressBox.batch[itemID] = done
+                    refreshCheckBatchProgress()
+                }
+        }
         if targets.isEmpty {
             finishCheckBatch()
             return
@@ -14383,9 +14835,7 @@ struct ContentView: View {
         // move before its own loading even begins.
         // Each row is released as its own check and
         // prefetch end, not when the batch ends.
-        for target in targets {
-            freezeSiteSortOrder(for: target)
-        }
+        freezeSiteSortOrder(for: targets)
         startQueuedChecks()
         Task { @MainActor in
             try? await Task.sleep(
@@ -14428,16 +14878,39 @@ struct ContentView: View {
         }
     }
 
+    /// Starts queued batch units while a 並列数
+    /// slot is free: the first queued site whose
+    /// host has no unit running. One host's
+    /// sites therefore run one at a time in
+    /// target order (each site's check and
+    /// prefetch together), other hosts beside
+    /// them, and a host starts in the order its
+    /// first site appears in the target order.
+    /// A queued site never waits inside a slot
+    /// for its host's gate.
     private func startQueuedChecks() {
         let parameters = TimeoutSettingsStore.parameters(for: .screen)
         if let checkBatchDeadline, Date() >= checkBatchDeadline {
             dropQueuedCheckBatchTargets()
             return
         }
-        while !checkBatchQueue.isEmpty,
-              browserSession.checkingIDs.intersection(checkAllIDs).count
-                < max(1, parameters.parallelCount) {
-            let item = checkBatchQueue.removeFirst()
+        while !checkBatchQueue.isEmpty {
+            let runningIDs = browserSession.checkingIDs
+                .intersection(checkAllIDs)
+            guard runningIDs.count
+                    < max(1, parameters.parallelCount)
+            else { break }
+            let runningHosts = Set(runningIDs.compactMap {
+                checkBatchHostKeys[$0]
+            })
+            guard let index = checkBatchQueue.firstIndex(
+                where: {
+                    !runningHosts.contains(
+                        checkBatchHostKeys[$0.id]
+                            ?? $0.updateHostKey)
+                })
+            else { break }
+            let item = checkBatchQueue.remove(at: index)
             performCheck(
                 item, individual: false, manual: checkBatchManual)
         }
@@ -14445,6 +14918,15 @@ struct ContentView: View {
     }
 
     private func finishCheckBatch() {
+        // Close the batch's prefetch run first:
+        // its body failures join the result count
+        // below, and its progress and diagnostics
+        // end with the batch.
+        if let session = checkBatchPrefetchSession {
+            checkBatchPrefetchSession = nil
+            prefetchBodyFailureIDs.formUnion(
+                novelPrefetch.finishRun(session))
+        }
         // A site whose prefetch opened a page but could
         // not keep it as the saved body (save failed /
         // login screen) counts as failed, not as fetched.
@@ -14471,7 +14953,9 @@ struct ContentView: View {
                     + " 対象=\(checkBatchTargetCount) 取得=\(fresh)"
                     + " キャッシュ=\(cache) 失敗=\(failed)"
                     + " 判定待ち=\(queued)"
-                    + " 見送り=\(checkBatchSkippedCount)")
+                    + " 見送り=\(checkBatchSkippedCount)"
+                    + " 一覧組み直し（更新中）="
+                    + "\(listSnapshotBox.rebuildCount - checkBatchListRebuildsAtStart)")
             let failureMessages = Array(Set(
                 checkAllIDs.compactMap {
                     updateFailureMessages[$0]
@@ -14501,16 +14985,15 @@ struct ContentView: View {
         }
         checkBatchProgressID = nil
         checkBatchExpectedEpisodes = 0
-        checkBatchEpisodeDone = [:]
+        episodeProgressBox.batch = [:]
         checkBatchSiteDonePeak = 0
         checkAllIDs = []
         checkBatchUnfinishedIDs = []
-        checkBatchStartedIDs = []
         checkBatchSkippedTargetIDs = []
         checkBatchItems = []
+        checkBatchHostKeys = [:]
         checkBatchQueue = []
         checkBatchDeadline = nil
-        checkBatchPrefetchStarted = false
         checkBatchTargetCount = 0
         checkBatchSkippedCount = 0
         checkBatchSuccessIDs = []
@@ -14518,6 +15001,13 @@ struct ContentView: View {
         checkBatchCacheIDs = []
         checkBatchQueuedIDs = []
         Task { await updateWebsiteDataSize() }
+        // The list's filtering and sorting rebuild
+        // once here, at the update's end — never
+        // per fetched page, and held while an
+        // individual update is still running so
+        // the two endings rebuild once between
+        // them.
+        invalidateListSnapshotIfUpdateFinished()
         // The update (site checks + prefetch) is over: one
         // re-notification for everything it changed,
         // held only while an individual update is
@@ -16632,8 +17122,8 @@ struct ContentView: View {
 
     /// Whether starting another bulk update must
     /// wait: a batch or individual update is
-    /// running (queued and awaiting-prefetch
-    /// targets included), or a site is actually
+    /// running (queued targets included), or a
+    /// site is actually
     /// being checked for another reason.
     private var isBulkUpdateStartBlocked: Bool {
         isSiteUpdateRunning
@@ -16718,9 +17208,6 @@ struct ContentView: View {
         // when the batch began, and holding again
         // keeps those first values.
         freezeSiteSortOrder(for: item)
-        if !individual {
-            checkBatchStartedIDs.insert(item.id)
-        }
         // Shared with background checks: never check the same site
         // twice at once. A stale mark (60s+) is ignored.
         guard let markToken =
@@ -16735,13 +17222,10 @@ struct ContentView: View {
                 checkBatchSkippedCount += 1
                 startQueuedChecks()
                 // Settled without a checking
-                // removal to react to: advance
-                // like every other settled batch,
-                // so sites already checked and
-                // waiting for prefetch still get
-                // their prefetch phase instead of
-                // the batch ending here.
-                advanceCheckBatchIfSettled()
+                // removal to react to: finish
+                // like every other settled batch
+                // instead of leaving it open.
+                finishCheckBatchIfSettled()
             }
             // Nothing started, so this attempt ends
             // here: resolve a held rebuild if no
@@ -16759,7 +17243,7 @@ struct ContentView: View {
             let expected = expectedPrefetchEpisodes(
                 [item], context: .individual)
             individualExpectedEpisodes[item.id] = expected
-            individualEpisodeDone[item.id] = 0
+            episodeProgressBox.individual[item.id] = 0
             individualProgressIDs[item.id] =
                 UpdateProgressCenter.shared.begin(
                     total: 1 + expected)
@@ -16774,13 +17258,15 @@ struct ContentView: View {
             // prefetch-basis page), never by a site
             // check plus a separate next-episode
             // check of the same page. The spinner is
-            // held until the check and, for an
-            // individual update, its prefetch end;
-            // batch updates prefetch only after every
-            // update check has settled. The task is
-            // held so stopping the update stops this
-            // check too, without touching the page
-            // being read.
+            // held until this site's check and its
+            // prefetch both end — the same unit for
+            // an individual update and for one site
+            // of a batch, differing only in the
+            // prefetch count context and in which
+            // prefetch run the site belongs to. The
+            // task is held so stopping the update
+            // stops this check too, without touching
+            // the page being read.
             browserSession.retainChecking(item.id)
             let generation =
                 (novelUpdateCheckGenerations[item.id]
@@ -16844,19 +17330,45 @@ struct ContentView: View {
                         }
                     }
                 }
-                if individual,
-                   !Task.isCancelled,
+                // This site's prefetch, right after
+                // its check and without waiting for
+                // the extraction queue's judgement
+                // (a failed or 判定待ち check
+                // prefetches too, as before: the
+                // prefetch is also what refills
+                // cleared saved pages). A batch site
+                // prefetches inside the batch's one
+                // run; a site that only became
+                // eligible mid-batch, and an
+                // individual update, use the
+                // one-site entrance.
+                let context: NovelPrefetchContext =
+                    individual ? .individual : .bulk
+                if !Task.isCancelled,
                    !stoppedCheckIDs.contains(item.id),
-                   prefetchEligible(
-                       item, context: .individual) {
-                    let failed = await novelPrefetch.run(
-                        items: [item], mode: .screen,
-                        context: .individual
-                    ) { itemID, done, _ in
-                        individualEpisodeDone[itemID] = done
-                        refreshIndividualProgress(itemID)
+                   prefetchEligible(item, context: context) {
+                    if !individual,
+                       let session =
+                           checkBatchPrefetchSession,
+                       session.contains(item.id) {
+                        await novelPrefetch.prefetch(
+                            item, in: session)
+                    } else {
+                        let failed = await novelPrefetch.run(
+                            items: [item], mode: .screen,
+                            context: context,
+                            deadline: deadline
+                        ) { itemID, done, _ in
+                            if individual {
+                                episodeProgressBox.individual[itemID] = done
+                                refreshIndividualProgress(itemID)
+                            } else {
+                                episodeProgressBox.batch[itemID] = done
+                                refreshCheckBatchProgress()
+                            }
+                        }
+                        prefetchBodyFailureIDs.formUnion(failed)
                     }
-                    prefetchBodyFailureIDs.formUnion(failed)
                 }
                 if novelUpdateCheckGenerations[item.id]
                     == generation {
@@ -16899,106 +17411,34 @@ struct ContentView: View {
         }
     }
 
-    /// Moves a settled batch (nothing queued,
-    /// nothing actually checking) to its prefetch
-    /// phase, or finishes it when there is no
-    /// prefetch to run. Returns whether it
-    /// finished with at least one success, for
-    /// the caller's haptic. Once prefetch has
-    /// started this does nothing: prefetch
-    /// completion reaches `handleCheckingFinished`,
-    /// which finishes the batch there.
+    /// Finishes a settled batch (nothing queued,
+    /// no unit actually running). Each site's
+    /// prefetch already ran inside its own unit,
+    /// so settling is the batch's end. Returns
+    /// whether it finished with at least one
+    /// success, for the caller's haptic.
     @discardableResult
-    private func advanceCheckBatchIfSettled() -> Bool {
+    private func finishCheckBatchIfSettled() -> Bool {
         guard !checkAllIDs.isEmpty,
               checkBatchQueue.isEmpty,
               browserSession.checkingIDs
-                .isDisjoint(with: checkAllIDs),
-              !checkBatchPrefetchStarted
+                .isDisjoint(with: checkAllIDs)
         else { return false }
-        // Every update prefetches (per settings), even when
-        // a site's own check failed: the prefetch is also
-        // what refills cleared saved pages.
-        let prefetchItems = checkBatchItems.filter {
-            !stoppedCheckIDs.contains($0.id)
-                && prefetchEligible($0, context: .bulk)
-        }
-        guard !prefetchItems.isEmpty else {
-            let finishedWithSuccess =
-                !checkBatchSuccessIDs
-                    .intersection(checkAllIDs).isEmpty
-            finishCheckBatch()
-            return finishedWithSuccess
-        }
-        checkBatchPrefetchStarted = true
-        // The display set now holds exactly the
-        // sites going on to prefetch, so a site
-        // whose eligibility changed since its
-        // check ended neither keeps spinning
-        // without prefetch nor loses its spinner
-        // before prefetch starts.
-        checkBatchUnfinishedIDs =
-            Set(prefetchItems.map(\.id))
-        // Rows not going on to prefetch finished
-        // their loading at their check, even if
-        // eligibility changed in the gap: their
-        // place is judged again from here, while
-        // the prefetch rows stay held.
-        for item in checkBatchItems
-        where !checkBatchUnfinishedIDs
-            .contains(item.id) {
-            releaseSiteSortOrder(ownerID: item.id)
-        }
-        refreshCheckBatchProgress()
-        for item in prefetchItems {
-            browserSession.retainChecking(item.id)
-        }
-        let deadline = checkBatchDeadline
-        Task {
-            // Each site's spinner ends when
-            // its own prefetch ends, not when
-            // every site's does. The set is
-            // the one release ledger: the
-            // per-item callback removes its
-            // site, and whatever is left after
-            // the run (a site the run never
-            // reached) is released once here,
-            // so no site is released twice or
-            // left spinning.
-            var heldIDs = Set(
-                prefetchItems.map(\.id))
-            let releaseHeld: (UUID) -> Void = {
-                id in
-                if heldIDs.remove(id) != nil {
-                    browserSession
-                        .releaseChecking(id)
-                }
-            }
-            let failed = await novelPrefetch.run(
-                items: prefetchItems, mode: .screen,
-                context: .bulk,
-                deadline: deadline,
-                onItemFinished: releaseHeld,
-                onProgress: { itemID, done, _ in
-                    checkBatchEpisodeDone[itemID] = done
-                    refreshCheckBatchProgress()
-                })
-            prefetchBodyFailureIDs.formUnion(failed)
-            for id in heldIDs {
-                browserSession.releaseChecking(id)
-            }
-        }
-        return false
+        let finishedWithSuccess =
+            !checkBatchSuccessIDs
+                .intersection(checkAllIDs).isEmpty
+        finishCheckBatch()
+        return finishedWithSuccess
     }
 
-    /// Stopping a queued or awaiting-prefetch
-    /// target can settle the batch without any
-    /// checking removal for `handleCheckingFinished`
-    /// to react to. Advance on the next runloop
+    /// Stopping a queued target can settle the
+    /// batch without any checking removal for
+    /// `handleCheckingFinished` to react to.
+    /// Finish on the next runloop
     /// turn so a checking removal already in
     /// flight is handled first; the generation
     /// guard keeps a later batch out of it.
-    private func scheduleCheckBatchAdvance(
+    private func scheduleCheckBatchFinish(
         hapticOnFinish: Bool
     ) {
         let generation = checkBatchGeneration
@@ -17006,7 +17446,7 @@ struct ContentView: View {
             guard generation == checkBatchGeneration,
                   !checkAllIDs.isEmpty
             else { return }
-            if advanceCheckBatchIfSettled(),
+            if finishCheckBatchIfSettled(),
                hapticOnFinish {
                 UINotificationFeedbackGenerator()
                     .notificationOccurred(.success)
@@ -17024,28 +17464,20 @@ struct ContentView: View {
             }
         }
         guard !removed.isEmpty else { return }
-        // End the display spinner for batch targets
-        // whose update is over. A target still
-        // eligible for the batch prefetch phase
-        // keeps spinning across the gap between
-        // its check ending and prefetch starting.
-        // The held place ends at exactly the same
-        // moment, row by row: a prefetch row moves
-        // when its own prefetch ends, and a row
-        // waiting for prefetch does not move yet.
+        // End the display spinner for batch
+        // targets whose unit is over: the checking
+        // removal is the end of that site's check
+        // and prefetch together. The held sort
+        // place ends at exactly the same moment,
+        // row by row; the list's filtering and
+        // sorting themselves rebuild once when
+        // the whole update ends, so the row's
+        // numbers and spinner update in place
+        // here and its place is judged again then.
         for id in removed
-        where checkBatchStartedIDs.contains(id) {
-            if checkBatchPrefetchStarted
-                || stoppedCheckIDs.contains(id) {
-                checkBatchUnfinishedIDs.remove(id)
-                releaseSiteSortOrder(ownerID: id)
-            } else if let item = checkBatchItems
-                .first(where: { $0.id == id }),
-                      !prefetchEligible(
-                        item, context: .bulk) {
-                checkBatchUnfinishedIDs.remove(id)
-                releaseSiteSortOrder(ownerID: id)
-            }
+        where checkAllIDs.contains(id) {
+            checkBatchUnfinishedIDs.remove(id)
+            releaseSiteSortOrder(ownerID: id)
         }
         var shouldHaptic = false
         let finishedIndividualIDs = removed.filter { pendingIndividualCheckIDs.contains($0) && !checkAllIDs.contains($0) }
@@ -17067,7 +17499,7 @@ struct ContentView: View {
             }
             individualProgressIDs[id] = nil
             individualExpectedEpisodes[id] = nil
-            individualEpisodeDone[id] = nil
+            episodeProgressBox.individual[id] = nil
         }
         if !finishedIndividualIDs.isEmpty {
             // Prefetch that opened a page but could not
@@ -17105,6 +17537,10 @@ struct ContentView: View {
                     : " " + failureMessages
                         .joined(separator: " ")))
             Task { await updateWebsiteDataSize() }
+            // The list rebuilds once at this
+            // update's end, held while another
+            // update is still running.
+            invalidateListSnapshotIfUpdateFinished()
             // Individual update (check + prefetch) ended:
             // one re-sync, held while a batch or another
             // individual update is still running, so
@@ -17137,15 +17573,8 @@ struct ContentView: View {
         if !checkAllIDs.isEmpty {
             startQueuedChecks()
         }
-        if !checkAllIDs.isEmpty && checkBatchQueue.isEmpty
-            && browserSession.checkingIDs.isDisjoint(with: checkAllIDs) {
-            if checkBatchPrefetchStarted {
-                // Prefetch completion: the batch ends here.
-                if !checkBatchSuccessIDs.intersection(checkAllIDs).isEmpty { shouldHaptic = true }
-                finishCheckBatch()
-            } else if advanceCheckBatchIfSettled() {
-                shouldHaptic = true
-            }
+        if finishCheckBatchIfSettled() {
+            shouldHaptic = true
         }
         refreshCheckBatchProgress()
         if shouldHaptic {
@@ -18626,6 +19055,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.129", ["小説画面のメニューがちらちらする問題を直しました。", "サイトの全更新を見直し、更新中でも画面操作が返りやすくしました。"]),
         ("7.128", ["リマインダー通知をタップしたとき、開くサイトがなければ一覧を開くようにしました。", "キャラクター画像のメモリの持ち方を見直し、使っているものだけ持つようにしました。", "小説ドメイン設定のログイン・確認は、登録サイトを先頭3件だけ表示するようにしました。", "テキスト抽出に失敗したときの通知を、本文が表示された後に出すようにしました。", "一括タグ付けで、サイトを全部選んだり全部外したりできるようにしました。", "診断画面に使用メモリを表示するようにしました。"]),
         ("7.127", ["リマインダー通知をタップしたとき、開くサイトがなければ一覧を開くようにしました。", "タスクを取り込むとき、目安0分をそのまま残すようにしました。"]),
         ("7.126", ["キャラクターをくまのテイストの絵にそろえ、野菜と果物のキャラクターを追加しました。", "小説画面のメニューで文字サイズを変えられるようにし、テキストの目次にも効くようにしました。", "画面全体を拡大する設定の名前を『サイトの表示倍率』に変えました。", "目安時間などの分入力を、00:30表示をタップして時・分ホイールで選ぶ形にしました。"]),
@@ -20277,15 +20707,14 @@ struct LatestCheckButton: View {
 }
 
 /// How one site row/card presents its update.
-/// `updating` is actually being checked or
-/// prefetched; `queued` and `awaitingPrefetch`
-/// are batch targets still waiting their turn.
-/// All three show the same spinner so a batch
+/// `updating` is actually in its
+/// check-then-prefetch unit; `queued` is a
+/// batch target still waiting for its host's
+/// turn. Both show the same spinner so a batch
 /// target never looks finished before it is.
 enum SiteUpdateDisplayState: Equatable {
     case idle
     case queued
-    case awaitingPrefetch
     case updating
 
     var showsSpinner: Bool { self != .idle }
@@ -20296,16 +20725,14 @@ enum SiteUpdateDisplayState: Equatable {
             return "更新中。タップで止める"
         case .queued:
             return "更新の順番待ち。タップで止める"
-        case .awaitingPrefetch:
-            return "先取りの順番待ち。タップで止める"
         }
     }
 }
 
 /// The dimmed spinner overlay shared by the
 /// list row and the card, so both layouts
-/// present queued, awaiting-prefetch and
-/// updating sites the same way.
+/// present queued and updating sites the
+/// same way.
 struct SiteUpdateSpinnerOverlay: View {
     let state: SiteUpdateDisplayState
     var prefetchProgressText: String? = nil
@@ -27483,6 +27910,16 @@ struct BrowserView: View {
         _ in ("all", [])
     }
     var onCardChanged: () -> Void = {}
+    /// The registered site as it stands right now,
+    /// read from the site list's owner at the
+    /// moment of use. The site menu is not rebuilt
+    /// when only update stamps change, so its
+    /// operations look the site up through this
+    /// instead of writing back the copy the menu
+    /// was built with (which would roll the
+    /// stamps back). Nil for a site not registered
+    /// yet (an unregistered preview).
+    var latestItem: (UUID) -> LinkItem? = { _ in nil }
     /// The latest site-update result line, shared
     /// with the list's bottom notice: an update
     /// started from the novel screen reports at the
@@ -28061,7 +28498,8 @@ struct BrowserView: View {
                         novelFontScale:
                             novelStore.settings.fontScale,
                         onZoomChanged: onZoomChanged,
-                        onEdit: { editingItem = currentItem },
+                        latestItem: latestItem,
+                        onEdit: { editingItem = $0 },
                         onClose: {
                             onExitSequence()
                             if isUnregisteredPreview {
@@ -28073,9 +28511,8 @@ struct BrowserView: View {
                             }
                             dismiss()
                         },
-                        onUpdateThisSite: {
-                            if requestSiteUpdate(
-                                currentItem)
+                        onUpdateThisSite: { site in
+                            if requestSiteUpdate(site)
                                 == .needsAccessConfirmation {
                                 showingSiteUpdateAccessPrompt =
                                     true
@@ -28487,11 +28924,31 @@ private struct BrowserSiteMenuView: View, Equatable {
     /// controller and page are the same objects
     /// for the shown site, and the closures are
     /// rebuilt by the parent every redraw.
+    /// Of the site itself, only what the menu
+    /// shows or checks is compared (name, base
+    /// page URL for sharing, the site's display
+    /// magnification, the display-switch choice):
+    /// the stamps an update writes behind the
+    /// scenes (last check time, page-increase
+    /// stamp, link-broken mark -- the update
+    /// metadata of `strippingUpdateMetadata`) are
+    /// not shown here, so their changing must not
+    /// rebuild an open menu either. Operations
+    /// that write the site back look it up fresh
+    /// through `latestItem`, so holding an older
+    /// copy here never rolls those stamps back.
     static func == (
         lhs: BrowserSiteMenuView,
         rhs: BrowserSiteMenuView
     ) -> Bool {
-        lhs.item == rhs.item
+        lhs.item.id == rhs.item.id
+            && lhs.item.title == rhs.item.title
+            && lhs.item.urlString
+                == rhs.item.urlString
+            && lhs.item.pageZoom
+                == rhs.item.pageZoom
+            && lhs.item.novelOpeningDisplay
+                == rhs.item.novelOpeningDisplay
             && lhs.isNovel == rhs.isNovel
             && lhs.isUnregisteredPreview
                 == rhs.isUnregisteredPreview
@@ -28524,7 +28981,17 @@ private struct BrowserSiteMenuView: View, Equatable {
     /// changes without observing the novel store.
     let novelFontScale: Double
     let onZoomChanged: (UUID, Double?) -> Void
-    let onEdit: () -> Void
+    /// The registered site as it stands right
+    /// now, for operations that write it back or
+    /// act on its settings (edit, display switch,
+    /// text extraction, HTML re-fetch / delete,
+    /// updating this site). This menu may hold an
+    /// older copy while only update stamps have
+    /// changed; those operations must not use it.
+    let latestItem: (UUID) -> LinkItem?
+    /// Editing starts from the fresh site the
+    /// menu looked up, not the copy it holds.
+    let onEdit: (LinkItem) -> Void
     let onClose: () -> Void
     /// Novel screen only: このサイトを更新 (the
     /// list's individual update) and
@@ -28533,10 +29000,88 @@ private struct BrowserSiteMenuView: View, Equatable {
     /// HTML再取得 below stays separate: it re-fetches
     /// only the page being read, with no
     /// unified update check and no prefetch.
-    var onUpdateThisSite: () -> Void = {}
+    var onUpdateThisSite: (LinkItem) -> Void = { _ in }
     var onUpdateAllSites: () -> Void = {}
     @State private var showingNovelTextSample = false
     @State private var showingHTMLDeleteConfirm = false
+    /// What the saved-state items (本文テキストを
+    /// コピー / テキスト抽出 / HTML再取得 /
+    /// HTML削除) were decided from when this menu
+    /// was opened. While the menu is open, body
+    /// text extraction or HTML discarding
+    /// finishing behind it must not insert or
+    /// remove items; closing and reopening the
+    /// menu captures the state again.
+    private struct OpenedSavedState {
+        let itemID: UUID
+        let pageURL: URL
+        let novelTextPlainText: String?
+        let hasArchive: Bool
+        let hasNovelText: Bool
+        let hasSourceURL: Bool
+    }
+    @State private var openedSavedState:
+        OpenedSavedState?
+
+    /// The site as it stands right now; the copy
+    /// this menu holds only while the site is not
+    /// registered yet (an unregistered preview).
+    private var freshItem: LinkItem {
+        latestItem(item.id) ?? item
+    }
+
+    /// The saved state as it stands now, in the
+    /// one place both the opening capture and
+    /// the not-yet-opened menu read it from.
+    private func currentSavedState()
+        -> OpenedSavedState?
+    {
+        guard isNovel, !isUnregisteredPreview,
+              let pageURL = controller.currentPageURL
+        else { return nil }
+        let site = freshItem
+        let state = PageArchiveStore.savedPageState(
+            itemID: site.id,
+            registeredURL: site.url,
+            pageURL: pageURL)
+        return OpenedSavedState(
+            itemID: site.id,
+            pageURL: pageURL,
+            novelTextPlainText:
+                controller.currentNovelText?.plainText,
+            hasArchive: state.hasArchive,
+            hasNovelText: state.hasNovelText,
+            hasSourceURL: PageArchiveStore.sourceURL(
+                itemID: site.id,
+                registeredURL: site.url,
+                pageURL: pageURL) != nil)
+    }
+
+    /// Captures the saved state the menu items
+    /// are decided from, at the moment the menu
+    /// is opened.
+    private func captureOpenedSavedState() {
+        openedSavedState = currentSavedState()
+    }
+
+    /// The saved state the menu items are decided
+    /// from: the one captured when the menu was
+    /// opened, while it is still about the page
+    /// being read. Before the menu is opened (or
+    /// after the page moved on), the state as it
+    /// stands now, so opening the menu always
+    /// shows the current items.
+    private var menuSavedState: OpenedSavedState? {
+        guard isNovel, !isUnregisteredPreview,
+              let pageURL = controller.currentPageURL
+        else { return nil }
+        if let openedSavedState,
+           openedSavedState.itemID == item.id,
+           openedSavedState.pageURL == pageURL {
+            return openedSavedState
+        }
+        return currentSavedState()
+    }
 
     /// Novel screen only: the same 小説の文字サイズ
     /// as the settings screen, named just 文字サイズ
@@ -28547,6 +29092,7 @@ private struct BrowserSiteMenuView: View, Equatable {
             Picker("文字サイズ", selection: Binding<Double>(
                 get: { novelFontScale },
                 set: { value in
+                    openedSavedState = nil
                     NovelStore.shared.updateSettings {
                         $0.fontScale = value
                     }
@@ -28571,6 +29117,7 @@ private struct BrowserSiteMenuView: View, Equatable {
             Picker("サイトの表示倍率", selection: Binding<Double>(
                 get: { item.pageZoom ?? 0 },
                 set: { zoom in
+                    openedSavedState = nil
                     let value = zoom == 0 ? globalPageZoom : zoom
                     if page.webView.pageZoom != value {
                         page.webView.pageZoom = value
@@ -28598,7 +29145,8 @@ private struct BrowserSiteMenuView: View, Equatable {
                         item.novelOpeningDisplayChoice
                     },
                     set: { choice in
-                        var updated = item
+                        openedSavedState = nil
+                        var updated = freshItem
                         updated.novelOpeningDisplay =
                             choice == "domain"
                             ? nil : choice
@@ -28637,6 +29185,9 @@ private struct BrowserSiteMenuView: View, Equatable {
 
     var body: some View {
         if let url = item.url {
+            // Read once, so every item below is
+            // decided from the same saved state.
+            let savedState = menuSavedState
             Menu {
                 if isNovel {
                     novelFontSizeMenu
@@ -28648,7 +29199,8 @@ private struct BrowserSiteMenuView: View, Equatable {
                 }
                 if !isUnregisteredPreview {
                     Button {
-                        onEdit()
+                        openedSavedState = nil
+                        onEdit(freshItem)
                     } label: {
                         Label("編集", systemImage: "pencil")
                     }
@@ -28663,7 +29215,8 @@ private struct BrowserSiteMenuView: View, Equatable {
                 if isNovel, !isUnregisteredPreview {
                     Divider()
                     Button {
-                        onUpdateThisSite()
+                        openedSavedState = nil
+                        onUpdateThisSite(freshItem)
                     } label: {
                         Label(
                             "このサイトを更新",
@@ -28671,6 +29224,7 @@ private struct BrowserSiteMenuView: View, Equatable {
                                 "arrow.clockwise")
                     }
                     Button {
+                        openedSavedState = nil
                         onUpdateAllSites()
                     } label: {
                         Label(
@@ -28678,10 +29232,12 @@ private struct BrowserSiteMenuView: View, Equatable {
                             systemImage:
                                 "arrow.triangle.2.circlepath")
                     }
-                    if let record = controller.currentNovelText {
+                    if let plainText = savedState?
+                        .novelTextPlainText {
                         Button {
+                            openedSavedState = nil
                             UIPasteboard.general.string =
-                                record.plainText
+                                plainText
                             page.showTransientMessage(
                                 "本文テキストをコピーしました")
                         } label: {
@@ -28697,14 +29253,12 @@ private struct BrowserSiteMenuView: View, Equatable {
                             "本文テキストのサンプル",
                             systemImage: "text.magnifyingglass")
                     }
-                    if let pageURL = controller.currentPageURL {
-                        let state = PageArchiveStore
-                            .savedPageState(
-                                itemID: item.id,
-                                registeredURL: item.url,
-                                pageURL: pageURL)
+                    if let state = savedState {
+                        let pageURL = state.pageURL
                         if state.hasArchive {
                             Button {
+                                let site = freshItem
+                                openedSavedState = nil
                                 Task { @MainActor in
                                     page
                                         .beginHoldingExtractionFailureMessage()
@@ -28716,7 +29270,7 @@ private struct BrowserSiteMenuView: View, Equatable {
                                         NovelExtractionQueue
                                         .shared
                                         .extractManually(
-                                            item: item,
+                                            item: site,
                                             pageURL: pageURL)
                                     if result.outcome
                                         == .extracted {
@@ -28753,11 +29307,10 @@ private struct BrowserSiteMenuView: View, Equatable {
                         // site's automatic-check setting.
                         if state.hasArchive
                             || state.hasNovelText,
-                           PageArchiveStore.sourceURL(
-                            itemID: item.id,
-                            registeredURL: item.url,
-                            pageURL: pageURL) != nil {
+                           state.hasSourceURL {
                             Button {
+                                let site = freshItem
+                                openedSavedState = nil
                                 Task { @MainActor in
                                     page
                                         .beginHoldingExtractionFailureMessage()
@@ -28768,7 +29321,7 @@ private struct BrowserSiteMenuView: View, Equatable {
                                     let outcome = await
                                         NovelStore.shared
                                         .refetchSavedPage(
-                                            item,
+                                            site,
                                             pageURL: pageURL)
                                     switch outcome {
                                     case .saved(_):
@@ -28789,7 +29342,7 @@ private struct BrowserSiteMenuView: View, Equatable {
                                                 NovelExtractionQueue
                                                 .shared
                                                 .extractForDisplay(
-                                                    item: item,
+                                                    item: site,
                                                     pageURL: pageURL)
                                             if result.outcome
                                                 == .failed {
@@ -28801,8 +29354,8 @@ private struct BrowserSiteMenuView: View, Equatable {
                                                 != .login,
                                                PageArchiveStore
                                                 .loadNovelText(
-                                                    itemID: item.id,
-                                                    registeredURL: item.url,
+                                                    itemID: site.id,
+                                                    registeredURL: site.url,
                                                     pageURL: pageURL)
                                                 != nil {
                                                 controller
@@ -28852,6 +29405,7 @@ private struct BrowserSiteMenuView: View, Equatable {
                     Divider()
                 }
                 Button(role: .destructive) {
+                    openedSavedState = nil
                     onClose()
                 } label: {
                     Label(
@@ -28863,10 +29417,23 @@ private struct BrowserSiteMenuView: View, Equatable {
             } label: {
                 Image(systemName: "ellipsis.circle")
             }
+            // Opening the menu captures the saved
+            // state its items are decided from, so
+            // extraction or discarding finishing
+            // behind the open menu cannot insert or
+            // remove items. The gesture runs
+            // alongside the menu's own opening.
+            .simultaneousGesture(
+                TapGesture().onEnded {
+                    captureOpenedSavedState()
+                })
             .sheet(isPresented: $showingNovelTextSample) {
-                if let pageURL = controller.currentPageURL {
+                if let pageURL = openedSavedState?
+                    .pageURL
+                    ?? controller.currentPageURL {
                     NovelTextSampleView(
-                        item: item, pageURL: pageURL)
+                        item: freshItem,
+                        pageURL: pageURL)
                 }
             }
             .alert(
@@ -28875,13 +29442,16 @@ private struct BrowserSiteMenuView: View, Equatable {
             ) {
                 Button("キャンセル", role: .cancel) {}
                 Button("削除する", role: .destructive) {
-                    guard let pageURL =
-                        controller.currentPageURL
+                    guard let pageURL = openedSavedState?
+                        .pageURL
+                        ?? controller.currentPageURL
                     else { return }
+                    let site = freshItem
+                    openedSavedState = nil
                     let result = PageArchiveStore
                         .removeSavedDataOnly(
-                            itemID: item.id,
-                            registeredURL: item.url,
+                            itemID: site.id,
+                            registeredURL: site.url,
                             pageURLs: [pageURL],
                             caller: "小説画面メニュー")
                     if result.removedFileCount > 0 {

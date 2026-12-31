@@ -1655,11 +1655,9 @@ final class NovelStore: ObservableObject {
         let key = itemID.uuidString + "|"
             + PageArchiveStore.normalizedURLKey(
                 pageURL)
-        let jobs = NovelExtractionQueueStore.jobs()
         if let jobID = pendingUpdateJudgements[key] {
-            guard jobs.contains(where: {
-                $0.id == jobID
-            }) else {
+            guard NovelExtractionQueueStore
+                .contains(jobID: jobID) else {
                 pendingUpdateJudgements[key] = nil
                 return nil
             }
@@ -1669,19 +1667,10 @@ final class NovelStore: ObservableObject {
         // started (app exit, background run) is
         // still in the store; joining it avoids
         // fetching the same page again.
-        let pageKey = PageArchiveStore
-            .normalizedURLKey(pageURL)
-        guard let job = jobs.first(where: {
-            $0.kind == .updateCheck
-                && $0.siteID == itemID
-                && $0.targetURLString
-                    .flatMap(URL.init(string:))
-                    .map {
-                        PageArchiveStore
-                            .normalizedURLKey($0)
-                            == pageKey
-                    } ?? false
-        }) else { return nil }
+        guard let job = NovelExtractionQueueStore
+            .updateCheckJob(
+                siteID: itemID, targetURL: pageURL)
+        else { return nil }
         pendingUpdateJudgements[key] = job.id
         return job.id
     }
@@ -10858,17 +10847,52 @@ final class NovelPrefetchCoordinator: ObservableObject {
     func beginManualOpen() { manualPauseCount += 1 }
     func endManualOpen() { manualPauseCount = max(0, manualPauseCount - 1) }
 
-    /// Returns the sites that failed to keep a fetched
-    /// page as the saved body (see `bodyFailureIDs`).
-    @discardableResult
-    func run(
+    /// One prefetch run's held state, from
+    /// `beginRun` to `finishRun`: the works, the
+    /// settings they run under, and the progress
+    /// session. A bulk update holds one session
+    /// for the whole update and prefetches each
+    /// site inside it as that site's own
+    /// check-then-prefetch unit comes up, so the
+    /// run's diagnostics, progress reporting,
+    /// cancellation marks and saved-page clear
+    /// generation span the update exactly as
+    /// they spanned the old prefetch-only phase.
+    struct RunSession {
+        fileprivate let novels: [LinkItem]
+        fileprivate let mode: UpdateMode
+        fileprivate let context: NovelPrefetchContext
+        fileprivate let deadline: Date
+        fileprivate let saveToken:
+            PageArchiveStore.SaveToken
+        fileprivate let diagnostic:
+            BackgroundDiagnosticRun?
+        fileprivate let ownSessionID: UUID?
+        /// Novel works in this run.
+        var targetCount: Int { novels.count }
+        /// Whether this site's prefetch belongs
+        /// to this run (it was a novel work when
+        /// the run opened).
+        func contains(_ itemID: UUID) -> Bool {
+            novels.contains { $0.id == itemID }
+        }
+    }
+
+    /// Opens a prefetch run over `items` (the
+    /// novel works among them): captures the
+    /// saved-page clear generation, registers
+    /// progress reporting, records the run's
+    /// start and clears stale cancellation
+    /// marks. Nil when there is no novel work,
+    /// with the 対象0 diagnostic recorded here
+    /// as the one-run entrance always did.
+    func beginRun(
         items: [LinkItem], mode: UpdateMode = .screen,
         context: NovelPrefetchContext,
         deadline: Date? = nil,
         diagnostic: BackgroundDiagnosticRun? = nil,
-        onItemFinished: ((UUID) -> Void)? = nil,
         onProgress: ((UUID, Int, Int) -> Void)? = nil
-    ) async -> Set<UUID> {
+    ) -> RunSession? {
         // The clear generation of the whole run,
         // captured as it begins: clearing saved
         // pages while it runs must not let a later
@@ -10881,7 +10905,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
         guard !novels.isEmpty else {
             diagnostic?.stage(
                 "先取り", result: "対象0", counts: "対象=0")
-            return []
+            return nil
         }
         // Planned episodes: the settings' prefetch count
         // per work. Fewer may actually be fetched (no
@@ -10930,15 +10954,95 @@ final class NovelPrefetchCoordinator: ObservableObject {
         // stopping a site whose prefetch has not
         // been reached yet still stops it.
         cancelledIDs.subtract(novels.map(\.id))
+        return RunSession(
+            novels: novels, mode: mode,
+            context: context, deadline: deadline,
+            saveToken: saveToken,
+            diagnostic: diagnostic,
+            ownSessionID: ownSessionID)
+    }
+
+    /// Prefetches one site inside a run opened
+    /// by `beginRun`, under the run's mode,
+    /// context, deadline and clear generation.
+    /// The caller decides the order sites come
+    /// in: a bulk update calls this right after
+    /// the same site's update check, one site
+    /// at a time per host.
+    func prefetch(
+        _ item: LinkItem, in session: RunSession
+    ) async {
+        await prefetchOne(
+            item, mode: session.mode,
+            context: session.context,
+            deadline: session.deadline,
+            saveToken: session.saveToken)
+    }
+
+    /// Closes a run opened by `beginRun`:
+    /// progress reporting ends, the run's end
+    /// is recorded, and the sites that failed
+    /// to keep a fetched page as the saved body
+    /// are returned (see `bodyFailureIDs`).
+    @discardableResult
+    func finishRun(_ session: RunSession) -> Set<UUID> {
+        let novels = session.novels
+        for item in novels {
+            progressReporters[item.id] = nil
+            finishedProgressDone[item.id] = nil
+            plannedProgressTotal[item.id] = nil
+        }
+        if let ownSessionID = session.ownSessionID {
+            UpdateProgressCenter.shared.finish(ownSessionID)
+        }
+        let failures = bodyFailureIDs.intersection(novels.map(\.id))
+        PageDiagnostic.record(
+            "一括終了 種別=先取り 機会=\(session.mode == .batch ? "裏処理" : "画面")"
+                + " 対象=\(novels.count) 失敗=\(failures.count)")
+        let timedOut = Date() >= session.deadline
+        session.diagnostic?.stage(
+            "先取り",
+            result: timedOut
+                ? "時間切れ"
+                : (failures.isEmpty ? "成功" : "失敗"),
+            reason: timedOut
+                ? "全体期限超過"
+                : (failures.isEmpty ? nil : "取得失敗"),
+            counts: "対象=\(novels.count) 失敗=\(failures.count)")
+        return failures
+    }
+
+    /// One whole prefetch run in one call, for
+    /// entrances with no check to interleave
+    /// (an individual update): same-host works
+    /// in the order given, hosts in parallel up
+    /// to the configured 並列数, the domain
+    /// gate still capping each host. Returns
+    /// the sites that failed to keep a fetched
+    /// page as the saved body.
+    @discardableResult
+    func run(
+        items: [LinkItem], mode: UpdateMode = .screen,
+        context: NovelPrefetchContext,
+        deadline: Date? = nil,
+        diagnostic: BackgroundDiagnosticRun? = nil,
+        onItemFinished: ((UUID) -> Void)? = nil,
+        onProgress: ((UUID, Int, Int) -> Void)? = nil
+    ) async -> Set<UUID> {
+        guard let session = beginRun(
+            items: items, mode: mode,
+            context: context, deadline: deadline,
+            diagnostic: diagnostic,
+            onProgress: onProgress)
+        else { return [] }
+        let parameters = TimeoutSettingsStore.parameters(for: mode)
         var hosts: [String] = []
         var byHost: [String: [LinkItem]] = [:]
-        for item in novels {
-            let host = item.url?.host?.lowercased() ?? ""
+        for item in session.novels {
+            let host = item.updateHostKey
             if byHost[host] == nil { hosts.append(host) }
             byHost[host, default: []].append(item)
         }
-        // Same-host works in list order, hosts in parallel up to
-        // the configured並列数; the domain gate caps each host.
         await withTaskGroup(of: Void.self) { group in
             var nextHost = 0
             var running = 0
@@ -10950,11 +11054,8 @@ final class NovelPrefetchCoordinator: ObservableObject {
                     running += 1
                     group.addTask { @MainActor in
                         for item in works {
-                            await self.prefetchOne(
-                                item, mode: mode,
-                                context: context,
-                                deadline: deadline,
-                                saveToken: saveToken)
+                            await self.prefetch(
+                                item, in: session)
                             // This site's prefetch is
                             // over however it ended
                             // (done, failed, no next
@@ -10973,29 +11074,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
                 }
             }
         }
-        for item in novels {
-            progressReporters[item.id] = nil
-            finishedProgressDone[item.id] = nil
-            plannedProgressTotal[item.id] = nil
-        }
-        if let ownSessionID {
-            UpdateProgressCenter.shared.finish(ownSessionID)
-        }
-        let failures = bodyFailureIDs.intersection(novels.map(\.id))
-        PageDiagnostic.record(
-            "一括終了 種別=先取り 機会=\(mode == .batch ? "裏処理" : "画面")"
-                + " 対象=\(novels.count) 失敗=\(failures.count)")
-        let timedOut = Date() >= deadline
-        diagnostic?.stage(
-            "先取り",
-            result: timedOut
-                ? "時間切れ"
-                : (failures.isEmpty ? "成功" : "失敗"),
-            reason: timedOut
-                ? "全体期限超過"
-                : (failures.isEmpty ? nil : "取得失敗"),
-            counts: "対象=\(novels.count) 失敗=\(failures.count)")
-        return failures
+        return finishRun(session)
     }
 
     /// Reports one work's episode progress; the

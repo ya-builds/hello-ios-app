@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Priority inside the one serial novel text
@@ -220,10 +221,10 @@ struct NovelExtractionResult: Equatable {
 }
 
 /// Persistent store for the extraction queue and
-/// failure records, following the saved-page
-/// pending store's shape: small on-device records
-/// in UserDefaults through StoredJSON, travelling
-/// in ZIP backups in the catalogue. The staged
+/// failure records: one small file per job and
+/// per failure in the app group container,
+/// travelling in ZIP backups in the catalogue.
+/// The staged
 /// archive of an update-check job is a file under
 /// Application Support; it is not in backups (a
 /// restored update job without its staged body
@@ -238,7 +239,15 @@ enum NovelExtractionQueueStore {
     static let jobsChangedNotification =
         Notification.Name(
             "pocketLink.novelExtractionJobsChanged")
-    private static let key =
+    /// The pre-per-job-file store: one JSON
+    /// document holding every job and failure.
+    /// Read once to migrate (see
+    /// `migrateIfNeededLocked`) and then left
+    /// untouched, so nothing already queued is
+    /// lost if the migration is interrupted and
+    /// an older version still sees the queue as
+    /// it was when it last ran.
+    private static let legacyKey =
         "pocketLink.novelExtractionQueue.v1"
     private static let lock = NSLock()
 
@@ -248,6 +257,8 @@ enum NovelExtractionQueueStore {
             object: nil)
     }
 
+    /// The legacy whole-queue document, kept
+    /// only to decode it during migration.
     struct State: Codable {
         var jobs: [NovelExtractionJob] = []
         var failures: [NovelExtractionFailureRecord] = []
@@ -257,64 +268,394 @@ enum NovelExtractionQueueStore {
         var claimExpiresAt: Date?
     }
 
-    /// Shared with the background process the
-    /// same way the domain gate is, so a claim
-    /// taken by a night run is visible in the
-    /// foreground and the queue stays serial
-    /// across processes.
-    private static var defaults: UserDefaults {
+    /// The small shared record beside the
+    /// per-job files: the next sequence number
+    /// and the serial claim. Shared with the
+    /// background process the same way the
+    /// domain gate is, so a claim taken by a
+    /// night run is visible in the foreground
+    /// and the queue stays serial across
+    /// processes.
+    private struct Meta: Codable {
+        var nextSequence: Int64 = 1
+        var claimOwner: String?
+        var claimJobID: UUID?
+        var claimExpiresAt: Date?
+    }
+
+    /// One file per job and per failure record
+    /// under the app group container (the same
+    /// sharing the legacy defaults used), so
+    /// queueing, claiming, finishing or looking
+    /// up one job touches that job's file and
+    /// the file names in the directory — never
+    /// a decode or encode of every waiting job.
+    /// However long the queue grows, one job's
+    /// handling stays one job's size. The file
+    /// name carries the sort and lookup fields
+    /// (priority, sequence, kind, site, page
+    /// hash, job ID), so finding the next job
+    /// or one site's job reads names, and only
+    /// the matching job's contents.
+    private static var directory: URL? {
+        let base = PhoneWidgetAppGroup.containerURL
+            ?? FileManager.default.urls(
+                for: .applicationSupportDirectory,
+                in: .userDomainMask).first
+        return base?.appendingPathComponent(
+            "NovelExtractionQueueJobs",
+            isDirectory: true)
+    }
+
+    private static var legacyDefaults: UserDefaults {
         PhoneWidgetAppGroup.defaults ?? .standard
     }
 
-    private static func loadLocked() -> State {
-        StoredJSON.load(
-            State.self, key: key, defaults: defaults)
-            ?? State()
+    private static func urlHash(
+        _ normalizedURL: String
+    ) -> String {
+        SHA256.hash(
+            data: Data(normalizedURL.utf8)
+        ).map { String(format: "%02x", $0) }
+            .joined()
     }
 
-    private static func saveLocked(_ state: State) {
-        StoredJSON.save(state, key: key, defaults: defaults)
+    private static func jobFileName(
+        _ job: NovelExtractionJob
+    ) -> String {
+        let sequence = String(format: "%012lld",
+                              job.sequence)
+        return "job_\(job.priority.rawValue)"
+            + "_\(sequence)_\(job.kind.rawValue)"
+            + "_\(job.siteID.uuidString)"
+            + "_\(urlHash(job.normalizedURL))"
+            + "_\(job.id.uuidString).json"
     }
 
-    static func state() -> State {
-        lock.lock()
-        defer { lock.unlock() }
-        return loadLocked()
+    private static func failureFileName(
+        siteID: UUID, normalizedURL: String
+    ) -> String {
+        "failure_\(siteID.uuidString)"
+            + "_\(urlHash(normalizedURL)).json"
     }
 
-    static func jobs() -> [NovelExtractionJob] {
-        state().jobs.sorted {
-            if $0.priority != $1.priority {
-                return $0.priority < $1.priority
+    private struct JobFile {
+        var name: String
+        var priority: Int
+        var sequence: Int64
+        var kind: String
+        var siteID: String
+        var urlHash: String
+        var jobID: String
+    }
+
+    private static func parseJobFileName(
+        _ name: String
+    ) -> JobFile? {
+        guard name.hasPrefix("job_"),
+              name.hasSuffix(".json") else { return nil }
+        let parts = name.dropLast(5)
+            .split(separator: "_", omittingEmptySubsequences: false)
+        guard parts.count == 7,
+              let priority = Int(parts[1]),
+              let sequence = Int64(parts[2])
+        else { return nil }
+        return JobFile(
+            name: name, priority: priority,
+            sequence: sequence,
+            kind: String(parts[3]),
+            siteID: String(parts[4]),
+            urlHash: String(parts[5]),
+            jobID: String(parts[6]))
+    }
+
+    private static func ensureDirectoryLocked() -> URL? {
+        guard let directory else { return nil }
+        try? FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true)
+        return directory
+    }
+
+    private static func listNamesLocked() -> [String] {
+        guard let directory = ensureDirectoryLocked()
+        else { return [] }
+        return (try? FileManager.default
+            .contentsOfDirectory(atPath: directory.path))
+            ?? []
+    }
+
+    /// Job files in claim order: priority, then
+    /// sequence, then job ID between equal
+    /// sequences (two processes can allocate
+    /// the same sequence in a race; the order
+    /// between those two is then fixed, and no
+    /// job is lost).
+    private static func jobFilesLocked() -> [JobFile] {
+        listNamesLocked()
+            .compactMap(parseJobFileName)
+            .sorted {
+                if $0.priority != $1.priority {
+                    return $0.priority < $1.priority
+                }
+                if $0.sequence != $1.sequence {
+                    return $0.sequence < $1.sequence
+                }
+                return $0.jobID < $1.jobID
             }
-            return $0.sequence < $1.sequence
+    }
+
+    private static func readFileLocked<T: Decodable>(
+        _ type: T.Type, name: String
+    ) -> T? {
+        guard let directory = ensureDirectoryLocked(),
+              let data = try? Data(contentsOf:
+                  directory.appendingPathComponent(name))
+        else { return nil }
+        return StoredJSON.decode(type, from: data)
+    }
+
+    @discardableResult
+    private static func writeFileLocked<T: Encodable>(
+        _ value: T, name: String
+    ) -> Bool {
+        guard let directory = ensureDirectoryLocked(),
+              let data = StoredJSON.encode(value)
+        else { return false }
+        do {
+            try data.write(
+                to: directory.appendingPathComponent(name),
+                options: .atomic)
+            return true
+        } catch {
+            return false
         }
     }
 
+    private static func deleteFileLocked(_ name: String) {
+        guard let directory = ensureDirectoryLocked()
+        else { return }
+        try? FileManager.default.removeItem(
+            at: directory.appendingPathComponent(name))
+    }
+
+    private static func loadMetaLocked() -> Meta {
+        readFileLocked(Meta.self, name: "meta.json")
+            ?? Meta()
+    }
+
+    private static func saveMetaLocked(_ meta: Meta) {
+        writeFileLocked(meta, name: "meta.json")
+    }
+
+    /// Writes one job's file, removing its old
+    /// file when the name changed (a coalesced
+    /// job whose priority rose). The new file
+    /// lands before the old one goes, so an
+    /// interruption leaves the job queued,
+    /// never lost.
+    private static func writeJobLocked(
+        _ job: NovelExtractionJob,
+        replacingName oldName: String? = nil
+    ) {
+        let name = jobFileName(job)
+        guard writeFileLocked(job, name: name)
+        else { return }
+        if let oldName, oldName != name {
+            deleteFileLocked(oldName)
+        }
+    }
+
+    private static func readJobLocked(
+        _ file: JobFile
+    ) -> NovelExtractionJob? {
+        readFileLocked(
+            NovelExtractionJob.self, name: file.name)
+    }
+
+    /// One-time move from the legacy whole-queue
+    /// document to per-job files. Every waiting
+    /// job and failure record is written as its
+    /// own file first and the meta record last,
+    /// so an interruption simply retries the
+    /// same idempotent writes next time; the
+    /// legacy document itself is never deleted
+    /// or rewritten. Once the meta record
+    /// exists the legacy document is ignored.
+    private static func migrateIfNeededLocked() {
+        guard ensureDirectoryLocked() != nil,
+              readFileLocked(Meta.self, name: "meta.json")
+                  == nil
+        else { return }
+        let legacy = StoredJSON.load(
+            State.self, key: legacyKey,
+            defaults: legacyDefaults) ?? State()
+        for job in legacy.jobs {
+            writeJobLocked(job)
+        }
+        for failure in legacy.failures {
+            writeFileLocked(
+                failure,
+                name: failureFileName(
+                    siteID: failure.siteID,
+                    normalizedURL: failure.normalizedURL))
+        }
+        saveMetaLocked(Meta(
+            nextSequence: legacy.nextSequence,
+            claimOwner: legacy.claimOwner,
+            claimJobID: legacy.claimJobID,
+            claimExpiresAt: legacy.claimExpiresAt))
+    }
+
+    /// Every waiting job in claim order. Reads
+    /// every job file: for backup and other
+    /// whole-queue operations only, never per
+    /// page.
+    static func jobs() -> [NovelExtractionJob] {
+        lock.lock()
+        defer { lock.unlock() }
+        migrateIfNeededLocked()
+        return jobFilesLocked().compactMap(readJobLocked)
+    }
+
+    /// Every failure record. Whole-queue
+    /// operation (backup), like `jobs()`.
     static func failures()
         -> [NovelExtractionFailureRecord] {
-        state().failures
+        lock.lock()
+        defer { lock.unlock() }
+        migrateIfNeededLocked()
+        return listNamesLocked()
+            .filter {
+                $0.hasPrefix("failure_")
+                    && $0.hasSuffix(".json")
+            }
+            .compactMap {
+                readFileLocked(
+                    NovelExtractionFailureRecord.self,
+                    name: $0)
+            }
     }
 
     static func failure(
         siteID: UUID, pageURL: URL
     ) -> NovelExtractionFailureRecord? {
-        let key = PageArchiveStore.normalizedURLKey(pageURL)
-        return failures().first {
-            $0.siteID == siteID && $0.normalizedURL == key
-        }
+        let normalizedURL =
+            PageArchiveStore.normalizedURLKey(pageURL)
+        lock.lock()
+        defer { lock.unlock() }
+        migrateIfNeededLocked()
+        guard let record = readFileLocked(
+            NovelExtractionFailureRecord.self,
+            name: failureFileName(
+                siteID: siteID,
+                normalizedURL: normalizedURL)),
+              record.siteID == siteID,
+              record.normalizedURL == normalizedURL
+        else { return nil }
+        return record
     }
 
-    /// Failure keys for one work's contents, read
-    /// once for the whole contents instead of once
-    /// per episode.
+    /// Failure keys for one work's contents:
+    /// only those sites' failure files are read.
     static func failureKeys(
         siteIDs: Set<UUID>
     ) -> Set<String> {
-        Set(failures().compactMap {
-            siteIDs.contains($0.siteID)
-                ? $0.normalizedURL : nil
+        let prefixes = siteIDs.map {
+            "failure_\($0.uuidString)_"
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        migrateIfNeededLocked()
+        return Set(listNamesLocked()
+            .filter { name in
+                prefixes.contains {
+                    name.hasPrefix($0)
+                }
+            }
+            .compactMap {
+                readFileLocked(
+                    NovelExtractionFailureRecord.self,
+                    name: $0)?.normalizedURL
+            })
+    }
+
+    /// The waiting or running job for one page
+    /// and kind, reading only matching files.
+    static func job(
+        kind: NovelExtractionJob.Kind,
+        siteID: UUID, normalizedURL: String
+    ) -> NovelExtractionJob? {
+        let hash = urlHash(normalizedURL)
+        lock.lock()
+        defer { lock.unlock() }
+        migrateIfNeededLocked()
+        for file in jobFilesLocked()
+        where file.kind == kind.rawValue
+            && file.siteID == siteID.uuidString
+            && file.urlHash == hash {
+            if let job = readJobLocked(file),
+               job.kind == kind,
+               job.siteID == siteID,
+               job.normalizedURL == normalizedURL {
+                return job
+            }
+        }
+        return nil
+    }
+
+    /// The queued update-check job for one site
+    /// whose target page is `targetURL`, reading
+    /// only that site's update-check files.
+    static func updateCheckJob(
+        siteID: UUID, targetURL: URL
+    ) -> NovelExtractionJob? {
+        let targetKey =
+            PageArchiveStore.normalizedURLKey(targetURL)
+        lock.lock()
+        defer { lock.unlock() }
+        migrateIfNeededLocked()
+        for file in jobFilesLocked()
+        where file.kind
+            == NovelExtractionJob.Kind.updateCheck.rawValue
+            && file.siteID == siteID.uuidString {
+            guard let job = readJobLocked(file),
+                  let target = job.targetURLString
+                      .flatMap(URL.init(string:))
+            else { continue }
+            if PageArchiveStore
+                .normalizedURLKey(target) == targetKey {
+                return job
+            }
+        }
+        return nil
+    }
+
+    static func jobIDs() -> Set<UUID> {
+        lock.lock()
+        defer { lock.unlock() }
+        migrateIfNeededLocked()
+        return Set(jobFilesLocked().compactMap {
+            UUID(uuidString: $0.jobID)
         })
+    }
+
+    static func contains(jobID: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        migrateIfNeededLocked()
+        return jobFilesLocked().contains {
+            $0.jobID == jobID.uuidString
+        }
+    }
+
+    static func hasJobs() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        migrateIfNeededLocked()
+        return listNamesLocked().contains {
+            parseJobFileName($0) != nil
+        }
     }
 
     /// Queues a job, coalescing with a waiting job
@@ -329,15 +670,20 @@ enum NovelExtractionQueueStore {
     ) -> NovelExtractionJob {
         lock.lock()
         defer { lock.unlock() }
-        var state = loadLocked()
+        migrateIfNeededLocked()
+        var meta = loadMetaLocked()
         var job = job
-        if let index = state.jobs.firstIndex(where: {
-            $0.kind == job.kind
-                && $0.siteID == job.siteID
-                && $0.normalizedURL == job.normalizedURL
-                && $0.id != state.claimJobID
-        }) {
-            var existing = state.jobs[index]
+        let hash = urlHash(job.normalizedURL)
+        let files = jobFilesLocked()
+        if let file = files.first(where: {
+            $0.kind == job.kind.rawValue
+                && $0.siteID == job.siteID.uuidString
+                && $0.urlHash == hash
+                && $0.jobID != meta.claimJobID?.uuidString
+        }), var existing = readJobLocked(file),
+           existing.kind == job.kind,
+           existing.siteID == job.siteID,
+           existing.normalizedURL == job.normalizedURL {
             let oldStaged = existing.stagedArchiveFileName
             existing.priority = min(
                 existing.priority, job.priority)
@@ -395,71 +741,84 @@ enum NovelExtractionQueueStore {
                     removeStagedArchiveLocked(oldStaged)
                 }
             }
-            state.jobs[index] = existing
-            saveLocked(state)
+            writeJobLocked(existing, replacingName: file.name)
             return existing
         }
-        if let running = state.jobs.first(where: {
-            $0.id == state.claimJobID
-                && $0.kind == job.kind
-                && $0.siteID == job.siteID
-                && $0.normalizedURL == job.normalizedURL
-        }), job.kind == .savedPage,
+        if let claimJobID = meta.claimJobID,
+           let file = files.first(where: {
+               $0.jobID == claimJobID.uuidString
+                   && $0.kind == job.kind.rawValue
+                   && $0.siteID == job.siteID.uuidString
+                   && $0.urlHash == hash
+           }),
+           let running = readJobLocked(file),
+           running.kind == job.kind,
+           running.siteID == job.siteID,
+           running.normalizedURL == job.normalizedURL,
+           job.kind == .savedPage,
            !job.forceRetry,
            job.archiveFingerprint == nil
                || job.archiveFingerprint
                    == running.archiveFingerprint {
             return running
         }
-        job.sequence = state.nextSequence
-        state.nextSequence += 1
-        state.jobs.append(job)
-        saveLocked(state)
+        job.sequence = meta.nextSequence
+        meta.nextSequence += 1
+        // The job file lands before the sequence
+        // record: an interruption between them
+        // reuses the sequence for a later job
+        // (claim order then falls to the job ID)
+        // and loses nothing.
+        writeJobLocked(job)
+        saveMetaLocked(meta)
         return job
     }
 
     /// Claims the next job for this process. The
-    /// claim is shared through the store so the
-    /// foreground and a background Shortcut action
-    /// do not extract in parallel; it expires on
-    /// the domain-lease setting and is renewed
-    /// while the job runs, so a killed process
-    /// does not hold the queue forever and the
+    /// claim is shared through the meta record
+    /// so the foreground and a background
+    /// Shortcut action do not extract in
+    /// parallel; it expires on the domain-lease
+    /// setting and is renewed while the job
+    /// runs, so a killed process does not hold
+    /// the queue forever and the
     /// fetched-but-unfinished job resumes.
     static func claimNext(
         owner: String, leaseSeconds: TimeInterval
     ) -> NovelExtractionJob? {
         lock.lock()
         defer { lock.unlock() }
-        var state = loadLocked()
+        migrateIfNeededLocked()
+        var meta = loadMetaLocked()
         let now = Date()
-        if let claimOwner = state.claimOwner,
+        let files = jobFilesLocked()
+        if let claimOwner = meta.claimOwner,
            claimOwner != owner,
-           let expires = state.claimExpiresAt,
+           let expires = meta.claimExpiresAt,
            expires > now,
-           state.jobs.contains(where: {
-               $0.id == state.claimJobID
+           files.contains(where: {
+               $0.jobID == meta.claimJobID?.uuidString
            }) {
             return nil
         }
-        let ordered = state.jobs.sorted {
-            if $0.priority != $1.priority {
-                return $0.priority < $1.priority
-            }
-            return $0.sequence < $1.sequence
-        }
-        guard let next = ordered.first else {
-            state.claimOwner = nil
-            state.claimJobID = nil
-            state.claimExpiresAt = nil
-            saveLocked(state)
+        // A job file that cannot be read is left
+        // in place, never deleted here; the next
+        // readable job is claimed instead, so one
+        // damaged file cannot stall the queue.
+        guard let next = files.lazy
+            .compactMap({ readJobLocked($0) }).first
+        else {
+            meta.claimOwner = nil
+            meta.claimJobID = nil
+            meta.claimExpiresAt = nil
+            saveMetaLocked(meta)
             return nil
         }
-        state.claimOwner = owner
-        state.claimJobID = next.id
-        state.claimExpiresAt =
+        meta.claimOwner = owner
+        meta.claimJobID = next.id
+        meta.claimExpiresAt =
             now.addingTimeInterval(max(1, leaseSeconds))
-        saveLocked(state)
+        saveMetaLocked(meta)
         return next
     }
 
@@ -469,51 +828,54 @@ enum NovelExtractionQueueStore {
     ) {
         lock.lock()
         defer { lock.unlock() }
-        var state = loadLocked()
-        guard state.claimOwner == owner,
-              state.claimJobID == jobID else { return }
-        state.claimExpiresAt = Date()
+        migrateIfNeededLocked()
+        var meta = loadMetaLocked()
+        guard meta.claimOwner == owner,
+              meta.claimJobID == jobID else { return }
+        meta.claimExpiresAt = Date()
             .addingTimeInterval(max(1, leaseSeconds))
-        saveLocked(state)
+        saveMetaLocked(meta)
     }
 
     static func hasClaimableWork(owner: String) -> Bool {
-        let state = state()
-        guard !state.jobs.isEmpty else { return false }
-        if let claimOwner = state.claimOwner,
+        lock.lock()
+        defer { lock.unlock() }
+        migrateIfNeededLocked()
+        let files = jobFilesLocked()
+        guard !files.isEmpty else { return false }
+        let meta = loadMetaLocked()
+        if let claimOwner = meta.claimOwner,
            claimOwner != owner,
-           let expires = state.claimExpiresAt,
+           let expires = meta.claimExpiresAt,
            expires > Date(),
-           state.jobs.contains(where: {
-               $0.id == state.claimJobID
+           files.contains(where: {
+               $0.jobID == meta.claimJobID?.uuidString
            }) {
             return false
         }
         return true
     }
 
-    static func contains(jobID: UUID) -> Bool {
-        jobs().contains { $0.id == jobID }
-    }
-
-    static func hasJobs() -> Bool {
-        !state().jobs.isEmpty
-    }
-
     /// Removes a finished job and records or
-    /// clears its failure in the same write.
+    /// clears its failure: that job's file, its
+    /// failure file and the meta record only.
     static func finish(
         job: NovelExtractionJob,
         result: NovelExtractionResult
     ) {
         lock.lock()
         defer { lock.unlock() }
-        var state = loadLocked()
-        state.jobs.removeAll { $0.id == job.id }
-        if state.claimJobID == job.id {
-            state.claimOwner = nil
-            state.claimJobID = nil
-            state.claimExpiresAt = nil
+        migrateIfNeededLocked()
+        for file in jobFilesLocked()
+        where file.jobID == job.id.uuidString {
+            deleteFileLocked(file.name)
+        }
+        var meta = loadMetaLocked()
+        if meta.claimJobID == job.id {
+            meta.claimOwner = nil
+            meta.claimJobID = nil
+            meta.claimExpiresAt = nil
+            saveMetaLocked(meta)
         }
         if let staged = job.stagedArchiveFileName {
             removeStagedArchiveLocked(staged)
@@ -522,38 +884,48 @@ enum NovelExtractionQueueStore {
         case .extracted, .contentsRecorded,
              .updateFresh, .updateCache:
             if result.signature == nil {
-                state.failures.removeAll {
-                    $0.siteID == job.siteID
-                        && $0.normalizedURL
-                            == job.normalizedURL
-                }
+                deleteFailureLocked(
+                    siteID: job.siteID,
+                    normalizedURL: job.normalizedURL)
             } else if let signature = result.signature {
                 upsertFailureLocked(
-                    &state, job: job, signature: signature)
+                    job: job, signature: signature)
             }
         case .failed:
             if let signature = result.signature {
                 upsertFailureLocked(
-                    &state, job: job, signature: signature)
+                    job: job, signature: signature)
             }
         case .login, .notApplicable, .noArchive,
              .superseded, .updateFailed:
             break
         }
-        saveLocked(state)
+    }
+
+    private static func deleteFailureLocked(
+        siteID: UUID, normalizedURL: String
+    ) {
+        let name = failureFileName(
+            siteID: siteID, normalizedURL: normalizedURL)
+        guard let record = readFileLocked(
+            NovelExtractionFailureRecord.self, name: name),
+              record.siteID == siteID,
+              record.normalizedURL == normalizedURL
+        else { return }
+        deleteFileLocked(name)
     }
 
     private static func upsertFailureLocked(
-        _ state: inout State,
         job: NovelExtractionJob,
         signature: NovelExtractionSettingsSignature
     ) {
+        let name = failureFileName(
+            siteID: job.siteID,
+            normalizedURL: job.normalizedURL)
+        let existing = readFileLocked(
+            NovelExtractionFailureRecord.self, name: name)
         let record = NovelExtractionFailureRecord(
-            id: state.failures.first(where: {
-                $0.siteID == job.siteID
-                    && $0.normalizedURL
-                        == job.normalizedURL
-            })?.id ?? UUID(),
+            id: existing?.id ?? UUID(),
             siteID: job.siteID,
             siteTitle: job.siteTitle,
             registeredURLString:
@@ -562,83 +934,79 @@ enum NovelExtractionQueueStore {
             normalizedURL: job.normalizedURL,
             signature: signature,
             failedAt: Date())
-        state.failures.removeAll {
-            $0.siteID == job.siteID
-                && $0.normalizedURL == job.normalizedURL
+        writeFileLocked(record, name: name)
+    }
+
+    /// Deletes the job and failure files the
+    /// predicate selects, with their staged
+    /// archives, and clears a claim whose job
+    /// went. Only matching job files are read
+    /// (for their staged archive names).
+    private static func removeLocked(
+        jobMatches: (JobFile) -> Bool,
+        failureMatches: (String) -> Bool
+    ) {
+        var removedJobIDs: Set<String> = []
+        for file in jobFilesLocked() where jobMatches(file) {
+            if let job = readJobLocked(file),
+               let staged = job.stagedArchiveFileName {
+                removeStagedArchiveLocked(staged)
+            }
+            deleteFileLocked(file.name)
+            removedJobIDs.insert(file.jobID)
         }
-        state.failures.append(record)
+        for name in listNamesLocked()
+        where name.hasPrefix("failure_")
+            && name.hasSuffix(".json")
+            && failureMatches(name) {
+            deleteFileLocked(name)
+        }
+        var meta = loadMetaLocked()
+        if let claimJobID = meta.claimJobID,
+           removedJobIDs.contains(claimJobID.uuidString) {
+            meta.claimOwner = nil
+            meta.claimJobID = nil
+            meta.claimExpiresAt = nil
+            saveMetaLocked(meta)
+        }
     }
 
     static func removeForSites(_ siteIDs: Set<UUID>) {
         guard !siteIDs.isEmpty else { return }
+        let ids = Set(siteIDs.map(\.uuidString))
         lock.lock()
         defer { lock.unlock() }
-        var state = loadLocked()
-        for job in state.jobs
-        where siteIDs.contains(job.siteID) {
-            if let staged = job.stagedArchiveFileName {
-                removeStagedArchiveLocked(staged)
-            }
-        }
-        state.jobs.removeAll {
-            siteIDs.contains($0.siteID)
-        }
-        state.failures.removeAll {
-            siteIDs.contains($0.siteID)
-        }
-        if let claimJobID = state.claimJobID,
-           !state.jobs.contains(where: {
-               $0.id == claimJobID
-           }) {
-            state.claimOwner = nil
-            state.claimJobID = nil
-            state.claimExpiresAt = nil
-        }
-        saveLocked(state)
+        migrateIfNeededLocked()
+        removeLocked(
+            jobMatches: { ids.contains($0.siteID) },
+            failureMatches: { name in
+                ids.contains { name.hasPrefix(
+                    "failure_\($0)_") }
+            })
         notifyJobsChanged()
     }
 
     static func cancelAll() {
         lock.lock()
         defer { lock.unlock() }
-        var state = loadLocked()
-        for job in state.jobs {
-            if let staged = job.stagedArchiveFileName {
-                removeStagedArchiveLocked(staged)
-            }
-        }
-        state.jobs = []
-        state.failures = []
-        state.claimOwner = nil
-        state.claimJobID = nil
-        state.claimExpiresAt = nil
-        saveLocked(state)
+        migrateIfNeededLocked()
+        removeLocked(
+            jobMatches: { _ in true },
+            failureMatches: { _ in true })
         notifyJobsChanged()
     }
 
     static func cancelExcept(siteIDs kept: Set<UUID>) {
+        let ids = Set(kept.map(\.uuidString))
         lock.lock()
         defer { lock.unlock() }
-        var state = loadLocked()
-        for job in state.jobs
-        where !kept.contains(job.siteID) {
-            if let staged = job.stagedArchiveFileName {
-                removeStagedArchiveLocked(staged)
-            }
-        }
-        state.jobs.removeAll { !kept.contains($0.siteID) }
-        state.failures.removeAll {
-            !kept.contains($0.siteID)
-        }
-        if let claimJobID = state.claimJobID,
-           !state.jobs.contains(where: {
-               $0.id == claimJobID
-           }) {
-            state.claimOwner = nil
-            state.claimJobID = nil
-            state.claimExpiresAt = nil
-        }
-        saveLocked(state)
+        migrateIfNeededLocked()
+        removeLocked(
+            jobMatches: { !ids.contains($0.siteID) },
+            failureMatches: { name in
+                !ids.contains { name.hasPrefix(
+                    "failure_\($0)_") }
+            })
         notifyJobsChanged()
     }
 
@@ -651,36 +1019,25 @@ enum NovelExtractionQueueStore {
     ) {
         guard !siteIDs.isEmpty, !pageURLs.isEmpty
         else { return }
-        let keys = Set(pageURLs.map {
-            PageArchiveStore.normalizedURLKey($0)
+        let ids = Set(siteIDs.map(\.uuidString))
+        let hashes = Set(pageURLs.map {
+            urlHash(PageArchiveStore
+                .normalizedURLKey($0))
         })
         lock.lock()
         defer { lock.unlock() }
-        var state = loadLocked()
-        for job in state.jobs
-        where siteIDs.contains(job.siteID)
-            && keys.contains(job.normalizedURL) {
-            if let staged = job.stagedArchiveFileName {
-                removeStagedArchiveLocked(staged)
-            }
-        }
-        state.jobs.removeAll {
-            siteIDs.contains($0.siteID)
-                && keys.contains($0.normalizedURL)
-        }
-        state.failures.removeAll {
-            siteIDs.contains($0.siteID)
-                && keys.contains($0.normalizedURL)
-        }
-        if let claimJobID = state.claimJobID,
-           !state.jobs.contains(where: {
-               $0.id == claimJobID
-           }) {
-            state.claimOwner = nil
-            state.claimJobID = nil
-            state.claimExpiresAt = nil
-        }
-        saveLocked(state)
+        migrateIfNeededLocked()
+        removeLocked(
+            jobMatches: {
+                ids.contains($0.siteID)
+                    && hashes.contains($0.urlHash)
+            },
+            failureMatches: { name in
+                ids.contains { name.hasPrefix(
+                    "failure_\($0)_") }
+                    && hashes.contains { name.hasSuffix(
+                        "_\($0).json") }
+            })
         notifyJobsChanged()
     }
 
@@ -929,30 +1286,40 @@ enum NovelExtractionQueueStore {
     ) {
         lock.lock()
         defer { lock.unlock() }
-        var state = loadLocked()
+        migrateIfNeededLocked()
+        var meta = loadMetaLocked()
         if let restoredJobs {
-            for job in state.jobs {
-                if let staged =
-                    job.stagedArchiveFileName {
-                    removeStagedArchiveLocked(staged)
-                }
-            }
-            state.jobs = self.restoredJobs(
+            removeLocked(
+                jobMatches: { _ in true },
+                failureMatches: { _ in false })
+            let jobs = self.restoredJobs(
                 restoredJobs, sites: sites,
                 keepUnmappedSiteID: true,
-                startingSequence: state.nextSequence)
-            state.nextSequence +=
-                Int64(state.jobs.count) + 1
-            state.claimOwner = nil
-            state.claimJobID = nil
-            state.claimExpiresAt = nil
+                startingSequence: meta.nextSequence)
+            for job in jobs {
+                writeJobLocked(job)
+            }
+            meta.nextSequence += Int64(jobs.count) + 1
+            meta.claimOwner = nil
+            meta.claimJobID = nil
+            meta.claimExpiresAt = nil
+            saveMetaLocked(meta)
         }
         if let restoredFailures {
-            state.failures = self.restoredFailures(
+            removeLocked(
+                jobMatches: { _ in false },
+                failureMatches: { _ in true })
+            for failure in self.restoredFailures(
                 restoredFailures, sites: sites,
-                keepUnmappedSiteID: true)
+                keepUnmappedSiteID: true) {
+                writeFileLocked(
+                    failure,
+                    name: failureFileName(
+                        siteID: failure.siteID,
+                        normalizedURL:
+                            failure.normalizedURL))
+            }
         }
-        saveLocked(state)
         if restoredJobs != nil {
             notifyJobsChanged()
         }
@@ -971,41 +1338,45 @@ enum NovelExtractionQueueStore {
     ) {
         lock.lock()
         defer { lock.unlock() }
-        var state = loadLocked()
+        migrateIfNeededLocked()
+        var meta = loadMetaLocked()
         if let restoredJobs {
-            let currentKeys = Set(state.jobs.map {
-                $0.siteID.uuidString + "|"
-                    + $0.normalizedURL
+            let currentKeys = Set(jobFilesLocked().map {
+                $0.siteID + "|" + $0.urlHash
             })
             let additions = self.restoredJobs(
                 restoredJobs, sites: sites,
                 keepUnmappedSiteID: false,
-                startingSequence: state.nextSequence)
+                startingSequence: meta.nextSequence)
                 .filter {
                     !currentKeys.contains(
                         $0.siteID.uuidString + "|"
-                            + $0.normalizedURL)
+                            + urlHash($0.normalizedURL))
                 }
-            state.jobs.append(contentsOf: additions)
-            state.nextSequence +=
+            for job in additions {
+                writeJobLocked(job)
+            }
+            meta.nextSequence +=
                 Int64(additions.count) + 1
+            saveMetaLocked(meta)
         }
         if let restoredFailures {
-            let currentKeys = Set(state.failures.map {
-                $0.siteID.uuidString + "|"
-                    + $0.normalizedURL
-            })
-            state.failures.append(contentsOf:
-                self.restoredFailures(
-                    restoredFailures, sites: sites,
-                    keepUnmappedSiteID: false)
-                    .filter {
-                        !currentKeys.contains(
-                            $0.siteID.uuidString + "|"
-                                + $0.normalizedURL)
-                    })
+            let currentNames = Set(listNamesLocked()
+                .filter {
+                    $0.hasPrefix("failure_")
+                        && $0.hasSuffix(".json")
+                })
+            for failure in self.restoredFailures(
+                restoredFailures, sites: sites,
+                keepUnmappedSiteID: false) {
+                let name = failureFileName(
+                    siteID: failure.siteID,
+                    normalizedURL: failure.normalizedURL)
+                if !currentNames.contains(name) {
+                    writeFileLocked(failure, name: name)
+                }
+            }
         }
-        saveLocked(state)
     }
 }
 
@@ -1157,13 +1528,9 @@ final class NovelExtractionQueue {
     ) async -> NovelExtractionResult {
         let token = PageArchiveStore.saveToken()
         if let existing = NovelExtractionQueueStore
-            .jobs().first(where: {
-                $0.kind == .savedPage
-                    && $0.siteID == item.id
-                    && $0.normalizedURL
-                        == PageArchiveStore
-                            .normalizedURLKey(pageURL)
-            }) {
+            .job(kind: .savedPage, siteID: item.id,
+                 normalizedURL: PageArchiveStore
+                     .normalizedURLKey(pageURL)) {
             // The displayed episode goes first.
             // Joining the queued job: its own
             // generation stands (the operation that
@@ -1214,8 +1581,8 @@ final class NovelExtractionQueue {
         // Deleted (or finished in another process)
         // before this waiter registered: answer
         // now instead of under a cover forever.
-        guard NovelExtractionQueueStore.jobs()
-            .contains(where: { $0.id == job.id })
+        guard NovelExtractionQueueStore
+            .contains(jobID: job.id)
         else {
             return NovelExtractionResult(
                 outcome: .superseded)
@@ -1249,8 +1616,8 @@ final class NovelExtractionQueue {
         if let result = recentResults[jobID] {
             return result
         }
-        guard NovelExtractionQueueStore.jobs()
-            .contains(where: { $0.id == jobID })
+        guard NovelExtractionQueueStore
+            .contains(jobID: jobID)
         else {
             return NovelExtractionResult(
                 outcome: .superseded)
@@ -1399,8 +1766,8 @@ final class NovelExtractionQueue {
     /// waiters are answered as superseded instead
     /// of waiting under a cover forever.
     private func resumeWaitersForRemovedJobs() {
-        let present = Set(
-            NovelExtractionQueueStore.jobs().map(\.id))
+        let present =
+            NovelExtractionQueueStore.jobIDs()
         enqueuedAt = enqueuedAt.filter {
             present.contains($0.key)
         }
