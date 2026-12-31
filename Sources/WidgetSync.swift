@@ -377,6 +377,7 @@ enum RemainingStartedKind {
 /// two entries to the shared 未完了・開始中 screen. Each entry
 /// opens the same screen showing only that kind.
 struct LiveActivitySettingsRows: View {
+    let tags: [String]
     @Binding var liveActivityPhoto: SurfacePhotoSettings
     var theme: SeasonalThemeDefinition
     var characterID: String
@@ -418,6 +419,7 @@ struct LiveActivitySettingsRows: View {
         NavigationLink {
             RemainingStartedLiveActivitySettingsScreen(
                 kind: kind,
+                tags: tags,
                 liveActivityPhoto: liveActivityPhoto,
                 theme: theme,
                 characterID: characterID,
@@ -578,6 +580,7 @@ struct LiveActivityPomodoroSettingsSection: View {
 /// for the other kind.
 struct RemainingStartedLiveActivitySettingsScreen: View {
     var kind: RemainingStartedKind
+    var tags: [String]
     var liveActivityPhoto: SurfacePhotoSettings
     var theme: SeasonalThemeDefinition
     var characterID: String
@@ -625,6 +628,7 @@ struct RemainingStartedLiveActivitySettingsScreen: View {
         List {
             RemainingStartedKindSettingsSection(
                 kind: kind,
+                tags: tags,
                 liveActivityPhoto: liveActivityPhoto,
                 theme: theme,
                 characterID: characterID,
@@ -671,6 +675,7 @@ enum LiveActivityFixedTextSide: String, Identifiable {
 
 struct RemainingStartedKindSettingsSection: View {
     var kind: RemainingStartedKind
+    var tags: [String]
     var liveActivityPhoto: SurfacePhotoSettings
     var theme: SeasonalThemeDefinition
     var characterID: String
@@ -840,6 +845,7 @@ struct RemainingStartedKindSettingsSection: View {
         LiveActivitySubheading(title: "共通")
         RemainingStartedCommonRows(
             kind: kind,
+            tags: tags,
             isEnabled: isEnabled,
             overdueColor: overdueColorBinding,
             pomodoroSettings: $pomodoroSettings)
@@ -1009,6 +1015,7 @@ struct RemainingStartedKindSettingsSection: View {
 /// started kind they stay in place, fixed off and disabled.
 struct RemainingStartedCommonRows: View {
     var kind: RemainingStartedKind
+    var tags: [String]
     var isEnabled: Bool
     @Binding var overdueColor: RemainingOverdueColor
     @Binding var pomodoroSettings: PomodoroSettings
@@ -1023,6 +1030,20 @@ struct RemainingStartedCommonRows: View {
 
     var body: some View {
         Group {
+            Picker("表示するタグ",
+                   selection: liveActivitySettingsBinding(
+                       $pomodoroSettings,
+                       isRemaining
+                           ? \.remainingLiveActivityTag
+                           : \.startedLiveActivityTag)) {
+                Text("すべて").tag("すべて")
+                ForEach(tags, id: \.self) { name in
+                    Text(name).tag(name)
+                }
+                Text("なし").tag("なし")
+            }
+            .tint(.primary)
+            .disabled(!isEnabled)
             if isRemaining {
                 Toggle("0件でも表示し続ける",
                        isOn: liveActivitySettingsBinding(
@@ -1844,6 +1865,7 @@ struct PhoneWidgetSettingsSection: View {
         }
         DisclosureGroup("Live Activity", isExpanded: $liveActivityExpanded) {
             LiveActivitySettingsRows(
+                tags: tags,
                 liveActivityPhoto: $liveActivityPhoto,
                 theme: theme,
                 characterID: characterID,

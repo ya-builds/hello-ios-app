@@ -11,6 +11,25 @@ import WidgetKit
 /// in the app, widget, Watch or a notification all end up shown.
 @MainActor
 enum StartedEntryLiveActivityActionHandler {
+    /// Whether an entry is in the Live Activities'
+    /// target tag (共通 setting, each kind its own,
+    /// default すべて for both):
+    /// すべて is the tags shown in すべて, なし is
+    /// tagless, anything else is that one tag.
+    static func isLiveActivityTarget(
+        tags: [String], target: String,
+        linkStore: LinkStore
+    ) -> Bool {
+        switch target {
+        case "すべて":
+            return linkStore.isShownInAll(tags: tags)
+        case "なし":
+            return tags.allSatisfy { $0.isEmpty }
+        default:
+            return tags.contains(target)
+        }
+    }
+
     static func handle(entryID: String, action: String, at date: Date = Date()) async {
         // Sites cannot be paused: a pause arriving for a site
         // (for example from an older activity) leaves the
@@ -180,12 +199,16 @@ enum StartedEntryLiveActivityActionHandler {
           nextTask: RemainingLiveActivityTask?,
           formatDoneCount: Int, formatTargetCount: Int) {
         let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
+        let liveActivityTag = PomodoroStore.loadSettings()
+            .remainingLiveActivityTag
         let logicalToday = boundary.logicalDate(for: now)
         let cards = (visibleCards ?? taskStore.visibleCards())
             .filter {
                 $0.isRemainingToday
-                    && linkStore.isShownInAll(
-                        tags: [$0.effective.tag])
+                    && isLiveActivityTarget(
+                        tags: [$0.effective.tag],
+                        target: liveActivityTag,
+                        linkStore: linkStore)
             }
         var pool = cards
             .filter { $0.occurrence.startedAt == nil }
@@ -212,7 +235,10 @@ enum StartedEntryLiveActivityActionHandler {
                 && !item.isDoneToday && !item.isSkippedToday
                 && !item.isStartedToday
                 && item.hasStartTime
-                && linkStore.isShownInAll(tags: item.tagNames)
+                && isLiveActivityTarget(
+                    tags: item.tagNames,
+                    target: liveActivityTag,
+                    linkStore: linkStore)
         }
         pool += waitingSites.map { item in
             RemainingLiveActivityTask(
@@ -229,7 +255,10 @@ enum StartedEntryLiveActivityActionHandler {
         let startedSites = linkStore.items.filter { item in
             item.isArchived != true && item.isStartedToday
                 && !item.isDoneToday && !item.isSkippedToday
-                && linkStore.isShownInAll(tags: item.tagNames)
+                && isLiveActivityTarget(
+                    tags: item.tagNames,
+                    target: liveActivityTag,
+                    linkStore: linkStore)
         }
         // Shared denominator rule (see `RemainingPoolRule`):
         // every incomplete task (started ones included) plus
@@ -295,12 +324,16 @@ enum StartedEntryLiveActivityActionHandler {
         visibleCards: [TaskCardData]? = nil
     ) -> [StartedEntryLiveActivityItem] {
         let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
+        let liveActivityTag = PomodoroStore.loadSettings()
+            .startedLiveActivityTag
         let logicalToday = boundary.logicalDate(for: Date())
         let taskItems = (visibleCards ?? taskStore.visibleCards())
             .filter {
                 $0.isRemainingToday && $0.occurrence.startedAt != nil
-                    && linkStore.isShownInAll(
-                        tags: [$0.effective.tag])
+                    && isLiveActivityTarget(
+                        tags: [$0.effective.tag],
+                        target: liveActivityTag,
+                        linkStore: linkStore)
             }
             .map { card in
                 StartedEntryLiveActivityItem(
@@ -327,7 +360,10 @@ enum StartedEntryLiveActivityActionHandler {
                     && $0.isStartedToday
                     && !$0.isDoneToday
                     && !$0.isSkippedToday
-                    && linkStore.isShownInAll(tags: $0.tagNames)
+                    && isLiveActivityTarget(
+                        tags: $0.tagNames,
+                        target: liveActivityTag,
+                        linkStore: linkStore)
             }
             .map { item in
                 StartedEntryLiveActivityItem(

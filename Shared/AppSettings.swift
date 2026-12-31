@@ -407,7 +407,7 @@ enum AppSettings {
                         choice("1.15", "大"),
                         choice("1.3", "特大")],
               backup: .included),
-        .init(id: .badgeTarget, label: "標準のバッジ対象",
+        .init(id: .badgeTarget, label: "バッジの対象",
               defaultsKey: "pocketLink.badgeTarget",
               defaultValue: .string("すべて"), backup: .included,
               note: "選択肢はタグ一覧＋なし"),

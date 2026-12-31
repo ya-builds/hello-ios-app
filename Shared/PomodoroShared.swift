@@ -830,6 +830,13 @@ struct PomodoroSettings: Codable, Equatable {
     /// remaining-task rows read タスク1, タスク2, ... and a started
     /// entry reads タスク or サイト, while the buttons still work.
     var liveActivityShowsTaskNames: Bool = true
+    /// Target tags for the remaining and started Live
+    /// Activities, set separately in 共通. "すべて"
+    /// (the default for each) is every tag shown in
+    /// すべて, "なし" is tagless entries, anything
+    /// else is that tag.
+    var remainingLiveActivityTag: String = "すべて"
+    var startedLiveActivityTag: String = "すべて"
     /// How many leading characters of a name the compact Dynamic
     /// Island shows before an ellipsis, set separately for the
     /// started-entry and remaining-task activities. The island
@@ -974,6 +981,8 @@ struct PomodoroSettings: Codable, Equatable {
             .characterAndTime,
         dynamicIslandPriorityMode: DynamicIslandPriorityMode = .automatic,
         liveActivityShowsTaskNames: Bool = true,
+        remainingLiveActivityTag: String = "すべて",
+        startedLiveActivityTag: String = "すべて",
         startedEntryNameCharacterLimit: Int = 6,
         remainingNameCharacterLimit: Int = 6,
         remainingTaskSelectionMode: RemainingTaskSelectionMode = .near,
@@ -1062,6 +1071,9 @@ struct PomodoroSettings: Codable, Equatable {
             startedEntryDynamicIslandDisplay
         self.dynamicIslandPriorityMode = dynamicIslandPriorityMode
         self.liveActivityShowsTaskNames = liveActivityShowsTaskNames
+        self.remainingLiveActivityTag =
+            remainingLiveActivityTag
+        self.startedLiveActivityTag = startedLiveActivityTag
         self.startedEntryNameCharacterLimit =
             startedEntryNameCharacterLimit
         self.remainingNameCharacterLimit =
@@ -1163,6 +1175,8 @@ struct PomodoroSettings: Codable, Equatable {
         case startedEntryDynamicIslandDisplay
         case dynamicIslandPriorityMode
         case liveActivityShowsTaskNames
+        case remainingLiveActivityTag
+        case startedLiveActivityTag
         case startedEntryNameCharacterLimit
         case remainingNameCharacterLimit
         case remainingTaskSelectionMode
@@ -1334,6 +1348,17 @@ struct PomodoroSettings: Codable, Equatable {
         liveActivityShowsTaskNames = try container.decodeIfPresent(
             Bool.self, forKey: .liveActivityShowsTaskNames
         ) ?? true
+        // Absent in older settings/backups: every tag.
+        remainingLiveActivityTag =
+            try container.decodeIfPresent(
+                String.self,
+                forKey: .remainingLiveActivityTag
+            ) ?? "すべて"
+        startedLiveActivityTag =
+            try container.decodeIfPresent(
+                String.self,
+                forKey: .startedLiveActivityTag
+            ) ?? "すべて"
         // Absent in older settings/backups: six characters each.
         startedEntryNameCharacterLimit = try container.decodeIfPresent(
             Int.self, forKey: .startedEntryNameCharacterLimit
@@ -1613,6 +1638,14 @@ struct PomodoroSettings: Codable, Equatable {
         try container.encode(
             liveActivityShowsTaskNames,
             forKey: .liveActivityShowsTaskNames
+        )
+        try container.encode(
+            remainingLiveActivityTag,
+            forKey: .remainingLiveActivityTag
+        )
+        try container.encode(
+            startedLiveActivityTag,
+            forKey: .startedLiveActivityTag
         )
         try container.encode(
             startedEntryNameCharacterLimit,
@@ -2236,6 +2269,9 @@ struct PomodoroSettings: Codable, Equatable {
                 legacyStartedEntryDynamicIslandDisplay,
             dynamicIslandPriorityMode: dynamicIslandPriorityMode,
             liveActivityShowsTaskNames: liveActivityShowsTaskNames,
+            remainingLiveActivityTag:
+                remainingLiveActivityTag,
+            startedLiveActivityTag: startedLiveActivityTag,
             startedEntryNameCharacterLimit:
                 min(max(startedEntryNameCharacterLimit, 1), 10),
             remainingNameCharacterLimit:
