@@ -751,7 +751,7 @@ struct PomodoroLiveActivityButtons: View {
                     button(action: "startFocus", title: "始める", icon: "play.fill")
                     button(action: "end", title: "終わる", icon: "stop.fill")
                 case .idle:
-                    EmptyView()
+                    button(action: "startFocus", title: "始める", icon: "play.fill")
                 }
             }
         }

@@ -1125,7 +1125,9 @@ actor PomodoroLiveActivityManager {
         }
         lastAppliedStateUpdatedAt = state.updatedAt
 
-        guard settings.effectivePomodoroLiveActivityEnabled, state.phase != .idle else {
+        guard settings.effectivePomodoroLiveActivityEnabled,
+              state.phase != .idle
+                || settings.pomodoroLiveActivityAlwaysShow else {
             lastAppliedContent = nil
             lastAppliedEnabled = settings.effectivePomodoroLiveActivityEnabled
             lastAppliedRelevanceScore = nil

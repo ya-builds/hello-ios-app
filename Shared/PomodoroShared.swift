@@ -800,6 +800,11 @@ struct PomodoroSettings: Codable, Equatable {
     /// Show the running Pomodoro timer on the Lock Screen and
     /// Dynamic Island.
     var pomodoroLiveActivityEnabled: Bool = true
+    /// Keep the Pomodoro Live Activity showing even
+    /// while no session is running (idle), with a
+    /// start button. Default off: it shows only
+    /// during a session, as before.
+    var pomodoroLiveActivityAlwaysShow: Bool = false
     /// Show each started site/task on the Lock Screen and Dynamic
     /// Island.
     var startedEntryLiveActivityEnabled: Bool = true
@@ -968,6 +973,7 @@ struct PomodoroSettings: Codable, Equatable {
         breakEndAlert: PomodoroEndAlertSettings? = .default,
         allLiveActivitiesEnabled: Bool = true,
         pomodoroLiveActivityEnabled: Bool = true,
+        pomodoroLiveActivityAlwaysShow: Bool = false,
         startedEntryLiveActivityEnabled: Bool = true,
         remainingLiveActivityEnabled: Bool = true,
         remainingLiveActivityKeepWhenZeroEnabled: Bool = false,
@@ -1059,6 +1065,8 @@ struct PomodoroSettings: Codable, Equatable {
         self.breakEndAlert = breakEndAlert
         self.allLiveActivitiesEnabled = allLiveActivitiesEnabled
         self.pomodoroLiveActivityEnabled = pomodoroLiveActivityEnabled
+        self.pomodoroLiveActivityAlwaysShow =
+            pomodoroLiveActivityAlwaysShow
         self.startedEntryLiveActivityEnabled = startedEntryLiveActivityEnabled
         self.remainingLiveActivityEnabled = remainingLiveActivityEnabled
         self.remainingLiveActivityKeepWhenZeroEnabled =
@@ -1158,6 +1166,7 @@ struct PomodoroSettings: Codable, Equatable {
         case breakEndAlert
         case allLiveActivitiesEnabled
         case pomodoroLiveActivityEnabled
+        case pomodoroLiveActivityAlwaysShow
         case startedEntryLiveActivityEnabled
         /// Legacy combined Pomodoro + started-entry switch. Decoded
         /// for settings/backups saved before the switches were split,
@@ -1287,6 +1296,12 @@ struct PomodoroSettings: Codable, Equatable {
         pomodoroLiveActivityEnabled = try container.decodeIfPresent(
             Bool.self, forKey: .pomodoroLiveActivityEnabled
         ) ?? legacyLiveActivityEnabled
+        // Absent in older settings/backups: session only.
+        pomodoroLiveActivityAlwaysShow =
+            try container.decodeIfPresent(
+                Bool.self,
+                forKey: .pomodoroLiveActivityAlwaysShow
+            ) ?? false
         startedEntryLiveActivityEnabled = try container.decodeIfPresent(
             Bool.self, forKey: .startedEntryLiveActivityEnabled
         ) ?? legacyLiveActivityEnabled
@@ -1588,6 +1603,10 @@ struct PomodoroSettings: Codable, Equatable {
         try container.encode(
             pomodoroLiveActivityEnabled,
             forKey: .pomodoroLiveActivityEnabled
+        )
+        try container.encode(
+            pomodoroLiveActivityAlwaysShow,
+            forKey: .pomodoroLiveActivityAlwaysShow
         )
         try container.encode(
             startedEntryLiveActivityEnabled,
@@ -2257,6 +2276,8 @@ struct PomodoroSettings: Codable, Equatable {
             breakEndAlert: breakEndAlert,
             allLiveActivitiesEnabled: allLiveActivitiesEnabled,
             pomodoroLiveActivityEnabled: pomodoroLiveActivityEnabled,
+            pomodoroLiveActivityAlwaysShow:
+                pomodoroLiveActivityAlwaysShow,
             startedEntryLiveActivityEnabled: startedEntryLiveActivityEnabled,
             remainingLiveActivityEnabled: remainingLiveActivityEnabled,
             remainingLiveActivityKeepWhenZeroEnabled:

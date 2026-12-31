@@ -16886,6 +16886,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.120", ["ポモドーロのLive Activityを常に表示できるようにしました。設定はLive Activityの「ポモドーロ」にあります。"]),
         ("7.119", ["Live Activityで表示するタグを、未完了と開始中でそれぞれ選べるようにしました。", "「標準のバッジ対象」を「バッジの対象」に変えました。"]),
         ("7.118", ["予定一覧で、予定と予定の間の空き時間を表示できるようにしました。表示する間隔は設定の「表示」で変えられます。"]),
         ("7.117", ["設定のサイト一覧をタグで絞り込めるようにしました。", "一括タグ付けの対象を、表示中のサイトにしました。", "設定のサイトの「アーカイブ」を「アーカイブ一覧」に変えました。", "アーカイブ一覧もタグで絞り込めるようにしました。", "設定のサイト一覧とアーカイブ一覧を、名前で検索できるようにしました。"]),

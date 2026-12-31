@@ -530,6 +530,11 @@ struct LiveActivityPomodoroSettingsSection: View {
                         photo: liveActivityPhoto,
                         previewEntries: previewEntries)
                 }
+                Toggle("常に表示",
+                       isOn: liveActivitySettingsBinding(
+                           $pomodoroSettings,
+                           \.pomodoroLiveActivityAlwaysShow))
+                    .disabled(!isEnabled)
                 // Lock Screen only, like the other kinds'
                 // character size; the island keeps its fixed
                 // character.
