@@ -17191,7 +17191,7 @@ struct ContentView: View {
     private var displayedSequenceEntries: [VisibleEntry] {
         displayMode == .schedule
             ? makeScheduleEntries(
-                allCards: taskStore.visibleCards())
+                allCards: taskStore.visibleCards()).entries
             : visibleEntries
     }
 
