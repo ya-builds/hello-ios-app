@@ -42,6 +42,22 @@ struct DayStyle: Identifiable, Codable, Equatable {
 enum DayStyleStore {
     static let defaultsKey = "pocketLink.dayStyles"
 
+    /// Whether a stored list exists but cannot be
+    /// read back. The user-added styles in it are
+    /// user-made data: reading as the initial
+    /// 通常の日／休みの日 list must not lead to that
+    /// list being saved over the stored one. Only
+    /// an explicit reset or a confirmed restore
+    /// replacement may overwrite it.
+    static func hasUnreadableStoredValue(
+        defaults: UserDefaults = .standard
+    ) -> Bool {
+        defaults.object(forKey: defaultsKey) != nil
+            && StoredJSON.load(
+                [DayStyle].self, key: defaultsKey,
+                defaults: defaults) == nil
+    }
+
     static func loadAll(
         defaults: UserDefaults = .standard
     ) -> [DayStyle] {
@@ -76,8 +92,13 @@ enum DayStyleStore {
 
     static func saveAll(
         _ styles: [DayStyle],
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = .standard,
+        replacingUnreadableStoredValue: Bool = false
     ) {
+        guard replacingUnreadableStoredValue
+                || !hasUnreadableStoredValue(
+                    defaults: defaults)
+        else { return }
         StoredJSON.save(
             normalised(styles), key: defaultsKey,
             defaults: defaults)
@@ -577,13 +598,30 @@ enum DayPeriodStore {
         return usable(decoded).sorted { $0.startDayKey < $1.startDayKey }
     }
 
-    static func save(_ periods: [DayPeriodOverride], defaults: UserDefaults = .standard) {
+    static func save(
+        _ periods: [DayPeriodOverride],
+        defaults: UserDefaults = .standard,
+        replacingUnreadableStoredValue: Bool = false
+    ) {
         let sorted = usable(periods)
             .sorted { $0.startDayKey < $1.startDayKey }
         if let saveHandler {
+            // The database write preserves a stored
+            // period row it cannot read.
             saveHandler(sorted)
             return
         }
+        // The legacy stored list is user-registered
+        // spans: a list that cannot be read back
+        // (and so loaded as empty) is not
+        // overwritten by an ordinary save.
+        guard replacingUnreadableStoredValue
+                || defaults.object(forKey: defaultsKey) == nil
+                || StoredJSON.load(
+                    [DayPeriodOverride].self,
+                    key: defaultsKey,
+                    defaults: defaults) != nil
+        else { return }
         StoredJSON.save(sorted, key: defaultsKey, defaults: defaults)
     }
 }
@@ -789,6 +827,14 @@ enum DayKindNotificationStartStore {
     static func set(minutes: Int?, for kind: DayKind) {
         let current = AppSettings.string(
             .dayKindNotificationStarts)
+        // A stored map that cannot be read back
+        // holds user-set start times this edit
+        // cannot see: writing only this kind's
+        // entry over it would drop the rest. Leave
+        // the stored value as it is; the explicit
+        // reset / restore entrances still replace it.
+        guard current.isEmpty || parse(current) != nil
+        else { return }
         var byKey: [String: Int] = [:]
         if let data = current.data(using: .utf8),
            let decoded = try? JSONDecoder().decode(

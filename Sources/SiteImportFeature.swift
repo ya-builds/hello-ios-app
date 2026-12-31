@@ -158,8 +158,10 @@ enum SiteImportParser {
                 return .failure(
                     "目次URL「\(text)」がURLの形になっていません。")
             }
-            if !contents.contains(
-                contentsURL.absoluteString) {
+            if !contents.contains(where: {
+                SharedURLNormalization.key(forString: $0)
+                    == SharedURLNormalization.key(for: contentsURL)
+            }) {
                 contents.append(
                     contentsURL.absoluteString)
             }

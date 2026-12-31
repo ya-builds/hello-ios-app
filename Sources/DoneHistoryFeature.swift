@@ -36,7 +36,7 @@ struct DoneHistoryEntry: Identifiable, Codable, Equatable {
         self.sourceID = sourceID
         self.name = name
         self.logicalDay = Calendar.current.startOfDay(for: logicalDay)
-        self.completedAt = completedAt
+        self.completedAt = dateWithSecondsZeroed(completedAt)
         self.completedAtKnown = completedAtKnown
     }
 
@@ -128,12 +128,19 @@ enum DoneHistoryStore {
 
     /// Records a completion. Recording the same site/task for the
     /// same logical day again replaces the entry instead of
-    /// duplicating it.
+    /// duplicating it. `logicalDay` is the operation's logical
+    /// day when the caller already judged it under its own day
+    /// boundary (a queued operation from a previous day is
+    /// settled on that day, whatever today looks like); without
+    /// it the day is judged here under the stored boundary, as
+    /// before.
     static func record(kind: DoneHistoryEntry.Kind, sourceID: UUID,
-                       name: String, at date: Date) {
+                       name: String, at date: Date,
+                       logicalDay: Date? = nil) {
         let entry = DoneHistoryEntry(
             kind: kind, sourceID: sourceID, name: name,
-            logicalDay: DayBoundary.operationLogicalDay(at: date),
+            logicalDay: logicalDay
+                ?? DayBoundary.operationLogicalDay(at: date),
             completedAt: date,
             completedAtKnown: true)
         lock.lock()
@@ -155,6 +162,27 @@ enum DoneHistoryStore {
         entries.removeAll {
             $0.kind == kind && $0.sourceID == sourceID
                 && Calendar.current.isDate($0.logicalDay, inSameDayAs: logicalDay)
+        }
+        if entries.count != before { saveLocked(entries) }
+    }
+
+    /// Removes the entry for one logical day only when the
+    /// recorded completion is not after `date`: settling an old
+    /// start / skip / undo on its operation day must not erase
+    /// a completion that happened after that operation on the
+    /// same day, nor any other day's entry.
+    static func remove(kind: DoneHistoryEntry.Kind, sourceID: UUID,
+                       logicalDay: Date,
+                       completedAtOrBefore date: Date) {
+        lock.lock()
+        defer { lock.unlock() }
+        var entries = loadLocked()
+        let before = entries.count
+        entries.removeAll {
+            $0.kind == kind && $0.sourceID == sourceID
+                && Calendar.current.isDate($0.logicalDay,
+                                           inSameDayAs: logicalDay)
+                && $0.completedAt <= date
         }
         if entries.count != before { saveLocked(entries) }
     }

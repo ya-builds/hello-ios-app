@@ -561,6 +561,21 @@ struct RemainingNotificationSettings: Codable, Equatable {
         masterMigrationLock.unlock()
     }
 
+    /// Whether a stored value exists but cannot be
+    /// read back. The rules and time signals in it
+    /// are user-made data: `load()` returning nil
+    /// for it must not be treated as "nothing was
+    /// saved", and no ordinary save may overwrite
+    /// it with initial values built without seeing
+    /// it. Only an explicit settings reset or a
+    /// confirmed restore replacement may.
+    static var hasUnreadableStoredValue: Bool {
+        UserDefaults.standard.object(forKey: storageKey) != nil
+            && StoredJSON.load(
+                RemainingNotificationSettings.self,
+                key: storageKey, defaults: .standard) == nil
+    }
+
     static func load() -> RemainingNotificationSettings? {
         guard let decoded = StoredJSON.load(
             RemainingNotificationSettings.self, key: storageKey,
@@ -579,7 +594,14 @@ struct RemainingNotificationSettings: Codable, Equatable {
         return decoded
     }
 
-    func save() {
+    func save(replacingUnreadableStoredValue: Bool = false) {
+        // Never overwrite a stored value that cannot
+        // be read back with one built without seeing
+        // it, unless the caller is the explicit
+        // reset / confirmed-restore replacement.
+        guard replacingUnreadableStoredValue
+                || !Self.hasUnreadableStoredValue
+        else { return }
         // The master switch is not copied into these settings
         // any more; NotificationMasterStore holds the one value.
         var stored = self
@@ -768,11 +790,10 @@ enum DeliveredNotificationCleaner {
 
 struct RemainingNotificationContext {
     var items: [LinkItem]
-    /// Legacy weekday view, kept for callers that only have weekdays.
-    var badgeWeekdaysByTag: [String: Set<Int>] = [:]
-    /// Unified day selection per target tag (毎日／通常の日／休みの日／
-    /// 平日／土日／曜日指定). When empty, selections are derived from
-    /// `badgeWeekdaysByTag` with their exact legacy meaning.
+    /// Resolved unified day selection per target tag (毎日／通常の日／
+    /// 休みの日／平日／土日／曜日指定). Callers resolve the legacy
+    /// form through BackgroundBadgeTargets; an empty dictionary here
+    /// means no target tags and is never revived from legacy data.
     var badgeDaySelectionsByTag: [String: DaySelection] = [:]
     /// Registered 通常の日／休みの日 periods.
     var dayPeriodOverrides: [DayPeriodOverride] = []
@@ -927,8 +948,17 @@ enum NotificationRebuilder {
 @MainActor
 final class RemainingNotificationStore: ObservableObject {
     @Published private(set) var settings: RemainingNotificationSettings {
-        didSet { settings.save() }
+        didSet {
+            settings.save(
+                replacingUnreadableStoredValue:
+                    replaceUnreadableOnNextSave)
+            replaceUnreadableOnNextSave = false
+        }
     }
+    /// Set only by the explicit reset / confirmed
+    /// restore replacement, for the one assignment
+    /// that follows it.
+    private var replaceUnreadableOnNextSave = false
     @Published private(set) var authorizationStatus: UNAuthorizationStatus = .notDetermined
     @Published private(set) var alertSetting: UNNotificationSetting = .notSupported
     @Published private(set) var soundSetting: UNNotificationSetting = .notSupported
@@ -943,6 +973,15 @@ final class RemainingNotificationStore: ObservableObject {
     init() {
         if let loaded = RemainingNotificationSettings.load() {
             settings = loaded
+        } else if RemainingNotificationSettings
+            .hasUnreadableStoredValue {
+            // Stored rules / time signals exist but
+            // cannot be read: run on the initial
+            // values in memory, but write nothing
+            // over the stored value.
+            var initial = RemainingNotificationSettings.initial()
+            initial.masterEnabled = nil
+            settings = initial
         } else {
             var initial = RemainingNotificationSettings.initial()
             if let master = initial.masterEnabled {
@@ -1068,6 +1107,10 @@ final class RemainingNotificationStore: ObservableObject {
             NotificationMasterStore.setValue(master)
         }
         initial.masterEnabled = nil
+        // An explicit reset, or a confirmed replace
+        // restore without notification settings, is
+        // the replacement the user chose.
+        replaceUnreadableOnNextSave = true
         settings = initial
         lastKnownMasterEnabled = masterEnabled
     }
@@ -1106,6 +1149,8 @@ final class RemainingNotificationStore: ObservableObject {
             NotificationMasterStore.setValue(master)
         }
         updated.masterEnabled = nil
+        // A confirmed restore replacement.
+        replaceUnreadableOnNextSave = true
         settings = updated
         lastKnownMasterEnabled = masterEnabled
     }
@@ -4032,13 +4077,7 @@ final class RemainingNotificationStore: ObservableObject {
     /// Tags counting as targets on `logicalDay`, under the unified
     /// day selections and registered periods.
     private func badgeTags(on logicalDay: Date, context: RemainingNotificationContext) -> BadgeTargetScope {
-        let selections: [String: DaySelection]
-        if context.badgeDaySelectionsByTag.isEmpty {
-            selections = context.badgeWeekdaysByTag.mapValues { DaySelection(legacyWeekdays: $0) }
-        } else {
-            selections = context.badgeDaySelectionsByTag
-        }
-        return selections.targetScope(
+        return context.badgeDaySelectionsByTag.targetScope(
             on: logicalDay, overrides: context.dayPeriodOverrides)
     }
 
@@ -5240,11 +5279,13 @@ struct RemainingNotificationRuleEditView: View {
                     return
                 }
             case .untilStoppedOrCompleted:
-                guard endDate > Date() else {
+                let normalizedEndDate =
+                    dateWithSecondsZeroed(endDate)
+                guard normalizedEndDate > Date() else {
                     errorMessage = "終了日時は未来の日時を指定してください。"
                     return
                 }
-                savedEndDate = endDate
+                savedEndDate = normalizedEndDate
             }
         }
 

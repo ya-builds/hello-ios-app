@@ -512,11 +512,25 @@ struct TodayRemainingPocketLinkIntent: AppIntent {
     func perform() async throws -> some IntentResult & ReturnsValue<Int> & ProvidesDialog {
         let diagnostic = BackgroundDiagnosticRun(
             entrance: "今日の残り")
+        // Follow the locked widget display setting: titles are
+        // never read out while they are hidden there, and the
+        // hidden form does not even gather them.
+        let display = AppLockStore.currentConfig()
+            .effectiveWidgetDisplay
+        if display == .hide {
+            diagnostic.finish(counts: "ロック中")
+            return .result(value: 0, dialog: "ロック中です。")
+        }
         let titles = await PocketLinkIntentData.todayRemainingTitles()
         diagnostic.finish(counts: "件数=\(titles.count)")
         PocketLinkIntentData.notifyStoredDataChanged()
         guard !titles.isEmpty else {
             return .result(value: 0, dialog: "今日の残りはありません。")
+        }
+        if display == .countOnly {
+            return .result(
+                value: titles.count,
+                dialog: "今日の残りは\(titles.count)件です。")
         }
         let shown = titles.prefix(3).joined(separator: "、")
         let suffix = titles.count > 3 ? "など" : ""

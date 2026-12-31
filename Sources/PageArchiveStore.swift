@@ -301,12 +301,30 @@ enum PageArchiveStore {
         }
     }
 
-    /// Bumped by every all-pages clear (and single-site clear).
-    /// A save that began before the clear carries the old
-    /// generation in its token and is discarded when it tries
-    /// to write, so a page that was still loading while the
-    /// user cleared saved pages does not reappear afterwards.
-    private static var clearGeneration = 0
+    /// Bumped by every saved-page removal entrance (all-pages
+    /// clear, single-site clear, page-by-page removal and
+    /// saved-data-only removal). A save that began before the
+    /// removal carries the old generation in its token and is
+    /// discarded when it tries to write, so a page that was
+    /// still loading while the user cleared saved pages does
+    /// not reappear afterwards. The generation is kept in the
+    /// App Group defaults, like the extraction queue and the
+    /// domain gate, so a clear in the foreground also
+    /// discards a save still in flight in a background
+    /// process (and the other way round); without the App
+    /// Group it falls back to the standard defaults, exactly
+    /// as those two do.
+    private static let clearGenerationKey =
+        "pocketLink.savedPageClearGeneration.v1"
+
+    private static var clearGenerationDefaults: UserDefaults {
+        PhoneWidgetAppGroup.defaults ?? .standard
+    }
+
+    private static var clearGeneration: Int {
+        clearGenerationDefaults.integer(
+            forKey: clearGenerationKey)
+    }
 
     /// Called after saved pages change through any
     /// entrance here (save, deletion, extraction,
@@ -337,8 +355,12 @@ enum PageArchiveStore {
     }
 
     /// Proof of when a save began, for the clear race above.
-    /// Capture it before the asynchronous work (loading,
-    /// archive creation) and pass it to `save`.
+    /// Capture it when the operation begins, before any
+    /// asynchronous work (waiting for a slot, loading,
+    /// archive creation, queueing extraction), and carry
+    /// that same token through every step that may write;
+    /// a step that captures a fresh token instead would
+    /// resurrect a page cleared while the operation ran.
     struct SaveToken: Equatable {
         fileprivate var generation: Int
     }
@@ -349,9 +371,38 @@ enum PageArchiveStore {
         return SaveToken(generation: clearGeneration)
     }
 
+    /// The token for a generation captured earlier and
+    /// carried as a plain value (the extraction queue's
+    /// persisted job), so the queued half of an operation
+    /// judges against the generation the operation began
+    /// in, never a fresh one.
+    static func saveToken(
+        capturedGeneration: Int
+    ) -> SaveToken {
+        SaveToken(generation: capturedGeneration)
+    }
+
+    /// The generation a token carries, for carrying it as
+    /// a plain value in a persisted job.
+    static func capturedGeneration(
+        of token: SaveToken
+    ) -> Int {
+        token.generation
+    }
+
+    /// Whether no saved-page removal has happened since
+    /// the token was captured.
+    static func isCurrent(_ token: SaveToken) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return token.generation == clearGeneration
+    }
+
     /// Caller must hold the lock.
     private static func bumpClearGenerationLocked() {
-        clearGeneration += 1
+        clearGenerationDefaults.set(
+            clearGeneration + 1,
+            forKey: clearGenerationKey)
     }
 
     /// Catalogue writes never create the database before the
@@ -797,18 +848,26 @@ enum PageArchiveStore {
         let bytes = directoryBytes(page.pageDirectoryURL)
         let removal = removeFileLocked(
             page.pageDirectoryURL)
+        var succeeded = removal.succeeded
         if removal.succeeded {
+            // The page is gone either way, but a
+            // neighbour record that could not be
+            // repaired still points at the removed
+            // folder, so the removal is not reported
+            // as a clean success.
             if let catalogEntries {
-                repairChainLinksLocked(
+                succeeded = repairChainLinksLocked(
                     in: siteDirectory, removed: page,
                     catalogEntries: catalogEntries)
+                    && succeeded
             } else {
-                repairChainLinksLocked(
+                succeeded = repairChainLinksLocked(
                     in: siteDirectory, before: before,
                     removedFolderNames: [page.folderName])
+                    && succeeded
             }
         }
-        return (removal.succeeded, bytes)
+        return (succeeded, bytes)
     }
 
     private static func removeFileLocked(
@@ -869,6 +928,29 @@ enum PageArchiveStore {
     /// the same normalisation as `normalizedURLKey`.
     static func normalizedRegisteredURLKey(_ url: URL) -> String {
         normalizedURLKey(url)
+    }
+
+    /// Identity of a host alone, for judgements that
+    /// compare hosts without comparing whole URLs
+    /// (an episode link on the same host as its
+    /// contents page): host case is folded, as
+    /// `SharedURLNormalization` folds it inside a
+    /// whole-URL key. Scheme, port, path and query
+    /// play no part here, so http vs https and a
+    /// trailing slash are never folded by this.
+    static func normalizedHost(
+        _ host: String?
+    ) -> String? {
+        host?.lowercased()
+    }
+
+    static func hasSameHost(
+        _ lhs: URL, _ rhs: URL
+    ) -> Bool {
+        guard let lhsHost = normalizedHost(lhs.host),
+              let rhsHost = normalizedHost(rhs.host)
+        else { return false }
+        return lhsHost == rhsHost
     }
 
     private static func fileName(forKey key: String) -> String {
@@ -1027,8 +1109,18 @@ enum PageArchiveStore {
     ) -> Bool {
         let owners = readOwners(in: directory)
         let recorded = Set(owners?.siteIDs ?? [])
-        guard owners?.registeredURL
-                != registeredURL.absoluteString
+        // The recorded registered URL is judged by
+        // the same normalisation as every other URL
+        // identity (scheme/host case, a default port
+        // and a fragment fold; http vs https and a
+        // trailing slash do not), so a spelling
+        // difference alone never rewrites the record.
+        let recordedKey = owners.flatMap {
+            URL(string: $0.registeredURL)
+        }.map(normalizedRegisteredURLKey)
+        guard recordedKey
+                != normalizedRegisteredURLKey(
+                    registeredURL)
             || !siteIDs.allSatisfy({
                 recorded.contains($0.uuidString)
             })
@@ -1197,23 +1289,33 @@ enum PageArchiveStore {
     /// Records `number` as the last page folder
     /// number used in a site folder, never lowering
     /// a record already held. Caller must hold the
-    /// lock. Best effort: a record that cannot be
-    /// written leaves the folders themselves as the
-    /// floor for the next allocation, exactly as
-    /// before the record existed.
+    /// lock. Returns whether the record stands at
+    /// least at `number` afterwards; allocation
+    /// itself stays best effort (the folders are
+    /// the floor for the next allocation, exactly
+    /// as before the record existed), while a
+    /// restore, which places a whole tree at once,
+    /// treats a failed record as a failed restore.
+    @discardableResult
     private static func recordLastPageFolderNumberLocked(
         _ number: Int, in siteDirectory: URL
-    ) {
-        guard number > 0,
-              number > (recordedLastPageFolderNumber(
+    ) -> Bool {
+        guard number > 0 else { return true }
+        guard number > (recordedLastPageFolderNumber(
                   in: siteDirectory) ?? 0)
-        else { return }
-        try? FileManager.default.createDirectory(
-            at: siteDirectory,
-            withIntermediateDirectories: true)
-        try? Data(String(number).utf8).write(
-            to: lastPageFolderNumberURL(in: siteDirectory),
-            options: .atomic)
+        else { return true }
+        do {
+            try FileManager.default.createDirectory(
+                at: siteDirectory,
+                withIntermediateDirectories: true)
+            try Data(String(number).utf8).write(
+                to: lastPageFolderNumberURL(
+                    in: siteDirectory),
+                options: .atomic)
+            return true
+        } catch {
+            return false
+        }
     }
 
     /// The next save-order number in a site folder:
@@ -1452,10 +1554,15 @@ enum PageArchiveStore {
     /// (a first save, a folder from before the
     /// catalogue), the folder is scanned, as
     /// before.
+    /// Returns whether every metadata file that
+    /// had to move was written; a caller reporting
+    /// a save must not call it a success when the
+    /// chain record could not be updated.
+    @discardableResult
     private static func updateChainLinksLocked(
         in siteDirectory: URL, folderName: String,
         catalogEntries: [SavedPageCatalogEntry]? = nil
-    ) {
+    ) -> Bool {
         let scanned = catalogEntries?.isEmpty == false
             ? [] : pagesInDirectoryLocked(siteDirectory)
         guard let page = scanned.first(where: {
@@ -1463,7 +1570,7 @@ enum PageArchiveStore {
               }) ?? savedPageLocked(
                   siteDirectory: siteDirectory,
                   folderName: folderName)
-        else { return }
+        else { return false }
         func neighbour(
             _ urlString: String?,
             heldFolder: String?
@@ -1509,28 +1616,33 @@ enum PageArchiveStore {
         let next = neighbour(
             page.novelNextURL,
             heldFolder: page.nextPageFolder)
+        var succeeded = true
         var own = metadata(of: page)
         own.previousPageFolder = previous?.folderName
         own.nextPageFolder = next?.folderName
         if own.previousPageFolder
             != page.previousPageFolder
             || own.nextPageFolder != page.nextPageFolder {
-            writeMetadataLocked(own, to: page.metadataURL)
+            succeeded = writeMetadataLocked(
+                own, to: page.metadataURL) && succeeded
         }
         if let previous,
            previous.nextPageFolder != folderName {
             var updated = metadata(of: previous)
             updated.nextPageFolder = folderName
-            writeMetadataLocked(
+            succeeded = writeMetadataLocked(
                 updated, to: previous.metadataURL)
+                && succeeded
         }
         if let next,
            next.previousPageFolder != folderName {
             var updated = metadata(of: next)
             updated.previousPageFolder = folderName
-            writeMetadataLocked(
+            succeeded = writeMetadataLocked(
                 updated, to: next.metadataURL)
+                && succeeded
         }
+        return succeeded
     }
 
     /// Rebuilds every chain link in a site folder
@@ -1542,9 +1654,10 @@ enum PageArchiveStore {
     /// pages' recorded URLs still name each other,
     /// and the inserted page is the one that knows.
     /// Caller must hold the lock.
+    @discardableResult
     private static func refreshChainLinksLocked(
         in siteDirectory: URL
-    ) {
+    ) -> Bool {
         let pages = pagesInDirectoryLocked(siteDirectory)
         var byKey: [String: SavedPage] = [:]
         for page in pages {
@@ -1585,6 +1698,7 @@ enum PageArchiveStore {
                 previousByFolder[next] = page.folderName
             }
         }
+        var succeeded = true
         for page in pages {
             let previous =
                 previousByFolder[page.folderName] ?? nil
@@ -1595,9 +1709,11 @@ enum PageArchiveStore {
             var updated = metadata(of: page)
             updated.previousPageFolder = previous
             updated.nextPageFolder = next
-            writeMetadataLocked(
+            succeeded = writeMetadataLocked(
                 updated, to: page.metadataURL)
+                && succeeded
         }
+        return succeeded
     }
 
     /// After pages were removed from a site folder,
@@ -1609,17 +1725,22 @@ enum PageArchiveStore {
     /// A removed duplicate whose page survives in the
     /// same folder points at that surviving copy.
     /// Caller must hold the lock.
+    @discardableResult
     private static func repairChainLinksLocked(
         in siteDirectory: URL, before: [SavedPage],
         removedFolderNames: Set<String>
-    ) {
-        guard !removedFolderNames.isEmpty else { return }
+    ) -> Bool {
+        guard !removedFolderNames.isEmpty else {
+            return true
+        }
         let removedByFolder = Dictionary(
             before.filter {
                 removedFolderNames.contains($0.folderName)
             }.map { ($0.folderName, $0) },
             uniquingKeysWith: { first, _ in first })
-        guard !removedByFolder.isEmpty else { return }
+        guard !removedByFolder.isEmpty else {
+            return true
+        }
         let survivors = pagesInDirectoryLocked(siteDirectory)
         let survivorFolders = Set(survivors.map(\.folderName))
         func resolved(
@@ -1658,6 +1779,7 @@ enum PageArchiveStore {
             else { return nil }
             return current
         }
+        var succeeded = true
         for page in survivors {
             var updated = metadata(of: page)
             if let previous = page.previousPageFolder,
@@ -1676,10 +1798,12 @@ enum PageArchiveStore {
                 != page.previousPageFolder
                 || updated.nextPageFolder
                     != page.nextPageFolder {
-                writeMetadataLocked(
+                succeeded = writeMetadataLocked(
                     updated, to: page.metadataURL)
+                    && succeeded
             }
         }
+        return succeeded
     }
 
     /// Chain repair after one page's removal,
@@ -1694,10 +1818,11 @@ enum PageArchiveStore {
     /// duplicate of the removed page (its row
     /// naming another folder) takes the links
     /// over, as in the scanning repair.
+    @discardableResult
     private static func repairChainLinksLocked(
         in siteDirectory: URL, removed: SavedPage,
         catalogEntries: [SavedPageCatalogEntry]
-    ) {
+    ) -> Bool {
         let removedKey = normalizedURLKey(removed.pageURL)
         let survivorFolder = catalogEntries.first {
             catalogKey(of: $0) == removedKey
@@ -1747,6 +1872,7 @@ enum PageArchiveStore {
             else { continue }
             neighbourFolders.insert(base)
         }
+        var succeeded = true
         for folder in neighbourFolders {
             guard let page = savedPageLocked(
                 siteDirectory: siteDirectory,
@@ -1767,10 +1893,12 @@ enum PageArchiveStore {
                 != page.previousPageFolder
                 || updated.nextPageFolder
                     != page.nextPageFolder {
-                writeMetadataLocked(
+                succeeded = writeMetadataLocked(
                     updated, to: page.metadataURL)
+                    && succeeded
             }
         }
+        return succeeded
     }
 
     // MARK: - Older layouts (left as they are)
@@ -2116,8 +2244,11 @@ enum PageArchiveStore {
             expectedKey: normalizedURLKey(request.pageURL),
             expectedArchiveBytes:
                 request.expectedArchiveBytes)
-        updateChainLinksLocked(
+        guard updateChainLinksLocked(
             in: siteDirectory, folderName: base)
+        else {
+            throw CocoaError(.fileWriteUnknown)
+        }
         // Read back from the installed folder's
         // own metadata alone (the chain update may
         // have rewritten its folder links); no
@@ -2338,11 +2469,20 @@ enum PageArchiveStore {
             }
         }
         if !hasLegacyPages {
-            if fileManager.fileExists(atPath: sharedDir.path) {
-                recordOwnersIfNeededLocked(
+            if fileManager.fileExists(atPath: sharedDir.path),
+               !recordOwnersIfNeededLocked(
                     in: sharedDir,
                     registeredURL: registeredURL,
-                    adding: context.siblingIDs)
+                    adding: context.siblingIDs) {
+                // Migration also runs on ordinary
+                // reads, where there is no caller to
+                // report a failure to; the failure is
+                // recorded and the next entrance
+                // tries the same heal again.
+                diagnostic(
+                    "移行 host=\(registeredURL.host ?? "-")"
+                        + " hash=\(context.normalizedRegisteredKey.map(shortHash(forKey:)) ?? "-")"
+                        + " 種別=owners記録 失敗=1")
             }
             return false
         }
@@ -2442,22 +2582,35 @@ enum PageArchiveStore {
                 try? fileManager.removeItem(at: legacyDir)
             }
         }
+        var ownersSucceeded = true
         if fileManager.fileExists(atPath: sharedDir.path) {
-            recordOwnersIfNeededLocked(
+            ownersSucceeded = recordOwnersIfNeededLocked(
                 in: sharedDir, registeredURL: registeredURL,
                 adding: context.siblingIDs)
         }
-        if moved > 0 || deleted > 0 || failed > 0 {
+        if moved > 0 || deleted > 0 || failed > 0
+            || !ownersSucceeded {
             diagnostic(
                 "移行 host=\(registeredURL.host ?? "-")"
                     + " hash=\(context.normalizedRegisteredKey.map(shortHash(forKey:)) ?? "-")"
-                    + " 種別=共有 移動=\(moved) 削除=\(deleted) 失敗=\(failed)")
+                    + " 種別=共有 移動=\(moved) 削除=\(deleted) 失敗=\(failed)"
+                    + " owners=\(ownersSucceeded)")
         }
-        if changed, canSyncCatalog {
-            syncCatalogLocked(
+        if changed, canSyncCatalog,
+           !syncCatalogLocked(
                 context: context,
                 pages: deduplicated(
-                    pagesInDirectoryLocked(sharedDir)))
+                    pagesInDirectoryLocked(sharedDir))) {
+            // As with the owners heal above: the
+            // files moved, the catalogue did not,
+            // and a read entrance cannot report it.
+            // The catalogue lookup falls back to
+            // scanning while rows are missing, and
+            // the next save or migration syncs again.
+            diagnostic(
+                "移行 host=\(registeredURL.host ?? "-")"
+                    + " hash=\(context.normalizedRegisteredKey.map(shortHash(forKey:)) ?? "-")"
+                    + " 種別=目録更新 失敗=1")
         }
         if changed {
             notifySavedPagesChanged(Set(context.siblingIDs))
@@ -2557,13 +2710,24 @@ enum PageArchiveStore {
 
     /// Catalogue rows for every registration sharing these
     /// pages. Caller must hold the lock and have checked
-    /// `canSyncCatalog`.
+    /// `canSyncCatalog`. Returns whether every row was
+    /// written, so no entrance reports success over a
+    /// catalogue that could not be updated. (When
+    /// `canSyncCatalog` is false the caller does not call
+    /// this at all: the catalogue sync is deferred to a
+    /// later migration by the existing rule, which is a
+    /// different thing from a sync that was attempted
+    /// and failed.)
+    @discardableResult
     private static func syncCatalogLocked(
         context: Context, pages: [SavedPage]
-    ) {
+    ) -> Bool {
+        var succeeded = true
         for page in pages {
-            upsertCatalogLocked(context: context, page: page)
+            succeeded = upsertCatalogLocked(
+                context: context, page: page) && succeeded
         }
+        return succeeded
     }
 
     // MARK: - Catalogue lookup (the daily entrances)
@@ -3261,7 +3425,7 @@ enum PageArchiveStore {
         // inserted page rewrites the previous page's
         // next and the next page's previous with its
         // own metadata.
-        updateChainLinksLocked(
+        let chainSucceeded = updateChainLinksLocked(
             in: directory, folderName: base,
             catalogEntries: entries)
         var ownersSucceeded = true
@@ -3287,21 +3451,40 @@ enum PageArchiveStore {
                 novelNextURL: metadata.novelNextURL,
                 hasNovelText: installed.hasNovelText)
         }
+        // The page files stand, but a save whose
+        // chain record, owners record or catalogue
+        // rows could not be updated (or whose older
+        // duplicate could not be removed) is not a
+        // success: the caller counts it as failed
+        // and the next entrance retries, instead of
+        // the records silently lagging the files.
+        // A catalogue sync deferred because
+        // `canSyncCatalog` is false is not a
+        // failure; it is the existing rule that the
+        // catalogue is rebuilt by a later migration.
+        let succeeded = chainSucceeded
+            && ownersSucceeded
+            && duplicateFailed == 0
+            && (!catalogAttempted || catalogSucceeded)
         if diagnosticEnabled {
             let after = diagnosticStateLocked(
                 context: context, key: key)
             diagnostic(
-                "保存成功 入口=\(origin.rawValue) host=\(host) hash=\(hash)"
+                (succeeded ? "保存成功" : "保存失敗")
+                    + " 入口=\(origin.rawValue) host=\(host) hash=\(hash)"
+                    + (succeeded
+                        ? "" : " 理由=記録更新")
                     + " 前[\(before?.text ?? "-")] 後[\(after.text)]"
                     + " 重複候補=\(candidateCount) 重複削除=\(duplicateDeleted)/\(duplicateBytes)"
                     + " 重複失敗=\(duplicateFailed) owners=\(ownersSucceeded)"
-                    + " 目録更新=\(catalogAttempted)/\(catalogSucceeded)")
+                    + " 目録更新=\(catalogAttempted)/\(catalogSucceeded)"
+                    + " 連鎖=\(chainSucceeded)")
         }
         notifySavedPagesChanged(
             Set(context.siblingIDs),
             increasedSiteIDs: existing == nil
                 ? Set(context.siblingIDs) : [])
-        return true
+        return succeeded
     }
 
     private static func fileManagerFileExists(_ url: URL) -> Bool {
@@ -3739,11 +3922,15 @@ enum PageArchiveStore {
                     to: layout.metadataURL,
                     options: .atomic)
                 if context.isShared,
-                   let registered = context.registeredURL {
-                    recordOwnersLocked(
+                   let registered = context.registeredURL,
+                   !recordOwnersLocked(
                         in: storageDir,
                         registeredURL: registered,
-                        adding: context.siblingIDs)
+                        adding: context.siblingIDs) {
+                    // Still building beside the
+                    // current tree: failing here
+                    // leaves the held pages untouched.
+                    throw BackupZipError.writeFailed
                 }
                 placed.append((page, base, textUsable))
             }
@@ -3753,15 +3940,22 @@ enum PageArchiveStore {
             // afterwards must not restart numbering
             // from a number the restore already used.
             for storageDir in storageDirs {
-                recordLastPageFolderNumberLocked(
+                guard recordLastPageFolderNumberLocked(
                     largestPageFolderNumber(
                         in: storageDir),
                     in: storageDir)
+                else {
+                    throw BackupZipError.writeFailed
+                }
             }
             // Chain links from the recorded URLs, once
             // every page of the new tree is in place.
             for storageDir in storageDirs {
-                refreshChainLinksLocked(in: storageDir)
+                guard refreshChainLinksLocked(
+                    in: storageDir)
+                else {
+                    throw BackupZipError.writeFailed
+                }
             }
         } catch {
             try? fileManager.removeItem(at: newTree)
@@ -3791,13 +3985,16 @@ enum PageArchiveStore {
             throw error
         }
         try? fileManager.removeItem(at: oldTree)
+        var catalogSucceeded = true
         if canSyncCatalog {
-            CoreDatabase.removeSavedPageCatalog(except: [])
+            catalogSucceeded = CoreDatabase
+                .removeSavedPageCatalog(except: [])
             for (page, base, hasNovelText) in placed {
                 guard let context = contexts[page.destinationID]
                 else { continue }
                 for siteID in context.siblingIDs {
-                    CoreDatabase.upsertSavedPageCatalog(
+                    catalogSucceeded = CoreDatabase
+                        .upsertSavedPageCatalog(
                         SavedPageCatalogEntry(
                             siteID: siteID,
                             urlString: page.pageURL
@@ -3836,10 +4033,21 @@ enum PageArchiveStore {
                             novelTextHash:
                                 page.novelTextFingerprint?
                                 .hash))
+                        && catalogSucceeded
                 }
             }
         }
         notifySavedPagesChanged(nil)
+        // The tree is already swapped in, so this
+        // cannot be undone here; it is still not a
+        // successful restore while the catalogue
+        // does not match the restored pages. A
+        // deferred sync (`canSyncCatalog` false)
+        // keeps the existing rule and is not a
+        // failure.
+        if !catalogSucceeded {
+            throw BackupZipError.writeFailed
+        }
     }
 
     /// Add restore: only pages the destination site does
@@ -3857,6 +4065,7 @@ enum PageArchiveStore {
         var contexts: [UUID: Context] = [:]
         var existingByStorage: [String: Set<String>] = [:]
         var added = 0
+        var recordFailed = false
         for page in restored
         where contexts[page.destinationID] == nil {
             contexts[page.destinationID] = makeContext(
@@ -3963,16 +4172,18 @@ enum PageArchiveStore {
                 throw error
             }
             if context.isShared,
-               let registered = context.registeredURL {
-                recordOwnersLocked(
+               let registered = context.registeredURL,
+               !recordOwnersLocked(
                     in: storageDir, registeredURL: registered,
-                    adding: context.siblingIDs)
+                    adding: context.siblingIDs) {
+                recordFailed = true
             }
             existingByStorage[storageKey]?.insert(key)
             added += 1
             if canSyncCatalog {
                 for siteID in context.siblingIDs {
-                    CoreDatabase.upsertSavedPageCatalog(
+                    recordFailed = !CoreDatabase
+                        .upsertSavedPageCatalog(
                         SavedPageCatalogEntry(
                             siteID: siteID,
                             urlString: page.pageURL
@@ -4012,15 +4223,24 @@ enum PageArchiveStore {
                             novelTextHash:
                                 page.novelTextFingerprint?
                                 .hash))
+                        || recordFailed
                 }
             }
         }
         if added > 0 {
             diagnostic(
-                "移行 種別=追加リストア 移動=\(added) 削除=0 失敗=0")
+                "移行 種別=追加リストア 移動=\(added) 削除=0"
+                    + " 失敗=\(recordFailed ? 1 : 0)")
         }
         notifySavedPagesChanged(
             Set(restored.map(\.destinationID)))
+        // Pages were added, but an owners record or
+        // catalogue row that could not be written
+        // makes this not a successful restore. A
+        // deferred catalogue sync is not a failure.
+        if recordFailed {
+            throw BackupZipError.writeFailed
+        }
         return added
     }
 
@@ -4185,13 +4405,22 @@ enum PageArchiveStore {
     static func storeContentFingerprints(
         itemID: UUID, registeredURL: URL?, pageURL: URL,
         html: ContentFingerprint?,
-        novelText: ContentFingerprint?
+        novelText: ContentFingerprint?,
+        token: SaveToken? = nil
     ) -> Bool {
         guard html != nil || novelText != nil else {
             return false
         }
         lock.lock()
         defer { lock.unlock() }
+        // A removal since the operation began
+        // discards this record too: it must not
+        // write into a page that was cleared (or
+        // cleared and saved again) meanwhile.
+        if let token,
+           token.generation != clearGeneration {
+            return false
+        }
         let context = makeContext(
             itemID: itemID, registeredURL: registeredURL)
         let key = normalizedURLKey(pageURL)
@@ -4213,7 +4442,7 @@ enum PageArchiveStore {
             metadata, to: page.metadataURL)
         else { return false }
         if canSyncCatalog {
-            upsertCatalogLocked(
+            return upsertCatalogLocked(
                 context: context, page: page,
                 htmlFingerprint: metadata.htmlByteCount
                     .flatMap { byteCount in
@@ -4233,6 +4462,7 @@ enum PageArchiveStore {
                         }
                     })
         }
+        // Deferred catalogue sync is not a failure.
         return true
     }
 
@@ -4433,6 +4663,10 @@ enum PageArchiveStore {
     ) -> RemovalResult {
         lock.lock()
         defer { lock.unlock() }
+        // A removal like every other: a save still
+        // in flight from before it must not put
+        // the page data back afterwards.
+        bumpClearGenerationLocked()
         let context = makeContext(
             itemID: itemID, registeredURL: registeredURL)
         // Candidates come from the catalogue rows
@@ -4478,12 +4712,23 @@ enum PageArchiveStore {
             // Only the changed pages' rows move
             // (page data bytes to none); syncing
             // every page here scanned the whole
-            // site folder on each cleanup.
+            // site folder on each cleanup. A row
+            // that could not be updated is reported
+            // in the result, not counted as removed.
+            result.catalogRemovalAttempted = true
+            result.catalogRemovalSucceeded = true
             for page in changedPages {
-                upsertCatalogLocked(
-                    context: context, page: page,
-                    byteCount: 0, hasArchive: false)
+                result.catalogRemovalSucceeded =
+                    upsertCatalogLocked(
+                        context: context, page: page,
+                        byteCount: 0, hasArchive: false)
+                    && result.catalogRemovalSucceeded
             }
+        }
+        if !changedPages.isEmpty {
+            NovelExtractionQueueStore.removePages(
+                siteIDs: Set(context.siblingIDs),
+                pageURLs: changedPages.map(\.pageURL))
         }
         notifySavedPagesChanged(Set(context.siblingIDs))
         return result
@@ -4499,13 +4744,23 @@ enum PageArchiveStore {
     static func replaceNovelText(
         itemID: UUID, registeredURL: URL?,
         pageURL: URL, record: NovelExtractedPage,
-        linkRecord: RecordedNovelLinks? = nil
+        linkRecord: RecordedNovelLinks? = nil,
+        expectedHTMLFingerprint: ContentFingerprint? = nil,
+        discardPageData: Bool = false,
+        token: SaveToken? = nil
     ) -> Bool {
         // A body-less record is never written: the
         // held text (if any) stays as it is.
         guard record.hasBodyText else { return false }
         lock.lock()
         defer { lock.unlock() }
+        // Extraction that began before a removal
+        // must not put text (or a page-data
+        // discard) back onto a cleared page.
+        if let token,
+           token.generation != clearGeneration {
+            return false
+        }
         let context = makeContext(
             itemID: itemID, registeredURL: registeredURL)
         let key = normalizedURLKey(pageURL)
@@ -4517,6 +4772,22 @@ enum PageArchiveStore {
                 catalogEntries: entries),
             let siteDirectory = context.storageDirectory
         else { return false }
+        // Identity, judged under the same lock as
+        // the install and the discard below: the
+        // extraction was made from one archive, and
+        // a newer save that landed meanwhile is
+        // neither overwritten by this older text
+        // nor deleted as if it were the extracted
+        // page data.
+        if let expectedHTMLFingerprint {
+            guard page.hasArchive,
+                  let currentData = try? Data(
+                      contentsOf: page.archiveURL),
+                  htmlFingerprint(
+                      archiveData: currentData)
+                      == expectedHTMLFingerprint
+            else { return false }
+        }
         let base = page.pageDirectoryURL
             .lastPathComponent
         var metadata = metadata(of: page)
@@ -4566,7 +4837,7 @@ enum PageArchiveStore {
                         at: stagedArchive)
                 }
             }
-            if page.hasArchive {
+            if page.hasArchive, !discardPageData {
                 let copy = siteDirectory
                     .appendingPathComponent(
                         ".saved-page-staged-\(UUID().uuidString).webarchive")
@@ -4582,6 +4853,7 @@ enum PageArchiveStore {
                 destinationMetadata: page.metadataURL,
                 expectedKey: key,
                 expectedArchiveBytes: page.hasArchive
+                        && !discardPageData
                     ? fileBytes(page.archiveURL) : nil)
         } catch {
             return false
@@ -4589,16 +4861,25 @@ enum PageArchiveStore {
         // The fresh extraction may name different
         // neighbours (an inserted page): point them
         // back at this page.
-        updateChainLinksLocked(
+        var succeeded = updateChainLinksLocked(
             in: siteDirectory, folderName: base,
             catalogEntries: entries)
+        if context.isShared,
+           let registered = context.registeredURL {
+            succeeded = recordOwnersIfNeededLocked(
+                in: siteDirectory,
+                registeredURL: registered,
+                adding: context.siblingIDs)
+                && succeeded
+        }
         if canSyncCatalog {
             // Only this page's catalogue row changes;
             // syncing every page here scanned the whole
             // site folder on each extraction.
-            upsertCatalogLocked(
+            succeeded = upsertCatalogLocked(
                 context: context, page: page,
                 byteCount: page.hasArchive
+                        && !discardPageData
                     ? fileBytes(page.archiveURL) : 0,
                 novelTitle: metadata.novelTitle,
                 novelChapterHeading:
@@ -4606,10 +4887,18 @@ enum PageArchiveStore {
                 novelPreviousURL: metadata.novelPreviousURL,
                 novelNextURL: metadata.novelNextURL,
                 hasNovelText: true,
+                hasArchive: page.hasArchive
+                    && !discardPageData,
                 novelTextFingerprint: fingerprint)
+                && succeeded
         }
         notifySavedPagesChanged(Set(context.siblingIDs))
-        return true
+        // The text stands, but a chain, owners or
+        // catalogue record that could not be
+        // updated is not a successful extraction.
+        // A deferred catalogue sync is not a
+        // failure.
+        return succeeded
     }
 
     /// Title and previous/next URLs recorded at save
@@ -4690,30 +4979,37 @@ enum PageArchiveStore {
     /// registrations share one registered URL the pages are
     /// already shared and only the destination's catalogue
     /// rows are filled in.
+    /// Returns whether every page and record was
+    /// handed over; a catalogue or owners record
+    /// that could not be written is a failure, not
+    /// a successful handover. A deferred catalogue
+    /// sync (`canSyncCatalog` false) is not.
+    @discardableResult
     static func transferSavedPages(
         from sourceID: UUID, to destinationID: UUID
-    ) {
-        guard sourceID != destinationID else { return }
+    ) -> Bool {
+        guard sourceID != destinationID else { return true }
         lock.lock()
         defer { lock.unlock() }
         let source = makeContext(itemID: sourceID, registeredURL: nil)
         let destination = makeContext(
             itemID: destinationID, registeredURL: nil)
         let pages = savedPagesLocked(source)
-        guard !pages.isEmpty else { return }
+        guard !pages.isEmpty else { return true }
         if source.isShared, destination.isShared,
            source.normalizedRegisteredKey
             == destination.normalizedRegisteredKey {
+            var succeeded = true
             if canSyncCatalog {
-                syncCatalogLocked(
+                succeeded = syncCatalogLocked(
                     context: destination, pages: pages)
             }
             notifySavedPagesChanged(
                 Set([sourceID, destinationID]))
-            return
+            return succeeded
         }
         guard let destinationDir = destination.storageDirectory
-        else { return }
+        else { return false }
         let destinationKeys = Set(
             savedPagesLocked(destination).map {
                 normalizedURLKey($0.pageURL)
@@ -4766,41 +5062,56 @@ enum PageArchiveStore {
                 "移行 種別=引き継ぎ 移動=\(moved.count)"
                     + " コピー=\(copied.count) 削除=\(moved.count) 失敗=\(failed)")
         }
+        var succeeded = failed == 0
         if destination.isShared,
            let registered = destination.registeredURL,
            !(moved.isEmpty && copied.isEmpty) {
-            recordOwnersLocked(
+            succeeded = recordOwnersLocked(
                 in: destinationDir, registeredURL: registered,
                 adding: destination.siblingIDs)
+                && succeeded
         }
-        guard canSyncCatalog else { return }
-        if !moved.isEmpty {
-            CoreDatabase.removeSavedPageCatalog(
-                siteID: sourceID,
-                normalizedURLs: moved.map {
-                    normalizedURLKey($0.pageURL)
-                })
+        if canSyncCatalog {
+            if !moved.isEmpty {
+                succeeded = CoreDatabase
+                    .removeSavedPageCatalog(
+                        siteID: sourceID,
+                        normalizedURLs: moved.map {
+                            normalizedURLKey($0.pageURL)
+                        })
+                    && succeeded
+            }
+            succeeded = syncCatalogLocked(
+                context: destination,
+                pages: moved + copied) && succeeded
         }
-        syncCatalogLocked(
-            context: destination, pages: moved + copied)
         notifySavedPagesChanged(
             Set([sourceID, destinationID]))
+        return succeeded
     }
 
     /// Rewrites a shared directory's owners record to
     /// exactly these registrations. Caller must hold
-    /// the lock.
+    /// the lock. Returns whether the record was
+    /// written.
+    @discardableResult
     private static func writeOwnersLocked(
         in directory: URL, registeredURL: URL,
         siteIDs: [UUID]
-    ) {
+    ) -> Bool {
         let owners = SharedOwners(
             registeredURL: registeredURL.absoluteString,
             siteIDs: siteIDs.map(\.uuidString).sorted())
-        if let encoded = try? JSONEncoder().encode(owners) {
-            try? encoded.write(
+        guard let encoded = try? JSONEncoder()
+                .encode(owners)
+        else { return false }
+        do {
+            try encoded.write(
                 to: ownersURL(in: directory),
                 options: .atomic)
+            return true
+        } catch {
+            return false
         }
     }
 
@@ -4910,16 +5221,18 @@ enum PageArchiveStore {
                 failed += 1
             }
         }
+        var recordSucceeded = true
         if !carried.isEmpty,
            FileManager.default.fileExists(
                atPath: destinationDir.path) {
-            recordOwnersLocked(
+            recordSucceeded = recordOwnersLocked(
                 in: destinationDir, registeredURL: newURL,
                 adding: destination.siblingIDs)
         }
         if canSyncCatalog, !carried.isEmpty {
-            syncCatalogLocked(
+            recordSucceeded = syncCatalogLocked(
                 context: destination, pages: carried)
+                && recordSucceeded
         }
         if failed == 0, let sourceDir = source.storageDirectory,
            standardizedPath(sourceDir)
@@ -4932,7 +5245,10 @@ enum PageArchiveStore {
                 // pages exist only under the new base
                 // page and nothing is left as an orphan.
                 for page in pagesInDirectoryLocked(sourceDir) {
-                    _ = removePageFilesLocked(page)
+                    if !removePageFilesLocked(page)
+                        .succeeded {
+                        failed += 1
+                    }
                 }
                 // Incomplete pairs stay, owners record
                 // included, for the cleanup confirmation:
@@ -4949,19 +5265,30 @@ enum PageArchiveStore {
                     // number record are left; numbering
                     // for these pages now lives in the
                     // new site folder.
-                    _ = removeFileLocked(
+                    if !removeFileLocked(
                         ownersURL(in: sourceDir))
-                    _ = removeFileLocked(
+                        .succeeded {
+                        failed += 1
+                    }
+                    if !removeFileLocked(
                         lastPageFolderNumberURL(
                             in: sourceDir))
-                    try? FileManager.default.removeItem(
-                        at: sourceDir)
+                        .succeeded {
+                        failed += 1
+                    }
+                    do {
+                        try FileManager.default.removeItem(
+                            at: sourceDir)
+                    } catch {
+                        failed += 1
+                    }
                 }
             } else if FileManager.default.fileExists(
                 atPath: sourceDir.path) {
-                writeOwnersLocked(
+                recordSucceeded = writeOwnersLocked(
                     in: sourceDir, registeredURL: oldURL,
                     siteIDs: otherOwners)
+                    && recordSucceeded
             }
         }
         diagnostic(
@@ -4970,7 +5297,7 @@ enum PageArchiveStore {
                 + " sibling=\(source.siblingIDs.count)"
                 + "→\(destination.siblingIDs.count)")
         notifySavedPagesChanged(Set([itemID]))
-        return failed == 0
+        return failed == 0 && recordSucceeded
     }
 
     // MARK: - Removal
@@ -4998,6 +5325,10 @@ enum PageArchiveStore {
     ) -> RemovalResult {
         lock.lock()
         defer { lock.unlock() }
+        // A removal like every other: a save still
+        // in flight from before it must not put a
+        // removed page back afterwards.
+        bumpClearGenerationLocked()
         let context = makeContext(
             itemID: itemID, registeredURL: registeredURL)
         let otherSiblings = context.siblingIDs.filter {
@@ -5119,6 +5450,9 @@ enum PageArchiveStore {
                         + " 範囲=\(deletesBody ? "全登録" : "切り離し")")
             }
         }
+        NovelExtractionQueueStore.removePages(
+            siteIDs: Set(catalogSiteIDs),
+            pageURLs: pageURLs)
         notifySavedPagesChanged(Set(context.siblingIDs))
         return result
     }
@@ -5207,6 +5541,8 @@ enum PageArchiveStore {
         if scope == .deleteForAllRegistrations {
             SavedPagePendingStore.removeForSites(
                 Set(allOwnerIDs))
+            NovelExtractionQueueStore.removeForSites(
+                Set(allOwnerIDs))
         }
         let afterPages = diagnosticEnabled
             ? savedPagesLocked(context).count : 0
@@ -5286,6 +5622,7 @@ enum PageArchiveStore {
             }
         }
         SavedPagePendingStore.removeForSites([itemID])
+        NovelExtractionQueueStore.removeForSites([itemID])
         notifySavedPagesChanged([itemID])
         return result
     }
@@ -5313,9 +5650,11 @@ enum PageArchiveStore {
         else { return (true, 0, 0) }
         let largest = largestPageFolderNumber(
             in: directory)
+        var numberRecordSucceeded = true
         if largest > 0 {
-            recordLastPageFolderNumberLocked(
-                largest, in: directory)
+            numberRecordSucceeded =
+                recordLastPageFolderNumberLocked(
+                    largest, in: directory)
         }
         let hasRecord = recordedLastPageFolderNumber(
             in: directory) != nil
@@ -5331,7 +5670,7 @@ enum PageArchiveStore {
                 at: directory,
                 includingPropertiesForKeys: nil)
         else { return (false, 0, 0) }
-        var succeeded = true
+        var succeeded = numberRecordSucceeded
         var bytes: Int64 = 0
         var count = 0
         for entry in entries
@@ -5830,8 +6169,11 @@ enum PageArchiveStore {
         if removedFiles {
             if keptCatalogIDs.isEmpty {
                 SavedPagePendingStore.cancelAll()
+                NovelExtractionQueueStore.cancelAll()
             } else {
                 SavedPagePendingStore.cancelExcept(
+                    siteIDs: keptCatalogIDs)
+                NovelExtractionQueueStore.cancelExcept(
                     siteIDs: keptCatalogIDs)
             }
         }
@@ -5875,7 +6217,7 @@ enum BrowserCookieSession {
         for request: URLRequest
     ) async throws -> (Data, URLResponse) {
         guard let url = request.url,
-              url.scheme == "http" || url.scheme == "https" else {
+              ShareSiteStore.isSupportedScheme(url) else {
             return try await URLSession.shared.data(for: request)
         }
 
@@ -6041,8 +6383,9 @@ private final class BrowserCookieRedirectCapture:
 /// A page the user opens and a page prefetch loads in the
 /// background both go through here, so the saved copy (images
 /// and other subresources included, via the web archive) is the
-/// same either way. If login-page handling is ever added, it
-/// belongs in `shouldSave` below and nowhere else.
+/// same either way. The login-screen and error-response
+/// judgement lives in `saveArchiveData` below and nowhere
+/// else, so no entrance can save either as the page body.
 ///
 /// Only the web-view work is main-actor work:
 /// waiting, creating the archive and checking
@@ -6053,27 +6396,33 @@ private final class BrowserCookieRedirectCapture:
 /// handed over, and the clear generation still
 /// judged inside the save itself.
 enum PageSaver {
-    /// Whether this loaded page may be saved. Login pages are
-    /// not treated specially today: an opened page is always
-    /// saved, and prefetch does the same.
+    /// Whether this loaded page may be saved at
+    /// all: a web page, judged by the one scheme
+    /// judgement the share extension uses too.
+    /// Whether it is a login screen is judged in
+    /// `saveArchiveData`, the one save entrance.
     static func shouldSave(finalURL: URL, html: String?) -> Bool {
-        finalURL.scheme == "http" || finalURL.scheme == "https"
+        ShareSiteStore.isSupportedScheme(finalURL)
     }
 
     /// Saves the page currently shown in `webView` (the manual
-    /// open path). Error pages are not saved. The clear
-    /// generation is captured before the archive is created,
-    /// so clearing saved pages while creation is in flight
-    /// discards this save instead of resurrecting the page.
-    /// `etag` / `lastModified` are the main response's
-    /// validators when the caller saw them.
+    /// open path). Error pages and login screens are shown
+    /// but never saved as the page body, whatever the
+    /// entrance. `token` is the clear generation captured
+    /// when the operation began (the navigation, the
+    /// update, the leaving): it is required, never
+    /// captured fresh here, so clearing saved pages
+    /// while the page loads or the archive is created
+    /// discards this save instead of resurrecting the
+    /// page. `etag` / `lastModified` are the main
+    /// response's validators when the caller saw them.
     @MainActor
     static func save(webView: WKWebView, itemID: UUID,
                      registeredURL: URL?,
                      pageURL: URL, statusCode: Int?,
                      etag: String? = nil,
                      lastModified: String? = nil,
-                     token: PageArchiveStore.SaveToken? = nil,
+                     token: PageArchiveStore.SaveToken,
                      origin: PageArchiveStore.SaveOrigin = .manual,
                      itemOverride: LinkItem? = nil,
                      acceptResult: () -> Bool = { true }) async -> Bool {
@@ -6083,7 +6432,6 @@ enum PageSaver {
                .isErrorStatus(statusCode) {
             return false
         }
-        let token = token ?? PageArchiveStore.saveToken()
         // Body that arrives after load (the domain's
         // body-extraction wait): wait before creating
         // the archive, then re-check that this page is
@@ -6121,45 +6469,183 @@ enum PageSaver {
                     + " host=\(pageURL.host ?? "-") 理由=アーカイブ作成")
             return false
         }
-        let extraction = await NovelBodyExtractionService.prepare(
+        // The page data is saved first and text
+        // extraction is queued separately: saving
+        // never waits for extraction, and the site
+        // slot can be released as soon as the page
+        // data stands.
+        let result = await saveArchiveData(
             itemID: itemID, registeredURL: registeredURL,
-            pageURL: pageURL, archiveData: data,
-            itemOverride: itemOverride)
-        // Extraction ran off the main actor, so
-        // the page may have been left meanwhile:
-        // the shown-page and accept checks stand
-        // again immediately before the write, on
-        // the main actor, exactly as after the
-        // wait above. The clear generation in
-        // `token` is judged inside the save.
-        guard webView.url == pageURL, acceptResult() else {
+            pageURL: pageURL, data: data,
+            statusCode: statusCode,
+            etag: etag, lastModified: lastModified,
+            token: token, origin: origin,
+            itemOverride: itemOverride,
+            acceptResult: acceptResult)
+        return result.saved
+    }
+
+    /// How saving fetched page data ended, with a
+    /// login screen and an error response told
+    /// apart from an ordinary failure: neither is
+    /// saved as the page body, but they mean
+    /// different things to the caller (a login
+    /// screen keeps the previous body and says
+    /// nothing about the link; an error response
+    /// is a failed fetch).
+    struct SaveArchiveResult: Equatable {
+        enum Outcome: Equatable {
+            case saved
+            case loginPage
+            case errorStatus
+            case failed
+        }
+        var outcome: Outcome = .failed
+
+        var saved: Bool { outcome == .saved }
+        var login: Bool { outcome == .loginPage }
+    }
+
+    /// Saves fetched page data and queues its text
+    /// extraction (or contents recording) in the
+    /// one serial extraction queue. The held body
+    /// text stands until the queued extraction
+    /// replaces it.
+    ///
+    /// This is the one save judgement for every
+    /// entrance (automatic update, prefetch,
+    /// saved-page pending, a page opened by hand,
+    /// leaving the page, an ordinary site and a
+    /// novel site alike): an error response
+    /// (`statusCode` of 400 or more) and a page
+    /// the login judgement catches are displayed
+    /// but never saved as the body. They overwrite
+    /// no held saved page and no held body text,
+    /// a page with nothing held is not saved
+    /// either, and neither extraction nor
+    /// page-data discarding is queued for them.
+    /// The login judgement itself is
+    /// `LoginPageDetector`'s existing one, neither
+    /// widened nor narrowed here.
+    ///
+    /// `token` is the clear generation captured
+    /// when the operation began; it is required
+    /// and carried into the save and the queued
+    /// extraction, never captured fresh here.
+    @MainActor
+    static func saveArchiveData(
+        itemID: UUID, registeredURL: URL?,
+        pageURL: URL, data: Data,
+        statusCode: Int?,
+        etag: String? = nil,
+        lastModified: String? = nil,
+        token: PageArchiveStore.SaveToken,
+        origin: PageArchiveStore.SaveOrigin = .manual,
+        itemOverride: LinkItem? = nil,
+        acceptResult: () -> Bool = { true }
+    ) async -> SaveArchiveResult {
+        guard shouldSave(finalURL: pageURL, html: nil),
+              acceptResult() else {
+            return SaveArchiveResult(outcome: .failed)
+        }
+        if let statusCode,
+           UpdateLinkBrokenJudgement
+               .isErrorStatus(statusCode) {
             PageDiagnostic.record(
                 "保存失敗 入口=\(origin.rawValue)"
-                    + " host=\(pageURL.host ?? "-") 理由=抽出中の離脱")
-            return false
+                    + " host=\(pageURL.host ?? "-")"
+                    + " 理由=エラー応答")
+            return SaveArchiveResult(
+                outcome: .errorStatus)
         }
-        return await Task.detached(priority: .userInitiated) {
+        let store = NovelStore.shared
+        let item = itemOverride
+            ?? store.registration(for: itemID)
+        let isNovelPage = store.settings.enabled
+            && store.registeredDomain(
+                forHost: pageURL.host) != nil
+            && item != nil
+        let html = await Task.detached(
+            priority: .userInitiated
+        ) {
+            PageArchiveStore.mainResourceHTML(from: data)
+        }.value
+        if let html {
+            let assessment = LoginPageDetector.assess(
+                url: pageURL, html: html)
+            LoginPageDetector.recordDiagnostic(
+                url: pageURL, assessment: assessment,
+                entrance: origin.rawValue)
+            if assessment.isLikelyLoginPage {
+                return SaveArchiveResult(
+                    outcome: .loginPage)
+            }
+        }
+        let isContents = item.map {
+            store.isContentsURL(pageURL, for: $0)
+        } ?? false
+        var linkRecord:
+            PageArchiveStore.RecordedNovelLinks?
+        if isNovelPage, !isContents,
+           let html, let item {
+            let links = NovelLinkDetector.judgeHTML(
+                html: html, currentURL: pageURL,
+                item: item, store: store)
+            if links.previous != nil
+                || links.next != nil {
+                linkRecord = PageArchiveStore
+                    .RecordedNovelLinks(
+                        pageURL: pageURL, title: nil,
+                        chapterHeading: nil,
+                        previousURL: links.previous,
+                        nextURL: links.next,
+                        hasNovelText: false)
+            }
+        }
+        guard acceptResult() else {
+            return SaveArchiveResult(outcome: .failed)
+        }
+        let saved = await Task.detached(
+            priority: .userInitiated
+        ) {
             PageArchiveStore.save(
-                itemID: itemID, registeredURL: registeredURL,
+                itemID: itemID,
+                registeredURL: registeredURL,
                 pageURL: pageURL, data: data,
                 etag: etag, lastModified: lastModified,
-                novelExtraction: extraction.record,
-                novelLinkRecord: extraction.linkRecord,
-                discardPageData: extraction.discardPageData,
+                novelExtraction: nil,
+                novelLinkRecord: linkRecord,
+                discardPageData: false,
+                preserveNovelText: isNovelPage,
                 token: token, origin: origin)
         }.value
+        guard saved else {
+            return SaveArchiveResult(outcome: .failed)
+        }
+        if isNovelPage, let item {
+            NovelExtractionQueue.shared.enqueueSavedPage(
+                item: item, pageURL: pageURL,
+                priority: .normal, forceRetry: true,
+                archiveFingerprint: PageArchiveStore
+                    .htmlFingerprint(archiveData: data),
+                itemOverride: itemOverride,
+                token: token)
+        }
+        return SaveArchiveResult(outcome: .saved)
     }
 
     @MainActor
     @discardableResult
     static func save(webView: WKWebView, itemID: UUID,
                      pageURL: URL, statusCode: Int?,
+                     token: PageArchiveStore.SaveToken,
                      origin: PageArchiveStore.SaveOrigin = .manual,
                      acceptResult: () -> Bool = { true }) async -> Bool {
         await save(
             webView: webView, itemID: itemID,
             registeredURL: nil, pageURL: pageURL,
-            statusCode: statusCode, origin: origin,
+            statusCode: statusCode, token: token,
+            origin: origin,
             acceptResult: acceptResult)
     }
 
@@ -6187,6 +6673,12 @@ enum PageSaver {
     /// the next update retries it. `acceptResult` is checked
     /// after the load and before saving, so a caller whose
     /// domain lease expired mid-load can discard the result.
+    /// `token` is the clear generation captured
+    /// when the caller's operation began, carried
+    /// into the save this load may make. A caller
+    /// whose operation is this load itself passes
+    /// none and the generation is captured as the
+    /// load begins.
     @MainActor
     static func load(itemID: UUID, registeredURL: URL?,
                      url: URL, timeout: TimeInterval,
@@ -6194,11 +6686,13 @@ enum PageSaver {
                      captureArchiveData: Bool = false,
                      origin: PageArchiveStore.SaveOrigin = .autoUpdate,
                      itemOverride: LinkItem? = nil,
+                     token: PageArchiveStore.SaveToken? = nil,
                      acceptResult: @escaping () -> Bool = { true })
         async -> LoadedPage? {
         let loader = PageLoader(
             itemID: itemID, registeredURL: registeredURL,
-            origin: origin, itemOverride: itemOverride)
+            origin: origin, itemOverride: itemOverride,
+            token: token)
         return await loader.load(
             url: url, timeout: timeout, save: save,
             captureArchiveData: captureArchiveData,
@@ -6209,12 +6703,130 @@ enum PageSaver {
     static func load(itemID: UUID, url: URL, timeout: TimeInterval,
                      save: Bool,
                      origin: PageArchiveStore.SaveOrigin = .autoUpdate,
+                     token: PageArchiveStore.SaveToken? = nil,
                      acceptResult: @escaping () -> Bool = { true })
         async -> LoadedPage? {
         await load(
             itemID: itemID, registeredURL: nil, url: url,
             timeout: timeout, save: save, origin: origin,
+            token: token,
             acceptResult: acceptResult)
+    }
+}
+
+/// Collecting a loaded page's own records (local /
+/// session storage, cookies, IndexedDB) before the
+/// page goes away: the same collect the screen makes
+/// before leaving (`ContentView.captureCurrentStorage`
+/// is the screen's entrance to this same sequence).
+/// The flush waits for a fresh IndexedDB dump, so a
+/// write made just before the load finished is held
+/// too; the synchronous snapshot, which carries the
+/// last dump the bridge took, is only the fallback
+/// when the flush cannot run. The held result is
+/// acknowledged back to the capturing bridge either
+/// way. Collecting is independent of whether the
+/// page itself may be saved: a login screen's
+/// records are collected exactly as before, and the
+/// save judgement is not touched here.
+///
+/// The wait is bounded by `timeout`: a flush that
+/// does not answer in time (or a cancelled caller)
+/// gives up instead of holding the load open, and
+/// the bridge's pagehide / visibility posts remain
+/// the safety net, as on screen.
+@MainActor
+enum PageStorageCapture {
+    static func collect(
+        from webView: WKWebView,
+        timeout: TimeInterval
+    ) async {
+        guard timeout > 0 else { return }
+        let once = ResumeOnce()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                once.continuation = continuation
+                Task { @MainActor in
+                    await flushOrSnapshot(from: webView)
+                    once.resume()
+                }
+                Task { @MainActor in
+                    try? await Task.sleep(
+                        for: .seconds(timeout))
+                    once.resume()
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in once.resume() }
+        }
+    }
+
+    /// Resumes the waiting collect exactly once,
+    /// whichever of the flush, the timeout and
+    /// cancellation arrives first.
+    @MainActor
+    private final class ResumeOnce {
+        var continuation:
+            CheckedContinuation<Void, Never>?
+        private var resumed = false
+
+        func resume() {
+            guard !resumed else { return }
+            resumed = true
+            continuation?.resume()
+            continuation = nil
+        }
+    }
+
+    private static func flushOrSnapshot(
+        from webView: WKWebView
+    ) async {
+        let flushed: Any?? = await withCheckedContinuation {
+            continuation in
+            webView.callAsyncJavaScript(
+                SavedPageStorageBridge.flushScript,
+                arguments: nil, in: nil, in: .page
+            ) { outcome in
+                switch outcome {
+                case .success(let result):
+                    continuation.resume(
+                        returning: .some(result))
+                case .failure:
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+        if let flushed {
+            hold(flushed, from: webView)
+            return
+        }
+        let snapshot: Any? = await withCheckedContinuation {
+            continuation in
+            webView.evaluateJavaScript(
+                SavedPageStorageBridge.snapshotScript
+            ) { result, _ in
+                continuation.resume(returning: result)
+            }
+        }
+        hold(snapshot, from: webView)
+    }
+
+    private static func hold(
+        _ result: Any?, from webView: WKWebView
+    ) {
+        guard let result else { return }
+        let captureResult =
+            SavedPageStorageBridge.handleCapture(result)
+        SavedPageStorageBridge.acknowledge(
+            captureResult, in: webView)
+        if let captureResult,
+           !captureResult.rejectedKinds.isEmpty {
+            // No screen to tell here; the diagnostic
+            // says part of the records could not be
+            // held instead of vanishing unnoticed.
+            PageDiagnostic.record(
+                "ページ記録回収 結果=一部保持不可")
+        }
     }
 }
 
@@ -6244,6 +6856,11 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
     private var save = true
     private var captureArchiveData = false
     private var acceptResult: () -> Bool = { true }
+    /// When this load's timeout runs out. Collecting
+    /// the page's records at the end is bounded by
+    /// what is left of it, so the collect cannot hold
+    /// the load past its own timeout.
+    private var deadline: Date?
     /// Captured at creation: a background run in flight
     /// records this load's inner waits; a screen load
     /// captures nil and records nothing.
@@ -6251,11 +6868,13 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
 
     init(itemID: UUID, registeredURL: URL?,
          origin: PageArchiveStore.SaveOrigin,
-         itemOverride: LinkItem? = nil) {
+         itemOverride: LinkItem? = nil,
+         token: PageArchiveStore.SaveToken? = nil) {
         self.itemID = itemID
         self.registeredURL = registeredURL
         self.origin = origin
         self.itemOverride = itemOverride
+        self.saveToken = token
     }
 
     func load(url: URL, timeout: TimeInterval, save: Bool,
@@ -6265,7 +6884,14 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
         self.save = save
         self.captureArchiveData = captureArchiveData
         self.acceptResult = acceptResult
-        saveToken = PageArchiveStore.saveToken()
+        deadline = Date().addingTimeInterval(timeout)
+        // The caller's token stands when the
+        // operation began before this load; only a
+        // load that is the whole operation captures
+        // its generation here, as it begins.
+        if saveToken == nil {
+            saveToken = PageArchiveStore.saveToken()
+        }
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .default()
         configuration.allowsInlineMediaPlayback = true
@@ -6343,6 +6969,34 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
         // from here is local work, not communication.
         networkToken?.invalidate()
         networkToken = nil
+        // Collect the page's own records first, the
+        // same collect the screen makes before
+        // leaving: the bridge is installed here too,
+        // and without the flush an IndexedDB write
+        // made just before the load finished would
+        // only ride the pagehide safety net of a web
+        // view that is about to be discarded. This
+        // runs for a login screen and an error
+        // response too, exactly as the record
+        // collect on screen does; whether the page
+        // may be saved is judged afterwards, as
+        // before. Bounded by what is left of the
+        // load timeout, so it cannot hold the load
+        // open past it.
+        let remaining = deadline.map {
+            $0.timeIntervalSinceNow
+        } ?? 0
+        Task { @MainActor [weak self] in
+            await PageStorageCapture.collect(
+                from: webView, timeout: remaining)
+            guard let self, !self.finished else {
+                return
+            }
+            self.finishLoadedPage(webView)
+        }
+    }
+
+    private func finishLoadedPage(_ webView: WKWebView) {
         guard let finalURL = webView.url else {
             finish(nil)
             return
@@ -6382,24 +7036,46 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
                 var saveSucceeded = true
                 var savedState: PageArchiveStore.SavedPageState?
                 if self.save {
-                    saveSucceeded = await BackgroundDiagnosticRun
-                        .$current.withValue(self.diagnostic) {
-                            await PageSaver.save(
-                        webView: webView, itemID: self.itemID,
-                        registeredURL: self.registeredURL,
-                        pageURL: finalURL, statusCode: status,
-                        etag: self.etag,
-                        lastModified: self.lastModified,
-                        token: self.saveToken, origin: self.origin,
-                        itemOverride: self.itemOverride,
-                                acceptResult: { [weak self] in
-                                    guard let self,
-                                          !self.finished else {
-                                        return false
-                                    }
-                                    return self.acceptResult()
-                                })
-                        }
+                    // The token was captured when
+                    // this load (or the caller's
+                    // operation) began; without one
+                    // there is no generation to judge
+                    // against, so nothing is saved
+                    // rather than capturing a fresh
+                    // one here.
+                    if let token = self.saveToken {
+                        saveSucceeded =
+                            await BackgroundDiagnosticRun
+                            .$current.withValue(
+                                self.diagnostic) {
+                                await PageSaver.save(
+                                    webView: webView,
+                                    itemID: self.itemID,
+                                    registeredURL:
+                                        self.registeredURL,
+                                    pageURL: finalURL,
+                                    statusCode: status,
+                                    etag: self.etag,
+                                    lastModified:
+                                        self.lastModified,
+                                    token: token,
+                                    origin: self.origin,
+                                    itemOverride:
+                                        self.itemOverride,
+                                    acceptResult: {
+                                        [weak self] in
+                                        guard let self,
+                                              !self.finished
+                                        else {
+                                            return false
+                                        }
+                                        return self
+                                            .acceptResult()
+                                    })
+                            }
+                    } else {
+                        saveSucceeded = false
+                    }
                 }
                 var archiveData: Data?
                 if self.captureArchiveData, !self.save {

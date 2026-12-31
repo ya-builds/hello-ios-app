@@ -559,10 +559,12 @@ private struct StartupGateView: View {
         // initial data must not resurrect a site the user is
         // in the middle of deleting.
         let existingURLs = Set(
-            (data.items + data.deletionPendingItems)
-                .map(\.urlString))
+            (data.items + data.deletionPendingItems).map {
+                SameURLSiteGroup.key(for: $0) ?? $0.urlString
+            })
         for item in LinkStore.defaults
-        where !existingURLs.contains(item.urlString) {
+        where !existingURLs.contains(
+            SameURLSiteGroup.key(for: item) ?? item.urlString) {
             var copy = item
             copy.id = UUID()
             copy.deletionPendingAt = nil

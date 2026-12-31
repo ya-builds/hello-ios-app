@@ -20,32 +20,74 @@ enum SiteCheckMarkStore {
     private static let lock = NSLock()
     static let staleInterval: TimeInterval = 60
 
-    private static func loadLocked() -> [String: Double] {
-        StoredJSON.load(
-            [String: Double].self, key: key,
-            defaults: .standard) ?? [:]
+    private struct Mark: Codable {
+        var startedAt: Double
+        var token: String
     }
 
-    private static func saveLocked(_ marks: [String: Double]) {
+    private static func loadLocked() -> [String: Mark] {
+        if let marks = StoredJSON.load(
+            [String: Mark].self, key: key,
+            defaults: .standard) {
+            return marks
+        }
+        // Older form: start time alone. Read as a
+        // mark with no token; nothing converts it
+        // until it is released or goes stale.
+        let old = StoredJSON.load(
+            [String: Double].self, key: key,
+            defaults: .standard) ?? [:]
+        return old.mapValues {
+            Mark(startedAt: $0, token: "")
+        }
+    }
+
+    private static func saveLocked(
+        _ marks: [String: Mark]
+    ) {
         StoredJSON.save(marks, key: key, defaults: .standard)
     }
 
-    /// Claims the site for checking. Returns false when a fresh mark
-    /// already exists (someone else is checking it now).
-    @discardableResult
-    static func claim(_ id: UUID, now: Date = Date()) -> Bool {
+    /// Claims the site for checking, returning the
+    /// claim token, or nil when a fresh mark
+    /// already exists. Release takes the token,
+    /// so an entrance that released its mark when
+    /// site access finished cannot later remove a
+    /// newer entrance's mark.
+    static func claimToken(
+        _ id: UUID, now: Date = Date()
+    ) -> String? {
         lock.lock()
         defer { lock.unlock() }
         var marks = loadLocked()
         let cutoff = now.timeIntervalSince1970 - staleInterval
-        marks = marks.filter { $0.value > cutoff }
+        marks = marks.filter { $0.value.startedAt > cutoff }
         if marks[id.uuidString] != nil {
             saveLocked(marks)
-            return false
+            return nil
         }
-        marks[id.uuidString] = now.timeIntervalSince1970
+        let token = UUID().uuidString
+        marks[id.uuidString] = Mark(
+            startedAt: now.timeIntervalSince1970,
+            token: token)
         saveLocked(marks)
-        return true
+        return token
+    }
+
+    @discardableResult
+    static func claim(_ id: UUID, now: Date = Date()) -> Bool {
+        claimToken(id, now: now) != nil
+    }
+
+    static func release(_ id: UUID, token: String?) {
+        guard let token else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        var marks = loadLocked()
+        if marks[id.uuidString]?.token == token {
+            marks[id.uuidString] = nil
+            saveLocked(marks)
+        }
     }
 
     static func release(_ id: UUID) {
@@ -61,7 +103,9 @@ enum SiteCheckMarkStore {
         lock.lock()
         defer { lock.unlock() }
         let cutoff = now.timeIntervalSince1970 - staleInterval
-        let marks = loadLocked().filter { $0.value > cutoff }
+        let marks = loadLocked().filter {
+            $0.value.startedAt > cutoff
+        }
         saveLocked(marks)
     }
 }
@@ -98,6 +142,11 @@ enum BackgroundSiteChecker {
         let diagnostic = BackgroundDiagnosticRun(
             entrance: "サイト全更新")
         SiteCheckMarkStore.pruneStale()
+        // Fetched-but-unfinished extraction resumes
+        // here too; nothing else is scanned.
+        await MainActor.run {
+            NovelExtractionQueue.shared.start()
+        }
         // Shared sites join the list here too, not only when the
         // app opens.
         let importedShared = await MainActor.run {
@@ -231,11 +280,12 @@ enum BackgroundSiteChecker {
         }
         var index = 0
         var checkedCount = 0
+        var checkQueuedCount = 0
         var checkFailedCount = 0
         diagnostic.stage(
             "サイト確認", result: "開始",
             counts: "対象=\(targets.count)")
-        await withTaskGroup(of: Bool?.self) { group in
+        await withTaskGroup(of: CheckOutcome.self) { group in
             func startNext() {
                 guard index < targets.count, Date() < deadline else { return }
                 let item = targets[index]
@@ -251,10 +301,10 @@ enum BackgroundSiteChecker {
             for _ in 0..<min(max(1, parameters.parallelCount),
                              targets.count) { startNext() }
             while let outcome = await group.next() {
-                if outcome == true {
-                    checkedCount += 1
-                } else {
-                    checkFailedCount += 1
+                switch outcome {
+                case .confirmed: checkedCount += 1
+                case .queued: checkQueuedCount += 1
+                case .failed: checkFailedCount += 1
                 }
                 startNext()
             }
@@ -263,13 +313,20 @@ enum BackgroundSiteChecker {
             "サイト確認",
             result: index < targets.count
                 ? "時間切れ"
-                : (checkFailedCount > 0 ? "失敗" : "成功"),
+                : (checkFailedCount > 0
+                    ? "失敗"
+                    : (checkQueuedCount > 0
+                        ? "判定待ち" : "成功")),
             reason: index < targets.count
                 ? "全体期限超過"
                 : (checkFailedCount > 0
-                    ? "通信失敗または時間切れ" : nil),
+                    ? "通信失敗または時間切れ"
+                    : (checkQueuedCount > 0
+                        ? "抽出キューで判定継続" : nil)),
             counts: "対象=\(targets.count) 開始=\(index)"
-                + " 成功=\(checkedCount) 失敗=\(checkFailedCount)"
+                + " 成功=\(checkedCount)"
+                + " 判定待ち=\(checkQueuedCount)"
+                + " 失敗=\(checkFailedCount)"
                 + " 未開始=\(targets.count - index)")
         // Prefetch only after every update check has settled, in
         // registered (list) order, within the same time budget.
@@ -315,8 +372,15 @@ enum BackgroundSiteChecker {
         PageDiagnostic.record(
             "一括終了 種別=裏全更新 機会=裏処理 対象=\(targets.count)"
                 + " 先取り対象=\(prefetchItems.count)")
+        if checkQueuedCount > 0 {
+            diagnostic.stage(
+                "抽出判定", result: "判定待ち",
+                reason: "抽出キューで判定継続",
+                counts: "判定待ち=\(checkQueuedCount)")
+        }
         diagnostic.finish(
             counts: "対象=\(targets.count) 成功=\(checkedCount)"
+                + " 判定待ち=\(checkQueuedCount)"
                 + " 失敗=\(checkFailedCount)"
                 + " 先取り対象=\(prefetchItems.count)",
             deadline: deadline)
@@ -326,38 +390,65 @@ enum BackgroundSiteChecker {
         )
     }
 
+    /// One background check's ending: confirmed
+    /// (取得 / キャッシュ decided), queued
+    /// (fetched; extraction and judgement
+    /// continue in their queue), or failed.
+    private enum CheckOutcome {
+        case confirmed, queued, failed
+    }
+
     private static func checkOne(
         _ item: LinkItem, deadline: Date
-    ) async -> Bool? {
-        guard SiteCheckMarkStore.claim(item.id) else { return nil }
-        defer { SiteCheckMarkStore.release(item.id) }
-        guard let url = item.url else { return nil }
+    ) async -> CheckOutcome {
+        guard let markToken =
+            SiteCheckMarkStore.claimToken(item.id)
+        else { return .failed }
+        defer {
+            SiteCheckMarkStore.release(
+                item.id, token: markToken)
+        }
+        guard let url = item.url else { return .failed }
         guard let cap = UpdateDeadline.timeout(
             configured: perSiteTimeout,
-            deadline: deadline), cap > 1 else { return nil }
+            deadline: deadline), cap > 1 else { return .failed }
 
-        let outcome: Bool? = await withTaskGroup(of: Bool?.self) { group in
+        let outcome: CheckOutcome = await withTaskGroup(
+            of: CheckOutcome.self
+        ) { group in
             group.addTask {
-                await performCheck(item: item, url: url, deadline: deadline)
+                await performCheck(
+                    item: item, url: url,
+                    deadline: deadline,
+                    onSiteAccessFinished: {
+                        SiteCheckMarkStore.release(
+                            item.id, token: markToken)
+                    })
             }
             group.addTask {
                 try? await Task.sleep(for: .seconds(cap))
-                return nil
+                return .failed
             }
-            let first = await group.next() ?? nil
+            let first = await group.next() ?? .failed
             group.cancelAll()
             return first
         }
-        // nil means the cap hit or the network failed; remember the
-        // failure time so the next run moves on to other sites.
-        if outcome == nil {
+        // Failure means the cap hit or the network
+        // failed; remember the failure time so the
+        // next run moves on to other sites. A queued
+        // judgement is neither: its result is not
+        // decided yet.
+        if outcome == .failed {
             recordFailure(item.id)
         }
         return outcome
     }
 
-    /// Returns true when the update check confirmed
-    /// the site, nil when it failed. Only
+    /// Returns confirmed when the update check
+    /// decided 取得 / キャッシュ, queued when the
+    /// page was fetched and its judgement
+    /// continues in the extraction queue, and
+    /// failed otherwise. Only
     /// check-result fields are written, and the
     /// latest stored items are re-read right before
     /// saving so foreground state (opened / read
@@ -368,8 +459,9 @@ enum BackgroundSiteChecker {
     /// on a failure; the broken-link mark follows
     /// the response either way.
     private static func performCheck(
-        item: LinkItem, url: URL, deadline: Date
-    ) async -> Bool? {
+        item: LinkItem, url: URL, deadline: Date,
+        onSiteAccessFinished: (() -> Void)? = nil
+    ) async -> CheckOutcome {
         let isNovel = await MainActor.run { NovelStore.shared.isNovel(item) }
         if isNovel {
             // The one unified novel check, the same
@@ -381,30 +473,38 @@ enum BackgroundSiteChecker {
             let outcome = await NovelStore.shared
                 .checkForUpdate(
                     item, mode: .batch,
-                    deadline: deadline)
+                    deadline: deadline,
+                    onSiteAccessFinished:
+                        onSiteAccessFinished)
             switch outcome.kind {
             case .fresh, .cache:
                 applyResult(
                     itemID: item.id, checkedAt: Date(),
                     broken: false)
                 clearFailure(item.id)
-                return true
+                return .confirmed
+            case .queued:
+                // The queue completion stamps the
+                // last-checked date when the
+                // judgement decides; nothing is
+                // recorded as confirmed here.
+                return .queued
             case .skipped:
                 // A background update never
                 // skips; nothing to record.
-                return nil
+                return .failed
             case .failed:
                 if let broken = outcome.isLinkBroken {
                     applyResult(
                         itemID: item.id, checkedAt: nil,
                         broken: broken)
                 }
-                return nil
+                return .failed
             }
         }
         guard let headTimeout = UpdateDeadline.timeout(
             configured: perSiteTimeout,
-            deadline: deadline) else { return nil }
+            deadline: deadline) else { return .failed }
         var request = URLRequest(url: url, timeoutInterval: headTimeout)
         request.httpMethod = "HEAD"
         request.cachePolicy = .reloadIgnoringLocalCacheData
@@ -415,7 +515,7 @@ enum BackgroundSiteChecker {
             if http.statusCode == 405 || http.statusCode == 501 {
                 guard let getTimeout = UpdateDeadline.timeout(
                     configured: perSiteTimeout,
-                    deadline: deadline) else { return nil }
+                    deadline: deadline) else { return .failed }
                 var getRequest = URLRequest(url: url, timeoutInterval: getTimeout)
                 getRequest.httpMethod = "GET"
                 getRequest.cachePolicy = .reloadIgnoringLocalCacheData
@@ -425,7 +525,7 @@ enum BackgroundSiteChecker {
                 }
             }
         }
-        guard let statusCode else { return nil }
+        guard let statusCode else { return .failed }
         let broken = UpdateLinkBrokenJudgement
             .isBroken(statusCode: statusCode)
         guard !UpdateLinkBrokenJudgement
@@ -439,11 +539,11 @@ enum BackgroundSiteChecker {
                     itemID: item.id, checkedAt: nil,
                     broken: broken)
             }
-            return nil
+            return .failed
         }
         applyResult(itemID: item.id, checkedAt: Date(), broken: false)
         clearFailure(item.id)
-        return true
+        return .confirmed
     }
 
     private static func applyResult(
@@ -607,20 +707,16 @@ enum BackgroundBadgeTargets {
 
     /// Stored unified day selections, or selections derived
     /// from the weekday settings with their exact legacy
-    /// meaning. The screen treats a stored empty selection set
-    /// as "no target tags" (the user cleared them); background
-    /// runs and Shortcuts have always derived the legacy
-    /// targets in that case, so the difference stays explicit
-    /// here instead of being silently unified.
+    /// meaning. A stored empty selection set means "no target
+    /// tags" at every entrance; the legacy form is used only
+    /// when the new setting itself has never been stored.
     static func selections(
-        defaults: UserDefaults = .standard,
-        emptyStoredSelectionsMeanNone: Bool = false
+        defaults: UserDefaults = .standard
     ) -> [String: DaySelection] {
         if let stored = StoredJSON.loadStringEncoded(
             [String: DaySelection].self,
             raw: AppSettings.string(
-                .badgeDaySelectionsByTag, defaults: defaults)),
-           !stored.isEmpty || emptyStoredSelectionsMeanNone {
+                .badgeDaySelectionsByTag, defaults: defaults)) {
             return stored
         }
         return weekdaysByTag(defaults: defaults).mapValues {
@@ -674,17 +770,17 @@ enum BackgroundBadgeTargets {
 /// - A future-task widget action finds the existing
 ///   occurrence on the screen, while the background creates
 ///   it with `ensureOccurrence` when it is not there yet.
-/// - A Watch undo is applied in the background; the screen
-///   has always ignored it.
+/// - A Watch undo is applied at both entrances, judged
+///   by its operation day like every Watch action.
 /// - Face ID lock: the screen holds pending actions until
 ///   unlock, and a background process cannot know whether
 ///   the app is currently unlocked, so with the lock on the
 ///   background drains nothing and the actions wait for the
 ///   next unlock, as before.
-/// - Site actions apply only when the operation time belongs
-///   to today's logical day (judged once, from the operation
-///   time and the current day-boundary setting); a previous
-///   day's site done still earns its point on the screen.
+/// - Site actions are judged once by operation day (from
+///   the operation time and the current day-boundary
+///   setting); a previous day's action settles against
+///   that day and never overwrites today's state.
 @MainActor
 enum PendingActionApplier {
     enum Mode {
@@ -781,7 +877,16 @@ enum PendingActionApplier {
         mode: Mode
     ) -> Bool {
         guard !actions.isEmpty else { return false }
+        let boundary = DayBoundary(
+            minutes: taskStore.dayBoundaryMinutes)
+        let logicalToday = boundary.logicalDate(for: Date())
+        var pastDays: Set<Date> = []
         for action in actions.sorted(by: { $0.createdAt < $1.createdAt }) {
+            let actionDay = boundary.logicalDate(
+                for: action.createdAt)
+            if actionDay < logicalToday {
+                pastDays.insert(actionDay)
+            }
             if action.entryID == "pomodoro" {
                 // The iPhone state is the source of truth. A queued
                 // Watch tap based on an older state must not override
@@ -796,36 +901,134 @@ enum PendingActionApplier {
             } else if action.entryID.hasPrefix("site-"),
                let id = UUID(uuidString: String(action.entryID.dropFirst(5))),
                let item = linkStore.items.first(where: { $0.id == id }) {
-                if action.action == "start" {
-                    linkStore.startToday(item, at: action.createdAt)
-                } else if action.action == "done" {
-                    linkStore.setDoneToday(item, true, at: action.createdAt)
-                    // Settled at apply time, whatever day the
-                    // tap belonged to; the ledger key carries
-                    // that logical day.
-                    let points = RewardPointsStore()
-                    if action.createdAt >= points.activatedAt {
-                        let day = DayBoundary(
-                            minutes: taskStore.dayBoundaryMinutes)
-                            .logicalDate(for: action.createdAt)
-                        points.award(
-                            key: "\(DayRecordRefresher.dayKey(forLogicalDay: day))|site-\(id.uuidString)|done",
-                            points: 1)
-                    }
-                } else if action.action == "skip" {
-                    linkStore.setSkippedToday(item, true, at: action.createdAt)
-                }
+                applyWatchSiteAction(
+                    action, item: item, actionDay: actionDay,
+                    logicalToday: logicalToday,
+                    boundary: boundary, linkStore: linkStore)
             } else if action.entryID.hasPrefix("task-"),
                       let id = UUID(uuidString: String(action.entryID.dropFirst(5))) {
+                let hooks = backgroundPointHooks(
+                    taskStore: taskStore)
                 applyTaskAction(
                     occurrenceID: id, action: action.action,
                     at: action.createdAt, restoreStartedAt: nil,
-                    awardable: false, hooks: PointHooks(),
-                    allowsUndo: mode == .background,
+                    awardable: action.action == "done"
+                        && action.createdAt
+                            >= RewardPointsStore().activatedAt
+                        && actionDay <= logicalToday,
+                    hooks: hooks,
+                    allowsUndo: true,
                     taskStore: taskStore)
             }
         }
+        // Settle each past day the actions belonged to, at
+        // every entrance (screen and background alike), so
+        // the day record matches the operation day.
+        for day in pastDays.sorted() {
+            BackgroundDayRecordSaver.save(
+                day: day, linkStore: linkStore,
+                taskStore: taskStore)
+        }
         return true
+    }
+
+    /// One Watch site action, judged by its operation day.
+    /// Today's action changes the current state as before.
+    /// A past day's action never overwrites a later state:
+    /// done settles into done history and the point ledger
+    /// for that day, skip settles into the day record, and
+    /// undo removes that day's settlement. When no later
+    /// state exists, the action records at its own time,
+    /// which belongs to the past day and does not show as
+    /// today's state.
+    private static func applyWatchSiteAction(
+        _ action: WatchAction, item: LinkItem,
+        actionDay: Date, logicalToday: Date,
+        boundary: DayBoundary, linkStore: LinkStore
+    ) {
+        let points = RewardPointsStore()
+        let pointKey = "\(DayRecordRefresher.dayKey(forLogicalDay: actionDay))|site-\(item.id.uuidString)|done"
+        let stateDates = [item.doneAt, item.skippedAt,
+                          item.startedAt].compactMap { $0 }
+        let hasLaterDayState = stateDates.contains {
+            boundary.logicalDate(for: $0) > actionDay
+        }
+        let hasLaterSameDayState = stateDates.contains {
+            $0 > action.createdAt
+                && boundary.logicalDate(for: $0) == actionDay
+        }
+        switch action.action {
+        case "start":
+            guard !hasLaterDayState, !hasLaterSameDayState
+            else { return }
+            linkStore.startToday(item, at: action.createdAt)
+        case "pause":
+            guard actionDay == logicalToday else { return }
+            _ = linkStore.pauseToday(item, at: action.createdAt)
+        case "done":
+            if hasLaterSameDayState { return }
+            if hasLaterDayState {
+                DoneHistoryStore.record(
+                    kind: .site, sourceID: item.id,
+                    name: item.title, at: action.createdAt)
+            } else {
+                linkStore.setDoneToday(
+                    item, true, at: action.createdAt)
+            }
+            if action.createdAt >= points.activatedAt,
+               actionDay <= logicalToday {
+                points.award(key: pointKey, points: 1)
+            }
+        case "skip":
+            if hasLaterSameDayState { return }
+            if hasLaterDayState {
+                var settled = UserDefaults.standard.dictionary(
+                    forKey: BackgroundDayRecordSaver
+                        .settledSiteSkipsKey)
+                    as? [String: String] ?? [:]
+                settled[action.id.uuidString] =
+                    "\(DayRecordRefresher.dayKey(forLogicalDay: actionDay))|\(item.id.uuidString)"
+                UserDefaults.standard.set(
+                    settled,
+                    forKey: BackgroundDayRecordSaver
+                        .settledSiteSkipsKey)
+                DoneHistoryStore.remove(
+                    kind: .site, sourceID: item.id,
+                    logicalDay: actionDay)
+            } else {
+                linkStore.setSkippedToday(
+                    item, true, at: action.createdAt)
+            }
+        case "undoDone":
+            if let doneAt = item.doneAt,
+               boundary.logicalDate(for: doneAt) == actionDay {
+                linkStore.setDoneToday(
+                    item, false, at: action.createdAt)
+            } else {
+                DoneHistoryStore.remove(
+                    kind: .site, sourceID: item.id,
+                    logicalDay: actionDay)
+            }
+            points.revoke(key: pointKey, points: 1)
+        case "undoSkip":
+            if let skippedAt = item.skippedAt,
+               boundary.logicalDate(for: skippedAt) == actionDay {
+                linkStore.setSkippedToday(item, false)
+            }
+            var settled = UserDefaults.standard.dictionary(
+                forKey: BackgroundDayRecordSaver
+                    .settledSiteSkipsKey)
+                as? [String: String] ?? [:]
+            let settledValue =
+                "\(DayRecordRefresher.dayKey(forLogicalDay: actionDay))|\(item.id.uuidString)"
+            settled = settled.filter { $0.value != settledValue }
+            UserDefaults.standard.set(
+                settled,
+                forKey: BackgroundDayRecordSaver
+                    .settledSiteSkipsKey)
+        default:
+            break
+        }
     }
 
     @discardableResult
@@ -968,8 +1171,9 @@ enum PendingActionApplier {
                 }
             }
         case "undoDone", "undoSkip":
-            if allowsUndo {
-                taskStore.reopen(occurrenceID: occurrenceID)
+            if allowsUndo,
+               taskStore.reopen(
+                occurrenceID: occurrenceID, at: date) {
                 if let restoreStartedAt {
                     taskStore.start(occurrenceID: occurrenceID, at: restoreStartedAt)
                 }
@@ -995,12 +1199,27 @@ enum PendingActionApplier {
 /// left to the foreground / backup refresh as before.
 @MainActor
 enum BackgroundDayRecordSaver {
+    /// Late Watch site skips settled against a past day
+    /// while today's site state already moved on. The site
+    /// itself holds only one state, so the settled skip is
+    /// kept here (action ID -> "dayKey|siteID") for the day
+    /// record recomputation below.
+    static let settledSiteSkipsKey =
+        "pocketLink.watchSettledSiteSkips.v1"
+
     static func saveYesterday(linkStore: LinkStore, taskStore: TaskStore) {
         let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
         let logicalToday = boundary.logicalDate(for: Date())
-        let calendar = Calendar.current
-        guard let yesterday = calendar.date(byAdding: .day, value: -1,
-                                            to: logicalToday) else { return }
+        guard let yesterday = Calendar.current.date(
+            byAdding: .day, value: -1, to: logicalToday)
+        else { return }
+        save(day: yesterday, linkStore: linkStore,
+             taskStore: taskStore)
+    }
+
+    static func save(day yesterday: Date,
+                     linkStore: LinkStore, taskStore: TaskStore) {
+        let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
         var records = CoreDatabase.loadDayRecords()
         let key = DayRecordRefresher.dayKey(forLogicalDay: yesterday)
         let badgeTags = BackgroundBadgeTargets.tags(on: yesterday)
@@ -1044,25 +1263,51 @@ enum BackgroundDayRecordSaver {
             guard belongs else { return false }
             return badgeTags.includes(tag: effective.tag)
         }
+        // A late Watch completion settled against this day
+        // lives in done history even when today's site state
+        // has moved on; count it once, by site.
+        let historySiteIDs = Set(DoneHistoryStore.load()
+            .filter {
+                $0.kind == .site
+                    && Calendar.current.isDate(
+                        $0.logicalDay, inSameDayAs: yesterday)
+            }
+            .map(\.sourceID))
+        func doneOnDay(_ item: LinkItem) -> Bool {
+            wasOn(item.doneAt) || historySiteIDs.contains(item.id)
+        }
+        let settledSkips = UserDefaults.standard.dictionary(
+            forKey: settledSiteSkipsKey) as? [String: String] ?? [:]
+        let settledSkipSiteIDs = Set(settledSkips.values.compactMap {
+            value -> UUID? in
+            let parts = value.split(separator: "|")
+            guard parts.count == 2, String(parts[0]) == key
+            else { return nil }
+            return UUID(uuidString: String(parts[1]))
+        })
+        func skippedOnDay(_ item: LinkItem) -> Bool {
+            wasOn(item.skippedAt)
+                || settledSkipSiteIDs.contains(item.id)
+        }
         let existing = records[key]
         let record = DayRecord(
-            doneCount: targets.filter { wasOn($0.doneAt) }.count
+            doneCount: targets.filter(doneOnDay).count
                 + taskOccurrences.filter {
                     $0.status == .completed
                         && $0.pausedCompletion != true
                 }.count,
             targetCount: targets.count + taskOccurrences.count,
-            hasSkipped: targets.contains { wasOn($0.skippedAt) }
+            hasSkipped: targets.contains(where: skippedOnDay)
                 || taskOccurrences.contains {
                     $0.status == .skipped || wasOn($0.skippedAt)
                 },
             memo: existing?.memo,
-            bonusCount: optionalTargets.filter { wasOn($0.doneAt) }.count,
+            bonusCount: optionalTargets.filter(doneOnDay).count,
             dailyPhotoFileName: existing?.dailyPhotoFileName,
             expiredCount: taskOccurrences.filter {
                 $0.status == .expired
             }.count,
-            skippedCount: targets.filter { wasOn($0.skippedAt) }.count
+            skippedCount: targets.filter(skippedOnDay).count
                 + taskOccurrences.filter {
                     $0.status == .skipped
                         || ($0.status == .pending
@@ -2545,7 +2790,19 @@ final class BackupSettingsStore: ObservableObject {
                         .backupEntries(
                             sites: linkData.items
                                 + linkData
-                                    .deletionPendingItems))
+                                    .deletionPendingItems),
+                    novelExtractionJobs:
+                        NovelExtractionQueueStore
+                            .backupJobs(
+                                sites: linkData.items
+                                    + linkData
+                                        .deletionPendingItems),
+                    novelExtractionFailures:
+                        NovelExtractionQueueStore
+                            .backupFailures(
+                                sites: linkData.items
+                                    + linkData
+                                        .deletionPendingItems))
             defer { try? FileManager.default.removeItem(at: zipURL) }
             diagnostic.stage("ZIP作成")
             diagnostic.stage("書き込みと世代整理", result: "開始")
@@ -2915,10 +3172,35 @@ enum CombinedBackupBuilder {
         // 保存待ち existed. The catalogue carries it
         // whether or not saved-page bodies are included.
         pendingSavedPages:
-            [SavedPageBackupManifest.PendingSavedPage]? = nil
+            [SavedPageBackupManifest.PendingSavedPage]? = nil,
+        novelExtractionJobs:
+            [SavedPageBackupManifest
+                .NovelExtractionJob]? = nil,
+        novelExtractionFailures:
+            [SavedPageBackupManifest
+                .NovelExtractionFailure]? = nil
     ) async throws -> URL {
         guard !StartupGuard.blocksDerivedRebuild else {
             throw BackupSettingsStore.BackupError.dataUnavailable
+        }
+        // A backup that silently drops unreadable data
+        // would, restored in replace mode, delete it
+        // for good. Stop instead: unreadable database
+        // rows, the 過ごし方 list, and the notification
+        // rules / time signals are user-made data.
+        // Nil means the database itself could not be
+        // judged; that is not a readable zero either.
+        guard CoreDatabase.unreadableDataRowCount() == 0
+        else {
+            throw BackupSettingsStore.BackupError
+                .dataUnavailable
+        }
+        guard !DayStyleStore.hasUnreadableStoredValue(),
+              !RemainingNotificationSettings
+                .hasUnreadableStoredValue
+        else {
+            throw BackupSettingsStore.BackupError
+                .dataUnavailable
         }
         let combined = await makeCombinedBackup(
             linkStore: linkStore, taskStore: taskStore,
@@ -2953,7 +3235,10 @@ enum CombinedBackupBuilder {
                 forInfoDictionaryKey: "CFBundleVersion") as? String,
             includesSavedPages: includeSavedPages,
             pages: pageFiles.map(\.page),
-            pendingSavedPages: pendingSavedPages)
+            pendingSavedPages: pendingSavedPages,
+            novelExtractionJobs: novelExtractionJobs,
+            novelExtractionFailures:
+                novelExtractionFailures)
         let destination = FileManager.default.temporaryDirectory
             .appendingPathComponent(
                 "mainichi-chotto-backup-\(UUID().uuidString).zip")
@@ -3451,7 +3736,9 @@ enum BackupCookieStore {
                 path: cookie.path,
                 expiresAt: cookie.expiresDate,
                 isSecure: cookie.isSecure,
-                isHTTPOnly: cookie.isHTTPOnly)
+                isHTTPOnly: cookie.isHTTPOnly,
+                sameSite: cookie.properties?[
+                    .sameSitePolicy] as? String)
         }
     }
 
@@ -3470,14 +3757,28 @@ enum BackupCookieStore {
         var restoredCount: Int = 0
         var notRestoredCount: Int = 0
         var skippedExistingCount: Int = 0
+        /// Restored cookies whose recorded attributes
+        /// (HttpOnly, SameSite, Secure) did not come back
+        /// as written. Counted per cookie, never by name
+        /// or value.
+        var attributeDroppedCount: Int = 0
 
         /// One line for the restore completion message,
         /// or nil when everything that was to be restored
-        /// was restored.
+        /// was restored with its attributes.
         var noticeText: String? {
-            guard notRestoredCount > 0 else { return nil }
-            return "Cookieは\(restoredCount)件戻し、"
-                + "\(notRestoredCount)件は戻せませんでした。"
+            guard notRestoredCount > 0
+                    || attributeDroppedCount > 0 else {
+                return nil
+            }
+            var text = "Cookieは\(restoredCount)件戻し"
+            if notRestoredCount > 0 {
+                text += "、\(notRestoredCount)件は戻せませんでした"
+            }
+            if attributeDroppedCount > 0 {
+                text += "（うち\(attributeDroppedCount)件は属性が戻りませんでした）"
+            }
+            return text + "。"
         }
     }
 
@@ -3542,7 +3843,7 @@ enum BackupCookieStore {
         deduped.reverse()
 
         var result = ImportResult()
-        var attempted: [(key: String, value: String)] = []
+        var attempted: [(key: String, backup: BackupCookie)] = []
         for backup in deduped {
             let backupKey = key(
                 name: backup.name, domain: backup.domain,
@@ -3568,6 +3869,9 @@ enum BackupCookieStore {
             if backup.isSecure {
                 properties[.secure] = "TRUE"
             }
+            if let sameSite = backup.sameSite {
+                properties[.sameSitePolicy] = sameSite
+            }
             guard let cookie = HTTPCookie(properties: properties)
             else {
                 result.notRestoredCount += 1
@@ -3576,7 +3880,7 @@ enum BackupCookieStore {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 store.setCookie(cookie) { continuation.resume() }
             }
-            attempted.append((backupKey, backup.value))
+            attempted.append((backupKey, backup))
         }
         // `setCookie` reports no error, so what was
         // actually restored is read back from the store:
@@ -3585,16 +3889,31 @@ enum BackupCookieStore {
         // not restored, whatever the reason was.
         if !attempted.isEmpty {
             let held = await allCookies()
-            let heldKeys = Set(held.map {
-                key(name: $0.name, domain: $0.domain,
-                    path: $0.path) + "\u{1}" + $0.value
-            })
+            let heldByKey = Dictionary(
+                held.map {
+                    (key(name: $0.name, domain: $0.domain,
+                         path: $0.path) + "\u{1}" + $0.value, $0)
+                },
+                uniquingKeysWith: { first, _ in first })
             for attempt in attempted {
-                if heldKeys.contains(
-                    attempt.key + "\u{1}" + attempt.value) {
-                    result.restoredCount += 1
-                } else {
+                guard let restored = heldByKey[
+                    attempt.key + "\u{1}" + attempt.backup.value]
+                else {
                     result.notRestoredCount += 1
+                    continue
+                }
+                result.restoredCount += 1
+                let sameSiteDropped =
+                    attempt.backup.sameSite != nil
+                    && (restored.properties?[
+                        .sameSitePolicy] as? String)
+                        != attempt.backup.sameSite
+                if (attempt.backup.isHTTPOnly
+                        && !restored.isHTTPOnly)
+                    || (attempt.backup.isSecure
+                        && !restored.isSecure)
+                    || sameSiteDropped {
+                    result.attributeDroppedCount += 1
                 }
             }
         }
@@ -3939,7 +4258,7 @@ struct BackupSettingsSection: View {
                         .tag(Int(choice.value) ?? 7)
                 }
             }
-            SettingsExplanationView("ポイント記録の保持：精算済みだけ、期限を過ぎたら消します。操作した日からこの日数を過ぎた分を、日替わり処理で消します。未精算のウィジェット／Watch操作は消しません。お掃除確認からまとめて消すこともできます。")
+            SettingsExplanationView("ポイント記録の保持：精算済みだけ、期限を過ぎたら消します。精算した日からこの日数を過ぎた分を、日替わり処理で消します。未精算のウィジェット／Watch操作は消しません。お掃除確認からまとめて消すこともできます。")
         }
     }
 }

@@ -309,32 +309,24 @@ final class RewardPointsStore: ObservableObject {
         save()
     }
 
-    /// Re-reads the centre fields from the database and merges
-    /// them in. Several store instances can exist (the screen,
-    /// a background action, a Live Activity button); without
-    /// this, a stale instance could pay an award key another
-    /// instance already paid, or write its old balance back over
-    /// a newer one. Unlocks and award keys only ever grow here;
-    /// the balance and the start moment follow the database,
-    /// so a stale instance cannot move the start either. (An
-    /// intentional change goes through `importState`, which
-    /// persists directly without refreshing first.)
+    /// Re-reads the centre fields from the database. Several
+    /// store instances can exist (the screen, a background
+    /// action, a Live Activity button); the database is the
+    /// authority, so a stale instance adopts it wholesale
+    /// instead of unioning its old ledger back in. Unioning
+    /// revived keys another instance had revoked or pruned,
+    /// which then revoked a second time. (An intentional
+    /// change goes through `importState`, which persists
+    /// directly without refreshing first.)
     private func refreshCentreState() {
         guard let stored = CoreDatabase.loadPoints() else { return }
         balance = stored.balance
         activatedAt = stored.activatedAt
-        unlockedIDs.formUnion(stored.unlockedIDs)
-        awardedKeys.formUnion(stored.awardedKeys)
-        for (key, date) in stored.awardedAtByKey ?? [:]
-        where awardedAtByKey[key] == nil {
-            awardedAtByKey[key] = date
-        }
-        for (key, points) in stored.awardedPointsByKey ?? [:]
-        where awardedPointsByKey[key] == nil {
-            awardedPointsByKey[key] = points
-        }
-        unlockPriceVersion = max(
-            unlockPriceVersion, stored.unlockPriceVersion ?? 0)
+        unlockedIDs = Set(stored.unlockedIDs)
+        awardedKeys = Set(stored.awardedKeys)
+        awardedAtByKey = stored.awardedAtByKey ?? [:]
+        awardedPointsByKey = stored.awardedPointsByKey ?? [:]
+        unlockPriceVersion = stored.unlockPriceVersion ?? 0
     }
 
     /// Balance / unlocks / award ledger go to the database (the
@@ -401,7 +393,10 @@ final class RewardPointsStore: ObservableObject {
         if changed { persist() }
     }
 
-    func hasAwarded(key: String) -> Bool { awardedKeys.contains(key) }
+    func hasAwarded(key: String) -> Bool {
+        refreshCentreState()
+        return awardedKeys.contains(key)
+    }
 
     /// Batch form of `revoke`, mirroring `awardAll`: the
     /// centre state is re-read once (not once per candidate),
@@ -449,6 +444,7 @@ final class RewardPointsStore: ObservableObject {
     /// actions are not in this ledger yet, so they can never
     /// be pruned before they are applied and settled.
     var prunableAwardKeys: [String] {
+        refreshCentreState()
         let days = AppSettings.int(.pointsRecordRetentionDays)
         guard days > 0 else { return [] }
         let cutoff = Calendar.current.date(
@@ -492,7 +488,10 @@ final class RewardPointsStore: ObservableObject {
         return keys.count
     }
 
-    var settledAwardCount: Int { awardedKeys.count }
+    var settledAwardCount: Int {
+        refreshCentreState()
+        return awardedKeys.count
+    }
 
     // MARK: Unlocking
 
@@ -637,7 +636,11 @@ extension Color {
     /// like a whitish haze).
     init(hex: String, brightness: Double) {
         var value: UInt64 = 0
-        Scanner(string: hex).scanHexInt64(&value)
+        // Novel background hex values carry a
+        // leading "#"; theme hex values do not.
+        let digits = hex.hasPrefix("#")
+            ? String(hex.dropFirst()) : hex
+        Scanner(string: digits).scanHexInt64(&value)
         self.init(
             red: Double((value >> 16) & 0xFF) / 255 * brightness,
             green: Double((value >> 8) & 0xFF) / 255 * brightness,

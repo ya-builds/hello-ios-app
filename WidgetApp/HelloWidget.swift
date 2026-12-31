@@ -3221,6 +3221,11 @@ struct PomodoroLiveActivity: Widget {
                 pieces.minimal
             }
             .keylineTint(Color(hex: context.state.accentHex))
+            // The island needs its own destination: the lock
+            // screen widgetURL above does not carry over, and
+            // without this a tap only brings the app forward
+            // to whatever screen was last shown.
+            .widgetURL(URL(string: "mainichi-chotto://pomodoro"))
         }
     }
 }
@@ -3270,6 +3275,11 @@ struct StartedEntryLiveActivity: Widget {
                 pieces.minimal
             }
             .keylineTint(Color(hex: context.state.accentHex))
+            // Same destination as the lock screen above; the
+            // island does not inherit it.
+            .widgetURL(taskDestinationURL(
+                entryID: context.state.selectedEntryID
+                    ?? context.attributes.entryID))
         }
     }
 }
@@ -3311,6 +3321,11 @@ struct RemainingLiveActivity: Widget {
                 pieces.minimal
             }
             .keylineTint(Color(hex: context.state.accentHex))
+            // Same destination as the lock screen above; the
+            // island does not inherit it.
+            .widgetURL(context.state.displayTasks.first
+                .flatMap { taskDestinationURL(entryID: $0.id) }
+                ?? URL(string: "mainichi-chotto://tag/%E3%81%99%E3%81%B9%E3%81%A6"))
         }
     }
 }

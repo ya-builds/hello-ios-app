@@ -6,6 +6,7 @@ struct RemainingEntry: TimelineEntry {
     var date: Date
     var count: Int
     var hasSnapshot: Bool
+    var isAppGroupAvailable: Bool = true
 }
 
 struct RemainingProvider: TimelineProvider {
@@ -28,7 +29,8 @@ struct RemainingProvider: TimelineProvider {
         let snapshot = WatchSharedStore.loadSnapshot()
         return RemainingEntry(date: Date(),
                               count: WatchSharedStore.remainingCount(snapshot: snapshot),
-                              hasSnapshot: snapshot != nil)
+                              hasSnapshot: snapshot != nil,
+                              isAppGroupAvailable: WatchSharedStore.isAppGroupAvailable)
     }
 }
 
@@ -37,6 +39,10 @@ struct RemainingComplicationView: View {
     var entry: RemainingEntry
 
     var body: some View {
+        if !entry.isAppGroupAvailable {
+            Label("共有不可", systemImage: "exclamationmark.triangle")
+                .surfaceTitleClipped()
+        } else {
         switch family {
         case .accessoryInline:
             Label(entry.hasSnapshot ? "残り\(entry.count)件" : "毎日ちょっとずつ",
@@ -74,6 +80,7 @@ struct RemainingComplicationView: View {
                 }
             }
         }
+        }
     }
 }
 
@@ -93,6 +100,7 @@ struct HelloWatchWidget: Widget {
 struct PomodoroEntry: TimelineEntry {
     var date: Date
     var pomodoro: WatchPomodoroSnapshot?
+    var isAppGroupAvailable: Bool = true
 }
 
 struct PomodoroProvider: TimelineProvider {
@@ -107,7 +115,9 @@ struct PomodoroProvider: TimelineProvider {
     func getTimeline(in context: Context, completion: @escaping (Timeline<PomodoroEntry>) -> Void) {
         let now = Date()
         let pomodoro = WatchSharedStore.loadSnapshot()?.pomodoro
-        var entries = [PomodoroEntry(date: now, pomodoro: pomodoro)]
+        var entries = [PomodoroEntry(
+            date: now, pomodoro: pomodoro,
+            isAppGroupAvailable: WatchSharedStore.isAppGroupAvailable)]
         // An entry at each phase end, following auto-start
         // into the next phases with the settings the iPhone
         // sent, the same pre-built switching as the iPhone
@@ -122,7 +132,8 @@ struct PomodoroProvider: TimelineProvider {
                       let endsAt = cursor.endsAt,
                       endsAt > cursorDate else { break }
                 entries.append(PomodoroEntry(
-                    date: endsAt, pomodoro: pomodoro))
+                    date: endsAt, pomodoro: pomodoro,
+                    isAppGroupAvailable: WatchSharedStore.isAppGroupAvailable))
                 cursor = pomodoro.state.effective(
                     at: endsAt, settings: pomodoro.settings)
                 cursorDate = endsAt
@@ -148,8 +159,10 @@ struct PomodoroProvider: TimelineProvider {
     }
 
     private func currentEntry() -> PomodoroEntry {
-        PomodoroEntry(date: Date(),
-                      pomodoro: WatchSharedStore.loadSnapshot()?.pomodoro)
+        PomodoroEntry(
+            date: Date(),
+            pomodoro: WatchSharedStore.loadSnapshot()?.pomodoro,
+            isAppGroupAvailable: WatchSharedStore.isAppGroupAvailable)
     }
 }
 
@@ -191,6 +204,10 @@ struct PomodoroComplicationView: View {
     }
 
     var body: some View {
+        if !entry.isAppGroupAvailable {
+            Label("共有不可", systemImage: "exclamationmark.triangle")
+                .surfaceTitleClipped()
+        } else {
         switch family {
         case .accessoryInline:
             SurfaceTitlePriorityRow(spacing: 4) {
@@ -242,6 +259,7 @@ struct PomodoroComplicationView: View {
                 }
             }
         }
+        }
     }
 }
 
@@ -278,7 +296,8 @@ struct TaskProvider: TimelineProvider {
         let snapshot = WatchSharedStore.loadSnapshot()
         return RemainingEntry(date: Date(),
                               count: WatchSharedStore.taskRemainingCount(snapshot: snapshot),
-                              hasSnapshot: snapshot != nil)
+                              hasSnapshot: snapshot != nil,
+                              isAppGroupAvailable: WatchSharedStore.isAppGroupAvailable)
     }
 }
 
@@ -287,6 +306,10 @@ struct TaskComplicationView: View {
     var entry: RemainingEntry
 
     var body: some View {
+        if !entry.isAppGroupAvailable {
+            Label("共有不可", systemImage: "exclamationmark.triangle")
+                .surfaceTitleClipped()
+        } else {
         switch family {
         case .accessoryInline:
             Label(entry.hasSnapshot ? "タスク残り\(entry.count)件" : "タスク",
@@ -324,6 +347,7 @@ struct TaskComplicationView: View {
                 }
             }
         }
+        }
     }
 }
 
@@ -345,6 +369,7 @@ struct HealthStepsEntry: TimelineEntry {
     var health: HealthStepsDisplaySnapshot?
     var dayBoundaryMinutes: Int
     var hasSnapshot: Bool
+    var isAppGroupAvailable: Bool = true
 
     var isCurrent: Bool {
         health?.isCurrent(at: date, dayBoundaryMinutes: dayBoundaryMinutes) ?? false
@@ -377,7 +402,8 @@ struct HealthStepsProvider: TimelineProvider {
         return HealthStepsEntry(date: date,
                                 health: snapshot?.healthSteps,
                                 dayBoundaryMinutes: snapshot?.dayBoundaryMinutes ?? 0,
-                                hasSnapshot: snapshot != nil)
+                                hasSnapshot: snapshot != nil,
+                                isAppGroupAvailable: WatchSharedStore.isAppGroupAvailable)
     }
 }
 
@@ -388,6 +414,7 @@ struct HealthStepsComplicationView: View {
     private var title: String { entry.health?.periodTitle ?? "今日の歩数" }
 
     private var mainText: String {
+        guard entry.isAppGroupAvailable else { return "共有不可" }
         guard entry.hasSnapshot else { return "iPhoneで開いてください" }
         guard let health = entry.health, health.enabled else { return "連携オフ" }
         guard entry.isCurrent else { return "アプリを開いて更新" }
@@ -396,6 +423,9 @@ struct HealthStepsComplicationView: View {
     }
 
     private var detailText: String {
+        guard entry.isAppGroupAvailable else {
+            return "共有エリアが使えません"
+        }
         guard let health = entry.health, health.enabled else {
             return "ヘルスケア連携はオフです"
         }
@@ -490,6 +520,7 @@ struct DailyNoteEntry: TimelineEntry {
     var dayBoundaryMinutes: Int
     var hasSnapshot: Bool
     var hideTitles: Bool = false
+    var isAppGroupAvailable: Bool = true
 
     /// Today's note only; after rollover yesterday's copy is hidden.
     var currentNote: DailyNoteDisplaySnapshot? {
@@ -522,7 +553,8 @@ struct DailyNoteProvider: TimelineProvider {
                               note: snapshot?.dailyNote,
                               dayBoundaryMinutes: snapshot?.dayBoundaryMinutes ?? 0,
                               hasSnapshot: snapshot != nil,
-                              hideTitles: snapshot?.hideTitles ?? false)
+                              hideTitles: snapshot?.hideTitles ?? false,
+                              isAppGroupAvailable: WatchSharedStore.isAppGroupAvailable)
     }
 }
 
@@ -532,6 +564,7 @@ struct DailyNoteComplicationView: View {
 
     private var note: DailyNoteDisplaySnapshot? { entry.currentNote }
     private var mainText: String {
+        if !entry.isAppGroupAvailable { return "共有不可" }
         if entry.hideTitles {
             return (note?.isEmpty ?? true) ? "まだありません" : "今日の一言があります"
         }
@@ -540,7 +573,8 @@ struct DailyNoteComplicationView: View {
         return note.memo.isEmpty ? "今日の写真" : note.memo
     }
     private var photoImage: UIImage? {
-        guard !entry.hideTitles, let data = note?.photoData else { return nil }
+        guard entry.isAppGroupAvailable, !entry.hideTitles,
+              let data = note?.photoData else { return nil }
         return UIImage(data: data)
     }
 

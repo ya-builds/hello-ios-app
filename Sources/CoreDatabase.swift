@@ -2390,6 +2390,297 @@ enum CoreDatabase {
 }
 
 extension CoreDatabase {
+    /// Whether a stored payload row can be read back as
+    /// the value its row ID names. A row that fails this
+    /// (payload missing / not JSON for the type, or a
+    /// payload naming a different ID) is user data this
+    /// build cannot read: ordinary saves must neither
+    /// delete it for being absent from the caller's
+    /// list nor overwrite it with a same-ID value the
+    /// caller built without seeing it. Explicit
+    /// deletion entrances and a confirmed replace
+    /// restore (`writeSnapshot`, which clears the
+    /// tables first) are the only paths that remove
+    /// such a row.
+    private static func payloadRowIsReadable<T: Decodable>(
+        _ payload: CoreDatabaseValue?,
+        type: T.Type, rowID: String,
+        id: (T) -> UUID
+    ) -> Bool {
+        guard let data = payload?.data,
+              let decoded = try? CoreJSON.decode(
+                  type, from: data)
+        else { return false }
+        return id(decoded).uuidString == rowID
+    }
+
+    /// IDs of the rows in one payload table that
+    /// `payloadRowIsReadable` rejects, plus how many
+    /// such rows there are in total (a row whose ID
+    /// column is not text cannot be named in the set,
+    /// but still counts). Table names are fixed
+    /// internal constants, never caller input.
+    private static func unreadablePayloadRows<T: Decodable>(
+        table: String, type: T.Type,
+        id: (T) -> UUID,
+        in db: SQLiteConnection
+    ) throws -> (ids: Set<String>, count: Int) {
+        var ids: Set<String> = []
+        var count = 0
+        for row in try db.query(
+            "SELECT id,payload_json FROM \(table)") {
+            let rowID = row.first?.string
+            let readable = rowID.map {
+                payloadRowIsReadable(
+                    row.count > 1 ? row[1] : nil,
+                    type: type, rowID: $0, id: id)
+            } ?? false
+            if !readable {
+                count += 1
+                if let rowID { ids.insert(rowID) }
+            }
+        }
+        return (ids, count)
+    }
+
+    /// The same judgement for a table keyed by a text
+    /// key instead of an ID inside the payload
+    /// (`day_records`, `novel_progress`).
+    private static func unreadableKeyedPayloadRows<T: Decodable>(
+        table: String, keyColumn: String, type: T.Type,
+        in db: SQLiteConnection
+    ) throws -> (keys: Set<String>, count: Int) {
+        var keys: Set<String> = []
+        var count = 0
+        for row in try db.query(
+            "SELECT \(keyColumn),payload_json FROM \(table)") {
+            let key = row.first?.string
+            let readable = key != nil
+                && (row.count > 1 ? row[1].data : nil)
+                    .flatMap {
+                        try? CoreJSON.decode(type, from: $0)
+                    } != nil
+            if !readable {
+                count += 1
+                if let key { keys.insert(key) }
+            }
+        }
+        return (keys, count)
+    }
+
+    private static func tableExists(
+        _ table: String, in db: SQLiteConnection
+    ) throws -> Bool {
+        try !db.query(
+            "SELECT name FROM sqlite_master "
+                + "WHERE type = 'table' AND name = ?",
+            values: [.text(table)]).isEmpty
+    }
+
+    /// How many stored data rows this build cannot
+    /// read back, across the centre-data tables a
+    /// backup carries (settings values in `meta` are
+    /// not data and are not counted; the derived
+    /// episode-number cache is not counted either).
+    /// A backup snapshot must fail on a non-zero
+    /// count instead of silently exporting the
+    /// readable subset as if it were everything.
+    static func unreadableDataRowCount(
+        in db: SQLiteConnection
+    ) throws -> Int {
+        var total = 0
+        // Tags: the row itself is the record.
+        if try tableExists("tags", in: db) {
+            let includeInAll = try includeInAllExpression(in: db)
+            for row in try db.query(
+                "SELECT id,name,kind,color,display_order,"
+                    + "hidden_from_tag_bar,\(includeInAll),"
+                    + "deleted_at FROM tags")
+            where tagRecord(from: row) == nil {
+                total += 1
+            }
+        }
+        if try tableExists("sites", in: db) {
+            total += try unreadablePayloadRows(
+                table: "sites", type: LinkItem.self,
+                id: \.id, in: db).count
+        }
+        if try tableExists("site_tags", in: db) {
+            for row in try db.query(
+                "SELECT site_id,tag_id,sort_order "
+                    + "FROM site_tags") {
+                let readable = row.count == 3
+                    && row[0].string.flatMap(
+                        UUID.init(uuidString:)) != nil
+                    && row[1].string.flatMap(
+                        UUID.init(uuidString:)) != nil
+                    && row[2].int != nil
+                if !readable { total += 1 }
+            }
+        }
+        if try tableExists("task_definitions", in: db) {
+            total += try unreadablePayloadRows(
+                table: "task_definitions",
+                type: TaskDefinition.self,
+                id: \.id, in: db).count
+        }
+        if try tableExists(
+            "task_definition_versions", in: db) {
+            total += try unreadablePayloadRows(
+                table: "task_definition_versions",
+                type: TaskDefinitionVersion.self,
+                id: \.id, in: db).count
+        }
+        if try tableExists("task_occurrences", in: db) {
+            total += try unreadablePayloadRows(
+                table: "task_occurrences",
+                type: TaskOccurrence.self,
+                id: \.id, in: db).count
+        }
+        if try tableExists("task_templates", in: db) {
+            total += try unreadablePayloadRows(
+                table: "task_templates",
+                type: TaskTemplate.self,
+                id: \.id, in: db).count
+        }
+        if try tableExists("day_records", in: db) {
+            total += try unreadableKeyedPayloadRows(
+                table: "day_records", keyColumn: "day_key",
+                type: DayRecord.self, in: db).count
+        }
+        if try tableExists("done_history", in: db) {
+            total += try unreadablePayloadRows(
+                table: "done_history",
+                type: DoneHistoryEntry.self,
+                id: \.id, in: db).count
+        }
+        if try tableExists("novel_progress", in: db) {
+            for row in try db.query(
+                "SELECT site_id,url,payload_json "
+                    + "FROM novel_progress") {
+                let progress = (row.count > 2
+                    ? row[2].data : nil).flatMap {
+                        try? CoreJSON.decode(
+                            NovelProgress.self, from: $0)
+                    }
+                let readable = row.first?.string != nil
+                    && progress != nil
+                    && (row.count > 1 ? row[1].string : nil)
+                        == progress?.urlString
+                if !readable { total += 1 }
+            }
+        }
+        if try tableExists("novel_episodes", in: db) {
+            for row in try db.query(
+                "SELECT site_id,sort_order,url "
+                    + "FROM novel_episodes") {
+                let readable = row.count == 3
+                    && row[0].string != nil
+                    && row[1].int != nil
+                    && row[2].string != nil
+                if !readable { total += 1 }
+            }
+        }
+        if try tableExists("novel_episode_chains", in: db) {
+            for row in try db.query(
+                "SELECT site_id,chain_index,sort_order,url,"
+                    + "is_start,is_end "
+                    + "FROM novel_episode_chains") {
+                let readable = row.count == 6
+                    && row[0].string != nil
+                    && row[1].int != nil
+                    && row[2].int != nil
+                    && row[3].string != nil
+                    && row[4].int != nil
+                    && row[5].int != nil
+                if !readable { total += 1 }
+            }
+        }
+        if try tableExists("novel_contents_records", in: db) {
+            for row in try db.query(
+                "SELECT site_id,normalized_url,url "
+                    + "FROM novel_contents_records") {
+                let readable = row.count == 3
+                    && row[0].string != nil
+                    && row[1].string != nil
+                    && row[2].string != nil
+                if !readable { total += 1 }
+            }
+        }
+        if try tableExists("saved_pages", in: db) {
+            let (expressions, _) =
+                try savedPageColumnExpressions(in: db)
+            for row in try db.query(
+                "SELECT \(expressions) FROM saved_pages")
+            where savedPageEntry(from: row) == nil {
+                total += 1
+            }
+        }
+        if try tableExists("points_account", in: db) {
+            for row in try db.query(
+                "SELECT id,balance,activated_at,"
+                    + "unlock_price_version "
+                    + "FROM points_account") {
+                let readable = row.count == 4
+                    && row[0].int == 1
+                    && row[1].int != nil
+                    && row[2].date != nil
+                    && (row[3] == .null || row[3].int != nil)
+                if !readable { total += 1 }
+            }
+        }
+        for (table, column) in [
+            ("point_unlocks", "unlock_id"),
+            ("health_awards", "period_key")
+        ] {
+            guard try tableExists(table, in: db)
+            else { continue }
+            for row in try db.query(
+                "SELECT \(column) FROM \(table)")
+            where row.first?.string == nil {
+                total += 1
+            }
+        }
+        if try tableExists("point_awards", in: db) {
+            for row in try db.query(
+                "SELECT award_key,points,awarded_at "
+                    + "FROM point_awards") {
+                let readable = row.count == 3
+                    && row[0].string != nil
+                    && (row[1] == .null || row[1].int != nil)
+                    && (row[2] == .null || row[2].date != nil)
+                if !readable { total += 1 }
+            }
+        }
+        if try tableExists("reminders", in: db) {
+            total += try unreadablePayloadRows(
+                table: "reminders", type: ReminderItem.self,
+                id: \.id, in: db).count
+        }
+        if try tableExists("day_periods", in: db) {
+            for row in try db.query(
+                "SELECT id,start_day_key,end_day_key,kind,"
+                    + "payload_json FROM day_periods") {
+                let period = (row.count > 4
+                    ? row[4].data : nil).flatMap {
+                        try? CoreJSON.decode(
+                            DayPeriodOverride.self, from: $0)
+                    }
+                let readable = period != nil
+                    && row.first?.string
+                        == period?.id.uuidString
+                    && (row.count > 1 ? row[1].string : nil)
+                        == period?.startDayKey
+                    && (row.count > 2 ? row[2].string : nil)
+                        == period?.endDayKey
+                    && (row.count > 3 ? row[3].string : nil)
+                        == period?.kind.rawValue
+                if !readable { total += 1 }
+            }
+        }
+        return total
+    }
+
     static func writeSnapshot(
         _ snapshot: CoreDataSnapshot,
         in db: SQLiteConnection
@@ -2545,6 +2836,27 @@ extension CoreDatabase {
         in db: SQLiteConnection
     ) throws {
         let existing = try readTags(in: db)
+        // A tag row that cannot be read back (its ID
+        // is not a UUID, its kind is unknown, ...) is
+        // a user-made tag this save cannot see: it is
+        // neither marked deleted below nor overwritten
+        // by an incoming tag of the same name or ID,
+        // which the caller built without seeing it.
+        var unreadableTagNames: Set<String> = []
+        var unreadableTagIDs: Set<String> = []
+        let includeInAll = try includeInAllExpression(in: db)
+        for row in try db.query(
+            "SELECT id,name,kind,color,display_order,"
+                + "hidden_from_tag_bar,\(includeInAll),"
+                + "deleted_at FROM tags")
+        where tagRecord(from: row) == nil {
+            if let name = row.count > 1 ? row[1].string : nil {
+                unreadableTagNames.insert(name)
+            }
+            if let id = row.first?.string {
+                unreadableTagIDs.insert(id)
+            }
+        }
         let existingByName = Dictionary(
             uniqueKeysWithValues: existing.map { ($0.name, $0) })
         let incomingNames = Set(tags.map(\.name))
@@ -2560,7 +2872,9 @@ extension CoreDatabase {
                     .text(old.id.uuidString)
                 ])
         }
-        for tag in tags {
+        for tag in tags
+        where !unreadableTagNames.contains(tag.name)
+            && !unreadableTagIDs.contains(tag.id.uuidString) {
             let old = existingByName[tag.name]
             // The stored ID wins on a name conflict, so it is
             // not part of the change comparison.
@@ -2651,11 +2965,16 @@ extension CoreDatabase {
         let trimmed = name.trimmingCharacters(
             in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        if let text = try db.query(
+        if let row = try db.query(
             "SELECT id FROM tags WHERE name = ?",
-            values: [.text(trimmed)]).first?.first?.string,
-           let id = UUID(uuidString: text) {
-            return id
+            values: [.text(trimmed)]).first {
+            // A row of this name exists. If it cannot
+            // be read as a tag ID, it is still the
+            // user's tag row: report no linkable tag
+            // instead of inserting over it (which the
+            // unique name would reject anyway).
+            return row.first?.string.flatMap(
+                UUID.init(uuidString:))
         }
         let id = UUID()
         let order = Int(try db.query(
@@ -2782,13 +3101,22 @@ extension CoreDatabase {
         // is seen here and only the caller's actual
         // difference is written.
         var existingByID: [String: [CoreDatabaseValue]] = [:]
+        var unreadableSiteIDs: Set<String> = []
         for row in try db.query(
             "SELECT id,title,url,sort_order,"
                 + "deletion_pending_at,payload_json,"
                 + "normalized_url_key FROM sites") {
             guard let id = row.first?.string else { continue }
             existingByID[id] = row
+            if !payloadRowIsReadable(
+                row.count > 5 ? row[5] : nil,
+                type: LinkItem.self, rowID: id, id: \.id) {
+                unreadableSiteIDs.insert(id)
+            }
             guard !incomingIDs.contains(id) else { continue }
+            // A site this save could not read is not a
+            // site the caller deleted: keep its row.
+            if unreadableSiteIDs.contains(id) { continue }
             let isPending = row.count > 4 && row[4] != .null
             if isPending { continue }
             try db.execute(
@@ -2796,13 +3124,32 @@ extension CoreDatabase {
                 values: [.text(id)])
         }
         var existingLinksBySiteID: [String: [String]] = [:]
+        // Sites whose stored links include one this
+        // save cannot judge (a malformed link row, or
+        // a link to a tag row that cannot be read):
+        // rewriting their links would delete that
+        // link, so their links are left as stored.
+        var protectedLinkSiteIDs: Set<String> = []
+        let unreadableTagIDSet = Set(try db.query(
+            "SELECT id,name,kind,color,display_order,"
+                + "hidden_from_tag_bar,"
+                + "\(try includeInAllExpression(in: db)),"
+                + "deleted_at FROM tags")
+            .filter { tagRecord(from: $0) == nil }
+            .compactMap { $0.first?.string })
         for row in try db.query(
             "SELECT site_id,tag_id,sort_order FROM site_tags "
                 + "ORDER BY site_id,sort_order") {
             guard row.count == 3,
-                  let siteID = row[0].string,
-                  let tagID = row[1].string,
-                  let sortOrder = row[2].int else { continue }
+                  let siteID = row[0].string else { continue }
+            guard let tagID = row[1].string,
+                  let sortOrder = row[2].int else {
+                protectedLinkSiteIDs.insert(siteID)
+                continue
+            }
+            if unreadableTagIDSet.contains(tagID) {
+                protectedLinkSiteIDs.insert(siteID)
+            }
             existingLinksBySiteID[siteID, default: []]
                 .append("\(tagID)|\(sortOrder)")
         }
@@ -2810,7 +3157,8 @@ extension CoreDatabase {
             uniqueKeysWithValues: try readTags(in: db).map {
                 ($0.name, $0)
             })
-        for (index, item) in all.enumerated() {
+        for (index, item) in all.enumerated()
+        where !unreadableSiteIDs.contains(item.id.uuidString) {
             var stored = item
             let pendingAt = stored.deletionPendingAt
             stored.deletionPendingAt = nil
@@ -2885,7 +3233,9 @@ extension CoreDatabase {
             let desiredLinkKeys = desiredLinks.map {
                 "\($0.tagID.uuidString)|\($0.sortOrder)"
             }
-            guard existingLinksBySiteID[item.id.uuidString] ?? []
+            guard !protectedLinkSiteIDs.contains(
+                    item.id.uuidString),
+                  existingLinksBySiteID[item.id.uuidString] ?? []
                     != desiredLinkKeys else { continue }
             try db.execute(
                 "DELETE FROM site_tags WHERE site_id = ?",
@@ -3160,8 +3510,39 @@ extension CoreDatabase {
                 + "sort_order,payload_json FROM task_definitions")
         let desiredDefinitionIDs = Set(
             desiredDefinitions.map(\.id))
+        // Rows whose payload cannot be read back as
+        // the definition / version / occurrence /
+        // template their ID names are absent from
+        // every decoded list above, so absence from
+        // the desired set is not a deletion the
+        // caller made, and a same-ID desired row was
+        // built without seeing the stored one.
+        // Neither deletes nor overwrites them; the
+        // same holds for a readable row whose only
+        // parent is such a row (an occurrence of an
+        // unreadable definition, a version frozen
+        // from one), which the caller could not
+        // judge either. Explicit deletion entrances
+        // and a confirmed replace restore (which
+        // clears the tables first) still remove them.
+        func unreadableIDs<T: Decodable>(
+            _ rows: [String: [CoreDatabaseValue]],
+            payloadIndex: Int, type: T.Type,
+            id: (T) -> UUID
+        ) -> Set<String> {
+            Set(rows.filter { entry in
+                !payloadRowIsReadable(
+                    entry.value.count > payloadIndex
+                        ? entry.value[payloadIndex] : nil,
+                    type: type, rowID: entry.key, id: id)
+            }.keys)
+        }
+        let unreadableDefinitionIDs = unreadableIDs(
+            existingDefinitions, payloadIndex: 10,
+            type: TaskDefinition.self, id: \.id)
         let changedDefinitions = desiredDefinitions.filter {
-            existingDefinitions[$0.id] != $0.values
+            !unreadableDefinitionIDs.contains($0.id)
+                && existingDefinitions[$0.id] != $0.values
         }
 
         var desiredVersions:
@@ -3191,9 +3572,26 @@ extension CoreDatabase {
                 + "FROM task_definition_versions")
         let desiredVersionIDs = Set(
             desiredVersions.map { $0.version.id.uuidString })
+        let unreadableVersionIDs = unreadableIDs(
+            existingVersions, payloadIndex: 6,
+            type: TaskDefinitionVersion.self, id: \.id)
+        // Content hashes an unreadable version row
+        // already holds: inserting a different-ID
+        // version with the same hash would be
+        // rejected by the unique hash, and replacing
+        // the stored row is not this save's to do.
+        let unreadableVersionHashes = Set(
+            existingVersions
+                .filter { unreadableVersionIDs.contains($0.key) }
+                .compactMap {
+                    $0.value.count > 4 ? $0.value[4].string : nil
+                })
         var changedVersions:
             [(id: String, values: [CoreDatabaseValue])] = []
-        for desired in desiredVersions {
+        var blockedVersionIDs: Set<String> = []
+        for desired in desiredVersions
+        where !unreadableVersionIDs.contains(
+            desired.version.id.uuidString) {
             let id = desired.version.id.uuidString
             if let existing = existingVersions[id],
                existing.count == desired.values.count,
@@ -3206,10 +3604,16 @@ extension CoreDatabase {
                 continue
             }
             var values = desired.values
-            values[4] = .text(try CoreDataSnapshotNormalizer
+            let hash = try CoreDataSnapshotNormalizer
                 .contentHash(
                     desired.version.definition,
-                    tagName: desired.version.tagName))
+                    tagName: desired.version.tagName)
+            if existingVersions[id] == nil,
+               unreadableVersionHashes.contains(hash) {
+                blockedVersionIDs.insert(id)
+                continue
+            }
+            values[4] = .text(hash)
             changedVersions.append((id, values))
         }
 
@@ -3242,8 +3646,35 @@ extension CoreDatabase {
                 + "FROM task_occurrences")
         let desiredOccurrenceIDs = Set(
             desiredOccurrences.map(\.id))
+        let unreadableOccurrenceIDs = unreadableIDs(
+            existingOccurrences, payloadIndex: 8,
+            type: TaskOccurrence.self, id: \.id)
+        // Raw references of the unreadable occurrence
+        // rows: the definition / version they name
+        // must stay, or the foreign key would reject
+        // this save (and the reference would be lost
+        // with the row it points at).
+        var unreadableOccurrenceDefinitionIDs: Set<String> = []
+        var unreadableOccurrenceVersionIDs: Set<String> = []
+        for (occurrenceID, row) in existingOccurrences
+        where unreadableOccurrenceIDs.contains(occurrenceID) {
+            if row.count > 1, let definitionID = row[1].string {
+                unreadableOccurrenceDefinitionIDs
+                    .insert(definitionID)
+            }
+            if row.count > 2, let versionID = row[2].string {
+                unreadableOccurrenceVersionIDs.insert(versionID)
+            }
+        }
         let changedOccurrences = desiredOccurrences.filter {
-            existingOccurrences[$0.id] != $0.values
+            // An occurrence naming a version blocked
+            // above cannot be written either: its
+            // version row does not exist to point at.
+            !unreadableOccurrenceIDs.contains($0.id)
+                && !($0.values.count > 2
+                    && $0.values[2].string.map(
+                        blockedVersionIDs.contains) == true)
+                && existingOccurrences[$0.id] != $0.values
         }
         let changedOccurrenceIDs = Set(
             changedOccurrences.map(\.id))
@@ -3269,26 +3700,42 @@ extension CoreDatabase {
             "SELECT id,tag_id,tag_name,sort_order,payload_json "
                 + "FROM task_templates")
         let desiredTemplateIDs = Set(desiredTemplates.map(\.id))
+        let unreadableTemplateIDs = unreadableIDs(
+            existingTemplates, payloadIndex: 4,
+            type: TaskTemplate.self, id: \.id)
         let changedTemplates = desiredTemplates.filter {
-            existingTemplates[$0.id] != $0.values
+            !unreadableTemplateIDs.contains($0.id)
+                && existingTemplates[$0.id] != $0.values
         }
 
         for id in existingOccurrences.keys
-        where !desiredOccurrenceIDs.contains(id)
-            || changedOccurrenceIDs.contains(id) {
+        where !unreadableOccurrenceIDs.contains(id)
+            && !((existingOccurrences[id]?.count ?? 0) > 1
+                && existingOccurrences[id]?[1].string.map(
+                    unreadableDefinitionIDs.contains) == true)
+            && (!desiredOccurrenceIDs.contains(id)
+                || changedOccurrenceIDs.contains(id)) {
             try db.execute(
                 "DELETE FROM task_occurrences WHERE id = ?",
                 values: [.text(id)])
         }
         for id in existingVersions.keys
-        where !desiredVersionIDs.contains(id) {
+        where !desiredVersionIDs.contains(id)
+            && !unreadableVersionIDs.contains(id)
+            && !unreadableOccurrenceVersionIDs.contains(id)
+            && !((existingVersions[id]?.count ?? 0) > 1
+                && existingVersions[id]?[1].string.map(
+                    unreadableDefinitionIDs.contains) == true) {
             try db.execute(
                 "DELETE FROM task_definition_versions "
                     + "WHERE id = ?",
                 values: [.text(id)])
         }
         for id in existingDefinitions.keys
-        where !desiredDefinitionIDs.contains(id) {
+        where !desiredDefinitionIDs.contains(id)
+            && !unreadableDefinitionIDs.contains(id)
+            && !unreadableOccurrenceDefinitionIDs
+                .contains(id) {
             try db.execute(
                 "DELETE FROM task_definitions WHERE id = ?",
                 values: [.text(id)])
@@ -3344,7 +3791,8 @@ extension CoreDatabase {
                 values: desired.values)
         }
         for id in existingTemplates.keys
-        where !desiredTemplateIDs.contains(id) {
+        where !desiredTemplateIDs.contains(id)
+            && !unreadableTemplateIDs.contains(id) {
             try db.execute(
                 "DELETE FROM task_templates WHERE id = ?",
                 values: [.text(id)])
@@ -3388,17 +3836,27 @@ extension CoreDatabase {
         in db: SQLiteConnection
     ) throws {
         var existingByKey: [String: [CoreDatabaseValue]] = [:]
+        var unreadableKeys: Set<String> = []
         for row in try db.query(
             "SELECT day_key,photo_file_name,payload_json "
                 + "FROM day_records") {
             guard let key = row.first?.string else { continue }
             existingByKey[key] = row
-            guard records[key] == nil else { continue }
+            if (row.count > 2 ? row[2].data : nil).flatMap({
+                try? CoreJSON.decode(DayRecord.self, from: $0)
+            }) == nil {
+                unreadableKeys.insert(key)
+            }
+            // A record this save could not read is
+            // not a record the caller deleted.
+            guard records[key] == nil,
+                  !unreadableKeys.contains(key) else { continue }
             try db.execute(
                 "DELETE FROM day_records WHERE day_key = ?",
                 values: [.text(key)])
         }
-        for (key, record) in records {
+        for (key, record) in records
+        where !unreadableKeys.contains(key) {
             let values: [CoreDatabaseValue] = [
                 .text(key),
                 CoreJSON.text(record.dailyPhotoFileName),
@@ -3461,16 +3919,47 @@ extension CoreDatabase {
             ]))
         }
         let desiredIDs = Set(desired.map(\.id))
+        let unreadableIDs = Set(existingByID.filter { entry in
+            !payloadRowIsReadable(
+                entry.value.count > 7 ? entry.value[7] : nil,
+                type: DoneHistoryEntry.self,
+                rowID: entry.key, id: \.id)
+        }.keys)
+        // (kind, source, day) keys an unreadable row
+        // already holds: a desired row taking that
+        // key would be rejected by the unique index,
+        // and the stored row is not this save's to
+        // replace, so the desired row is left out.
+        func uniqueKey(
+            of values: [CoreDatabaseValue]
+        ) -> String? {
+            guard values.count > 3,
+                  let kind = values[1].string,
+                  let source = values[2].string,
+                  let day = values[3].double else { return nil }
+            return "\(kind)|\(source)|\(day)"
+        }
+        let unreadableUniqueKeys = Set(
+            existingByID
+                .filter { unreadableIDs.contains($0.key) }
+                .compactMap { uniqueKey(of: $0.value) })
         let changed = desired.filter {
-            existingByID[$0.id] != $0.values
+            !unreadableIDs.contains($0.id)
+                && !(existingByID[$0.id] == nil
+                    && uniqueKey(of: $0.values).map(
+                        unreadableUniqueKeys.contains) == true)
+                && existingByID[$0.id] != $0.values
         }
         let changedIDs = Set(changed.map(\.id))
         // Delete removed and changed rows first: a changed
         // row may take over another row's
-        // (kind, source, day) unique key.
+        // (kind, source, day) unique key. An unreadable
+        // row is neither: absence from the caller's
+        // list is not a deletion the caller made.
         for id in existingByID.keys
-        where !desiredIDs.contains(id)
-            || changedIDs.contains(id) {
+        where !unreadableIDs.contains(id)
+            && (!desiredIDs.contains(id)
+                || changedIDs.contains(id)) {
             try db.execute(
                 "DELETE FROM done_history WHERE id = ?",
                 values: [.text(id)])
@@ -3571,17 +4060,35 @@ extension CoreDatabase {
         episodeChainEnds: [String],
         in db: SQLiteConnection
     ) throws {
+        // A stored reading position that cannot be
+        // read back (or whose URL column disagrees
+        // with its payload) is not removed by a nil
+        // progress the caller derived from not
+        // seeing it, and not overwritten by a
+        // same-site position built without it.
+        let existingProgressRow = try db.query(
+            "SELECT site_id,url,payload_json "
+                + "FROM novel_progress "
+                + "WHERE site_id = ?",
+            values: [.text(key)]).first
+        let storedProgress = existingProgressRow.flatMap { row in
+            (row.count > 2 ? row[2].data : nil).flatMap {
+                try? CoreJSON.decode(
+                    NovelProgress.self, from: $0)
+            }
+        }
+        let progressIsUnreadable = existingProgressRow != nil
+            && (storedProgress == nil
+                || (existingProgressRow?.count ?? 0) <= 1
+                || existingProgressRow?[1].string
+                    != storedProgress?.urlString)
         if let progress {
             let values: [CoreDatabaseValue] = [
                 .text(key), .text(progress.urlString),
                 CoreJSON.payload(progress)
             ]
-            let existing = try db.query(
-                "SELECT site_id,url,payload_json "
-                    + "FROM novel_progress "
-                    + "WHERE site_id = ?",
-                values: [.text(key)]).first
-            if existing != values {
+            let existing = existingProgressRow
+            if !progressIsUnreadable, existing != values {
                 try db.execute(
                     """
                     INSERT INTO novel_progress(site_id,url,payload_json)
@@ -3592,7 +4099,7 @@ extension CoreDatabase {
                     """,
                     values: values)
             }
-        } else {
+        } else if !progressIsUnreadable {
             try db.execute(
                 "DELETE FROM novel_progress "
                     + "WHERE site_id = ?",
@@ -3601,16 +4108,25 @@ extension CoreDatabase {
         // Episode list, row by row on
         // (site_id, sort_order).
         var existingEpisodes: [Int64: String] = [:]
+        // Stored rows at an order whose URL cannot
+        // be read: that order keeps its stored row
+        // instead of being overwritten or deleted
+        // for falling outside the caller's list.
+        var protectedEpisodeOrders: Set<Int64> = []
         for row in try db.query(
             "SELECT sort_order,url FROM novel_episodes "
                 + "WHERE site_id = ? ORDER BY sort_order",
             values: [.text(key)]) {
             guard row.count == 2,
-                  let order = row[0].int,
-                  let url = row[1].string else { continue }
+                  let order = row[0].int else { continue }
+            guard let url = row[1].string else {
+                protectedEpisodeOrders.insert(order)
+                continue
+            }
             existingEpisodes[order] = url
         }
-        for (index, url) in episodeList.enumerated() {
+        for (index, url) in episodeList.enumerated()
+        where !protectedEpisodeOrders.contains(Int64(index)) {
             let order = Int64(index)
             if let existing = existingEpisodes[order] {
                 guard existing != url else { continue }
@@ -3632,8 +4148,9 @@ extension CoreDatabase {
             }
         }
         for order in existingEpisodes.keys
-        where order < 0
-            || order >= Int64(episodeList.count) {
+        where !protectedEpisodeOrders.contains(order)
+            && (order < 0
+                || order >= Int64(episodeList.count)) {
             try db.execute(
                 "DELETE FROM novel_episodes "
                     + "WHERE site_id = ? "
@@ -3655,6 +4172,7 @@ extension CoreDatabase {
         typealias ChainRow = (
             url: String, isStart: Bool, isEnd: Bool)
         var existingChains: [String: ChainRow] = [:]
+        var protectedChainRows: Set<String> = []
         for row in try db.query(
             "SELECT chain_index,sort_order,url,"
                 + "is_start,is_end "
@@ -3664,8 +4182,13 @@ extension CoreDatabase {
             values: [.text(key)]) {
             guard row.count == 5,
                   let chainIndex = row[0].int,
-                  let order = row[1].int,
-                  let url = row[2].string else { continue }
+                  let order = row[1].int else { continue }
+            guard let url = row[2].string,
+                  row[3].int != nil, row[4].int != nil else {
+                protectedChainRows.insert(
+                    "\(chainIndex)|\(order)")
+                continue
+            }
             existingChains["\(chainIndex)|\(order)"] = (
                 url: url,
                 isStart: row[3].int == 1,
@@ -3690,7 +4213,8 @@ extension CoreDatabase {
             }
         }
         for rowKey in existingChains.keys
-        where desiredChains[rowKey] == nil {
+        where desiredChains[rowKey] == nil
+            && !protectedChainRows.contains(rowKey) {
             let parts = rowKey.split(separator: "|")
             guard parts.count == 2,
                   let chainIndex = Int64(parts[0]),
@@ -3706,7 +4230,8 @@ extension CoreDatabase {
                     .int(order)
                 ])
         }
-        for desired in desiredOrder {
+        for desired in desiredOrder
+        where !protectedChainRows.contains(desired.key) {
             guard let row = desiredChains[desired.key]
             else { continue }
             if let existing = existingChains[desired.key] {
@@ -3934,6 +4459,13 @@ extension CoreDatabase {
                 .text(entry.siteID.uuidString),
                 .text(entry.normalizedURL)
             ]).first
+        // A catalogue row that cannot be read back
+        // is not overwritten by a same-page entry
+        // built without seeing it.
+        if let existingRow,
+           savedPageEntry(from: existingRow) == nil {
+            return
+        }
         if let existing = existingRow.flatMap(
             savedPageEntry(from:)) {
             entry.hasArchive =
@@ -4084,6 +4616,27 @@ extension CoreDatabase {
             "SELECT id,balance,activated_at,"
                 + "unlock_price_version FROM points_account "
                 + "WHERE id = 1").first
+        // A stored account row that cannot be read
+        // back is not overwritten by a state built
+        // without seeing it (its balance included),
+        // and neither are the unlocks / awards that
+        // state also could not see: the whole points
+        // save is left out. The same holds when
+        // unlock / award rows exist with no account
+        // row to read them through.
+        let accountIsUnreadable = existingAccount.map { row in
+            !(row.count == 4 && row[1].int != nil
+                && row[2].date != nil
+                && (row[3] == .null || row[3].int != nil))
+        } ?? false
+        if accountIsUnreadable { return }
+        if existingAccount == nil {
+            let orphanCount = try db.query(
+                "SELECT (SELECT COUNT(*) FROM point_unlocks) "
+                    + "+ (SELECT COUNT(*) FROM point_awards)")
+                .first?.first?.int ?? 0
+            if orphanCount > 0 { return }
+        }
         if existingAccount != accountValues {
             try db.execute(
                 """
@@ -4111,13 +4664,27 @@ extension CoreDatabase {
             }
         }
         let desiredAwards = Set(state.awardedKeys)
+        // Award rows whose settled points / date
+        // cannot be read back keep their stored
+        // values: absence from the caller's keys is
+        // not a revocation it made, and a same-key
+        // save must not null the unreadable part.
+        let unreadableAwardKeys = Set(
+            existingByKey.filter { entry in
+                let row = entry.value
+                return !(row.count == 3
+                    && (row[1] == .null || row[1].int != nil)
+                    && (row[2] == .null || row[2].date != nil))
+            }.keys)
         for key in existingByKey.keys
-        where !desiredAwards.contains(key) {
+        where !desiredAwards.contains(key)
+            && !unreadableAwardKeys.contains(key) {
             try db.execute(
                 "DELETE FROM point_awards WHERE award_key = ?",
                 values: [.text(key)])
         }
-        for key in desiredAwards {
+        for key in desiredAwards
+        where !unreadableAwardKeys.contains(key) {
             let values: [CoreDatabaseValue] = [
                 .text(key),
                 state.awardedPointsByKey?[key].map {
@@ -4176,17 +4743,28 @@ extension CoreDatabase {
     ) throws {
         let incoming = Set(reminders.map { $0.id.uuidString })
         var existingByID: [String: [CoreDatabaseValue]] = [:]
+        var unreadableIDs: Set<String> = []
         for row in try db.query(
             "SELECT id,sort_order,is_enabled,link_id,payload_json "
                 + "FROM reminders") {
             guard let id = row.first?.string else { continue }
             existingByID[id] = row
-            guard !incoming.contains(id) else { continue }
+            if !payloadRowIsReadable(
+                row.count > 4 ? row[4] : nil,
+                type: ReminderItem.self, rowID: id, id: \.id) {
+                unreadableIDs.insert(id)
+            }
+            // A reminder this save could not read is
+            // not a reminder the caller deleted.
+            guard !incoming.contains(id),
+                  !unreadableIDs.contains(id) else { continue }
             try db.execute(
                 "DELETE FROM reminders WHERE id = ?",
                 values: [.text(id)])
         }
-        for (index, reminder) in reminders.enumerated() {
+        for (index, reminder) in reminders.enumerated()
+        where !unreadableIDs.contains(
+            reminder.id.uuidString) {
             let values: [CoreDatabaseValue] = [
                 .text(reminder.id.uuidString),
                 .int(Int64(index)),
@@ -4233,12 +4811,58 @@ extension CoreDatabase {
     ) throws {
         let periods = CoreDataSnapshotNormalizer
             .normalizedDayPeriods(input)
-        // A changed set is still replaced as a whole: the
-        // no-overlap triggers would reject some in-place
-        // edits halfway. An unchanged set writes nothing.
-        guard try readDayPeriods(in: db) != periods else { return }
-        try db.execute("DELETE FROM day_periods")
-        for period in periods {
+        // Row by row, not delete-all-and-reinsert: a
+        // stored period that cannot be read back (or
+        // whose columns disagree with its payload) is
+        // a user-registered span this save cannot
+        // see, so absence from the caller's list is
+        // not a deletion it made and a same-ID period
+        // does not overwrite it. Readable rows the
+        // caller removed or changed are deleted
+        // before the inserts, which is also what the
+        // no-overlap triggers need for an edit that
+        // moves a span onto its own old place. A
+        // desired span overlapping a preserved
+        // unreadable one is rejected by those
+        // triggers and the whole save rolls back,
+        // rather than the stored span being removed
+        // to make room.
+        var readableByID: [String: DayPeriodOverride] = [:]
+        var unreadableIDs: Set<String> = []
+        for row in try db.query(
+            "SELECT id,start_day_key,end_day_key,kind,"
+                + "payload_json FROM day_periods") {
+            guard let id = row.first?.string else { continue }
+            let period = (row.count > 4
+                ? row[4].data : nil).flatMap {
+                    try? CoreJSON.decode(
+                        DayPeriodOverride.self, from: $0)
+                }
+            if let period,
+               period.id.uuidString == id,
+               (row.count > 1 ? row[1].string : nil)
+                   == period.startDayKey,
+               (row.count > 2 ? row[2].string : nil)
+                   == period.endDayKey,
+               (row.count > 3 ? row[3].string : nil)
+                   == period.kind.rawValue {
+                readableByID[id] = period
+            } else {
+                unreadableIDs.insert(id)
+            }
+        }
+        let desiredByID = Dictionary(
+            periods.map { ($0.id.uuidString, $0) },
+            uniquingKeysWith: { first, _ in first })
+        for (id, existing) in readableByID
+        where desiredByID[id] != existing {
+            try db.execute(
+                "DELETE FROM day_periods WHERE id = ?",
+                values: [.text(id)])
+        }
+        for period in periods
+        where !unreadableIDs.contains(period.id.uuidString)
+            && readableByID[period.id.uuidString] != period {
             try db.execute(
                 """
                 INSERT INTO day_periods(
@@ -4794,6 +5418,20 @@ extension CoreDatabase {
                 guard let oldTag = tags.first(where: {
                     $0.name == old
                 }) else { return }
+                // Renaming onto a name whose stored
+                // row cannot be read back would merge
+                // into (or collide with) a tag the
+                // caller cannot see: leave both rows
+                // as they are.
+                let nameTaken = try db.query(
+                    "SELECT id FROM tags WHERE name = ?",
+                    values: [.text(trimmed)])
+                if !nameTaken.isEmpty,
+                   !tags.contains(where: {
+                       $0.name == trimmed
+                   }) {
+                    return
+                }
                 if tags.contains(where: { $0.name == trimmed }) {
                     // Merge: the old row becomes deleted. Its
                     // site links are not moved here; the link
@@ -5230,7 +5868,19 @@ extension CoreDatabase {
             "SELECT 1 FROM sites WHERE id = ?",
             values: [.text(siteID.uuidString)])
         guard !exists.isEmpty else { return }
-        for record in records {
+        // Stored records for this site whose URL
+        // cannot be read back keep their row: a
+        // merge built without seeing them does not
+        // overwrite them.
+        let unreadableKeys = Set(try db.query(
+            "SELECT normalized_url FROM "
+                + "novel_contents_records "
+                + "WHERE site_id = ? "
+                + "AND typeof(url) <> 'text'",
+            values: [.text(siteID.uuidString)])
+            .compactMap { $0.first?.string })
+        for record in records
+        where !unreadableKeys.contains(record.normalizedURL) {
             guard !record.normalizedURL.isEmpty,
                   record.title != nil
                     || record.chapterHeading != nil
@@ -5456,12 +6106,19 @@ extension CoreDatabase {
                 // Drop a same-page row stored under an older
                 // normalisation, so the catalogue never holds
                 // the page twice.
+                let (expressions, _) =
+                    try savedPageColumnExpressions(in: db)
                 let sameSite = try db.query(
-                    "SELECT normalized_url,url FROM saved_pages "
+                    "SELECT \(expressions) FROM saved_pages "
                         + "WHERE site_id = ?",
                     values: [.text(entry.siteID.uuidString)])
-                for row in sameSite where row.count == 2 {
-                    guard let storedKey = row[0].string,
+                for row in sameSite where row.count > 2 {
+                    // Only a catalogue row that can be
+                    // read back is dropped as the same
+                    // page under an older normalisation;
+                    // an unreadable row stays.
+                    guard savedPageEntry(from: row) != nil,
+                          let storedKey = row[2].string,
                           storedKey != entry.normalizedURL,
                           let storedURL = row[1].string,
                           URL(string: storedURL).map(
@@ -5811,43 +6468,293 @@ extension CoreDatabase {
         }
         NovelStore.forgetDeletedSites(Set(expiredIDs))
         SavedPagePendingStore.removeForSites(Set(expiredIDs))
+        NovelExtractionQueueStore.removeForSites(
+            Set(expiredIDs))
         return expiredIDs
+    }
+
+    /// Site references for cleanup, judged from the
+    /// raw columns so a site row whose payload cannot
+    /// be decoded still references its saved pages:
+    /// its ID, its stored normalised registered-URL
+    /// key, and the key of its URL column (or of the
+    /// payload's URL when the column cannot be read).
+    /// Nil when the database cannot be read at all,
+    /// or a site ID cannot be read as an ID: cleanup
+    /// then lists no saved pages rather than treating
+    /// every group as unreferenced.
+    /// `hasUnknownRegisteredURLKey` is a site whose
+    /// key cannot be judged from any of those: a
+    /// shared saved-page group might be its, so
+    /// shared groups are not listed, while per-site
+    /// groups are still judged by ID.
+    struct CleanupSiteReferences {
+        var ids: Set<UUID> = []
+        var keys: Set<String> = []
+        var unreadableIDs: Set<UUID> = []
+        var unreadableKeys: Set<String> = []
+        var hasUnknownRegisteredURLKey = false
+        /// Raw title column, so a site whose payload
+        /// cannot be read still shows its name where
+        /// only the name is needed.
+        var titles: [UUID: String] = [:]
+    }
+
+    static func cleanupSiteReferences()
+        -> CleanupSiteReferences?
+    {
+        prepareForUse()
+        guard databaseExists,
+              let rows = try? withDatabase({ db in
+                  try db.query(
+                      "SELECT id,url,normalized_url_key,"
+                          + "payload_json,"
+                          + "deletion_pending_at,title "
+                          + "FROM sites")
+              })
+        else { return nil }
+        var references = CleanupSiteReferences()
+        for row in rows {
+            guard row.count == 6,
+                  let idText = row[0].string,
+                  let id = UUID(uuidString: idText)
+            else { return nil }
+            references.ids.insert(id)
+            if let title = row[5].string {
+                references.titles[id] = title
+            }
+            let item = row[3].data.flatMap {
+                decodeSiteItem(
+                    payload: $0,
+                    deletionPendingAt: row[4].date)
+            }
+            let readable = item?.id == id
+            if !readable {
+                references.unreadableIDs.insert(id)
+            }
+            var keys: Set<String> = []
+            if let storedKey = row[2].string,
+               !storedKey.isEmpty {
+                keys.insert(storedKey)
+            }
+            for urlString in [row[1].string, item?.urlString]
+                .compactMap({ $0 }) {
+                if let key = CoreDatabaseSchema
+                    .normalizedRegisteredURLKey(for: urlString) {
+                    keys.insert(key)
+                }
+            }
+            if keys.isEmpty {
+                references.hasUnknownRegisteredURLKey = true
+            }
+            references.keys.formUnion(keys)
+            if !readable {
+                references.unreadableKeys.formUnion(keys)
+            }
+        }
+        return references
+    }
+
+    /// Photo references for cleanup. A nil set means
+    /// the references cannot be judged completely --
+    /// the database cannot be read, or a stored row
+    /// that might name a photo cannot be read even
+    /// for that field -- so cleanup lists no photo
+    /// of that kind rather than treating a possibly
+    /// referenced file as unreferenced. Task photos
+    /// are named inside the payload JSON, so they
+    /// are read from the raw JSON field alone: a
+    /// definition whose other fields cannot be
+    /// decoded still references the photo it names.
+    /// Daily photos use the `photo_file_name`
+    /// column, which needs no decoding at all.
+    struct CleanupPhotoReferences {
+        var task: Set<String>?
+        var daily: Set<String>?
+    }
+
+    static func cleanupPhotoReferences()
+        -> CleanupPhotoReferences
+    {
+        prepareForUse()
+        guard databaseExists,
+              let result = try? withDatabase({ db
+                  -> CleanupPhotoReferences in
+                  var references = CleanupPhotoReferences(
+                      task: [], daily: [])
+                  func photoName(
+                      in object: [String: Any],
+                      key: String
+                  ) -> String?? {
+                      // Outer nil: the field is present
+                      // but cannot be read as a name or
+                      // as no photo. Inner nil: no photo.
+                      guard let value = object[key] else {
+                          return .some(nil)
+                      }
+                      if value is NSNull { return .some(nil) }
+                      guard let name = value as? String
+                      else { return nil }
+                      let trimmed = name.trimmingCharacters(
+                          in: .whitespacesAndNewlines)
+                      return .some(
+                          trimmed.isEmpty ? nil : trimmed)
+                  }
+                  func payloadObject(
+                      _ row: [CoreDatabaseValue]
+                  ) -> [String: Any]? {
+                      guard let data = row.first?.data,
+                            let object = try? JSONSerialization
+                                .jsonObject(with: data),
+                            let dictionary =
+                                object as? [String: Any]
+                      else { return nil }
+                      return dictionary
+                  }
+                  for table in [
+                      "task_definitions", "task_templates"
+                  ] {
+                      for row in try db.query(
+                          "SELECT payload_json FROM \(table)") {
+                          guard let object = payloadObject(row),
+                                let name = photoName(
+                                    in: object,
+                                    key: "photoFileName")
+                          else {
+                              references.task = nil
+                              continue
+                          }
+                          if let name {
+                              references.task?.insert(name)
+                          }
+                      }
+                  }
+                  for row in try db.query(
+                      "SELECT payload_json FROM "
+                          + "task_definition_versions") {
+                      guard let object = payloadObject(row),
+                            let definition =
+                                object["definition"]
+                                    as? [String: Any],
+                            let name = photoName(
+                                in: definition,
+                                key: "photoFileName")
+                      else {
+                          references.task = nil
+                          continue
+                      }
+                      if let name {
+                          references.task?.insert(name)
+                      }
+                  }
+                  for row in try db.query(
+                      "SELECT payload_json FROM "
+                          + "task_occurrences") {
+                      guard let object = payloadObject(row)
+                      else {
+                          references.task = nil
+                          continue
+                      }
+                      // A per-occurrence photo override
+                      // is a reference only while it is
+                      // set; a leftover file name with
+                      // the override unset is not.
+                      switch object["overridePhotoSet"] {
+                      case nil:
+                          continue
+                      case let value as Bool where !value:
+                          continue
+                      case let value as Bool where value:
+                          guard let name = photoName(
+                              in: object,
+                              key: "overridePhotoFileName")
+                          else {
+                              references.task = nil
+                              continue
+                          }
+                          if let name {
+                              references.task?.insert(name)
+                          }
+                      default:
+                          if object["overridePhotoSet"]
+                              is NSNull {
+                              continue
+                          }
+                          references.task = nil
+                      }
+                  }
+                  for row in try db.query(
+                      "SELECT photo_file_name "
+                          + "FROM day_records") {
+                      guard let value = row.first else {
+                          references.daily = nil
+                          continue
+                      }
+                      switch value {
+                      case .null:
+                          continue
+                      case .text(let name):
+                          let trimmed = name
+                              .trimmingCharacters(
+                                  in: .whitespacesAndNewlines)
+                          if !trimmed.isEmpty {
+                              references.daily?.insert(trimmed)
+                          }
+                      default:
+                          references.daily = nil
+                      }
+                  }
+                  return references
+              })
+        else {
+            return CleanupPhotoReferences(
+                task: nil, daily: nil)
+        }
+        return result
     }
 
     static func referencedPhotoNames() -> (
         task: Set<String>, daily: Set<String>
     ) {
-        let tasks = loadTaskData()
-        var rawTaskNames: [String] = []
-        rawTaskNames += tasks.definitions.compactMap(\.photoFileName)
-        rawTaskNames += tasks.deletedDefinitions
-            .compactMap(\.photoFileName)
-        rawTaskNames += tasks.templates.compactMap(\.photoFileName)
-        rawTaskNames += tasks.versions.compactMap {
-            $0.definition.photoFileName
+        let references = cleanupPhotoReferences()
+        // When a kind's references cannot be judged
+        // completely, every photo file of that kind
+        // counts as referenced here, so a storage
+        // breakdown never reports one as unreferenced
+        // on incomplete evidence. Cleanup itself
+        // uses `cleanupPhotoReferences` and lists
+        // nothing of that kind.
+        func allPhotoNames(_ directoryName: String)
+            -> Set<String>
+        {
+            guard let directory = StartupGuard
+                .applicationSupportDirectory?
+                .appendingPathComponent(
+                    directoryName, isDirectory: true),
+                  let entries = try? FileManager.default
+                      .contentsOfDirectory(
+                          at: directory,
+                          includingPropertiesForKeys: nil)
+            else { return [] }
+            return Set(entries.map(\.lastPathComponent))
         }
-        // A per-occurrence photo override is a
-        // reference only while it is set; a leftover
-        // file name with the override unset is not.
-        rawTaskNames += tasks.occurrences
-            .filter { $0.overridePhotoSet == true }
-            .compactMap(\.overridePhotoFileName)
-        let taskNames = Set(
-            rawTaskNames
-                .map {
-                    $0.trimmingCharacters(
-                        in: .whitespacesAndNewlines)
-                }
-                .filter { !$0.isEmpty })
-        let dailyNames = Set(
-            loadDayRecords().values
-                .compactMap(\.dailyPhotoFileName)
-                .map {
-                    $0.trimmingCharacters(
-                        in: .whitespacesAndNewlines)
-                }
-                .filter { !$0.isEmpty })
-        return (taskNames, dailyNames)
+        return (
+            references.task ?? allPhotoNames("TaskPhotos"),
+            references.daily
+                ?? allPhotoNames("DailyNotePhotos"))
+    }
+
+    /// How many stored data rows cannot be read
+    /// back, for a backup entrance that must report
+    /// the count instead of exporting the readable
+    /// subset. Nil when there is no readable
+    /// database to judge.
+    static func unreadableDataRowCount() -> Int? {
+        prepareForUse()
+        guard databaseExists else { return nil }
+        return try? withDatabase {
+            try unreadableDataRowCount(in: $0)
+        }
     }
 
     static func currentSnapshot() -> CoreDataSnapshot? {
@@ -5857,14 +6764,30 @@ extension CoreDatabase {
     }
 
     /// Throwing snapshot read for backup export, so a failed
-    /// read is never exported as empty data.
+    /// read is never exported as empty data. A stored
+    /// data row that cannot be read back fails the
+    /// export with its count, instead of the snapshot
+    /// silently carrying only the readable subset:
+    /// restoring such a backup in replace mode would
+    /// otherwise drop the unreadable row for good.
+    /// The non-throwing snapshot reads keep returning
+    /// the readable subset for ordinary processing,
+    /// whose saves preserve the unreadable rows.
     static func loadSnapshot() throws -> CoreDataSnapshot {
         prepareForUse()
         guard databaseExists else {
             throw CoreDatabaseError.unavailable(
                 "データベースが見つかりません。")
         }
-        return try withDatabase { try readSnapshot(in: $0) }
+        return try withDatabase { db in
+            let unreadable = try unreadableDataRowCount(in: db)
+            guard unreadable == 0 else {
+                throw CoreDatabaseError.invalidData(
+                    "読めない保存データが\(unreadable)件あるため、"
+                        + "バックアップを作れませんでした。")
+            }
+            return try readSnapshot(in: db)
+        }
     }
 
     /// Snapshot through a read-only connection, for the

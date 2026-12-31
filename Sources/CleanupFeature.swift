@@ -116,25 +116,39 @@ enum OrphanCleanup {
         guard CoreDatabase.databaseExists
                 || CoreDatabase.legacyDataExists else { return [] }
         var items: [CleanupItem] = []
-        if !StartupGuard.isProtected("sites") {
-            let referenced = referencedSites()
+        if !StartupGuard.isProtected("sites"),
+           let referenced = CoreDatabase
+               .cleanupSiteReferences() {
             items += orphanedSavedPages(
                 referencedSiteIDs: referenced.ids,
-                referencedRegisteredURLKeys: referenced.keys)
-            items += extractedHTMLItems()
+                referencedRegisteredURLKeys: referenced.keys,
+                hasUnknownRegisteredURLKey:
+                    referenced.hasUnknownRegisteredURLKey)
+            items += extractedHTMLItems(
+                unreadableSiteKeys: referenced.unreadableKeys,
+                hasUnknownRegisteredURLKey:
+                    referenced.hasUnknownRegisteredURLKey)
         }
-        let photoNames = CoreDatabase.referencedPhotoNames()
-        if !StartupGuard.isProtected("tasks") {
+        // A nil reference set means that kind's
+        // references cannot be judged completely
+        // (a stored row that might name a photo
+        // cannot be read): list no photo of that
+        // kind instead of treating a possibly
+        // referenced file as unreferenced.
+        let photoNames = CoreDatabase.cleanupPhotoReferences()
+        if !StartupGuard.isProtected("tasks"),
+           let taskPhotoNames = photoNames.task {
             items += orphanedPhotos(
                 kind: .taskPhoto,
                 directoryName: "TaskPhotos",
-                referencedNames: photoNames.task)
+                referencedNames: taskPhotoNames)
         }
-        if !StartupGuard.isProtected("records") {
+        if !StartupGuard.isProtected("records"),
+           let dailyPhotoNames = photoNames.daily {
             items += orphanedPhotos(
                 kind: .dailyPhoto,
                 directoryName: "DailyNotePhotos",
-                referencedNames: photoNames.daily)
+                referencedNames: dailyPhotoNames)
         }
         return items.sorted {
             let kindOrder = CleanupItem.Kind.allCases
@@ -181,9 +195,26 @@ enum OrphanCleanup {
     /// listed again instead of being reported deleted.
     @discardableResult
     static func delete(items: [CleanupItem]) -> Summary {
+        // Judge again at the deletion entrance: an
+        // item listed earlier is deleted only if a
+        // fresh scan still lists it, with the fresh
+        // item's own targets. A saved page or photo
+        // that has become referenced again -- or
+        // whose reference can no longer be judged
+        // completely because a stored row cannot be
+        // read -- is not deleted on the strength of
+        // the earlier listing.
+        let freshByID = Dictionary(
+            scan().map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first })
+        var seenIDs: Set<String> = []
+        let targets = items.compactMap { item in
+            seenIDs.insert(item.id).inserted
+                ? freshByID[item.id] : nil
+        }
         var deletedCount = 0
         var deletedBytes: Int64 = 0
-        for item in items {
+        for item in targets {
             // Extracted HTML goes through the same
             // deletion as the novel screen's HTML削除:
             // page data only, catalogue and body text
@@ -274,30 +305,6 @@ enum OrphanCleanup {
         return delete(items: scan().filter { !$0.manualOnly })
     }
 
-    // MARK: - References
-
-    /// Current sites from the database, including sites
-    /// whose deletion is still pending (undoable) and
-    /// archived sites: their saved pages are not orphans
-    /// until the deletion is finalised, and archiving
-    /// deletes nothing. The keys are the normalised base
-    /// page URL of each registration, which is what a
-    /// shared saved-page directory belongs to; pages
-    /// before the base or disconnected from it still
-    /// belong to their registration and are never listed.
-    private static func referencedSites()
-        -> (ids: Set<UUID>, keys: Set<String>)
-    {
-        let data = CoreDatabase.loadLinkData()
-        let sites = data.items + data.deletionPendingItems
-        let keys = Set(sites.compactMap { site in
-            site.url.map {
-                PageArchiveStore.normalizedRegisteredURLKey($0)
-            }
-        })
-        return (Set(sites.map(\.id)), keys)
-    }
-
     // MARK: - Extracted HTML
 
     /// One item per registration (shared registrations
@@ -313,9 +320,18 @@ enum OrphanCleanup {
     /// the site back whole. Listed only while the
     /// sites unit is readable (the caller checks),
     /// like the orphaned saved pages.
-    private static func extractedHTMLItems()
-        -> [CleanupItem]
-    {
+    private static func extractedHTMLItems(
+        unreadableSiteKeys: Set<String>,
+        hasUnknownRegisteredURLKey: Bool
+    ) -> [CleanupItem] {
+        // A registration whose row cannot be read
+        // might share these saved pages, and whether
+        // its group is deletion-pending or on a
+        // discard domain cannot be judged from the
+        // readable registrations alone. Groups it
+        // could belong to are not listed; when its
+        // key cannot be judged at all, none are.
+        guard !hasUnknownRegisteredURLKey else { return [] }
         let settings = NovelStore.storedSettings()
         guard settings.domains.contains(where: {
             settings.domainSettings[$0]?
@@ -343,7 +359,15 @@ enum OrphanCleanup {
         }
         var items: [CleanupItem] = []
         for group in groups {
-            guard let representative = group.first(
+            let groupKey = group.first.flatMap { site in
+                site.url.map {
+                    PageArchiveStore
+                        .normalizedRegisteredURLKey($0)
+                }
+            }
+            guard groupKey.map(
+                    unreadableSiteKeys.contains) != true,
+                  let representative = group.first(
                 where: { $0.deletionPendingAt == nil }),
                 // Only novel-domain registrations can
                 // hold extracted pages; other sites'
@@ -398,7 +422,8 @@ enum OrphanCleanup {
 
     private static func orphanedSavedPages(
         referencedSiteIDs: Set<UUID>,
-        referencedRegisteredURLKeys: Set<String>
+        referencedRegisteredURLKeys: Set<String>,
+        hasUnknownRegisteredURLKey: Bool
     ) -> [CleanupItem] {
         // Older-layout and development-form saved data
         // is left exactly as it is, never deleted on
@@ -466,10 +491,18 @@ enum OrphanCleanup {
         // pages are in the group join it too, so deleting
         // the group does not leave catalogue orphans
         // behind to be listed again.
-        for group in PageArchiveStore.orphanedSharedDirectories(
-            referencedSiteIDs: referencedSiteIDs,
-            referencedRegisteredURLKeys:
-                referencedRegisteredURLKeys) {
+        // Shared groups are judged by registered-URL
+        // key: when a stored site's key cannot be
+        // judged, a shared group might be its, so no
+        // shared group is listed. Per-site groups
+        // above are judged by raw site ID and stay.
+        let sharedGroups = hasUnknownRegisteredURLKey
+            ? []
+            : PageArchiveStore.orphanedSharedDirectories(
+                referencedSiteIDs: referencedSiteIDs,
+                referencedRegisteredURLKeys:
+                    referencedRegisteredURLKeys)
+        for group in sharedGroups {
             var catalogSiteIDs = group.ownerSiteIDs.filter {
                 catalogBySite[$0] != nil
             }
@@ -1162,11 +1195,11 @@ struct CleanupView: View {
         // here; only the user cancels them.
         pendingEntries = SavedPagePendingStore.sortedForCleanup(
             SavedPagePendingStore.all())
-        let linkData = CoreDatabase.loadLinkData()
-        pendingSiteTitles = Dictionary(
-            (linkData.items + linkData.deletionPendingItems)
-                .map { ($0.id, $0.title) },
-            uniquingKeysWith: { first, _ in first })
+        // Raw titles, so a pending entry for a site
+        // whose payload cannot be read is not shown
+        // as having no site.
+        pendingSiteTitles = CoreDatabase
+            .cleanupSiteReferences()?.titles ?? [:]
         items = OrphanCleanup.scan()
         let currentIDs = Set(items.map(\.id))
         selectedIDs.formIntersection(currentIDs)

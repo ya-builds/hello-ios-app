@@ -56,6 +56,12 @@ final class WatchStore: NSObject, ObservableObject {
     @Published private(set) var actedEntryIDs: Set<String> = []
     @Published private(set) var startedEntryIDs: Set<String> = []
     @Published private(set) var pausedEntryIDs: Set<String> = []
+    /// The Watch app and complication share state only through
+    /// the App Group; without it actions would not reach the
+    /// complication, so they are not accepted at all.
+    var isAppGroupAvailable: Bool {
+        WatchSharedStore.isAppGroupAvailable
+    }
     /// Actions tapped before the session finished activating.
     /// They are flushed on activation instead of being dropped.
     private var pendingPayloads: [[String: Any]] = []
@@ -111,6 +117,7 @@ final class WatchStore: NSObject, ObservableObject {
     /// pair as entry actions, and the iPhone drops duplicates by the
     /// action ID.
     func sendPomodoro(action: String) {
+        guard isAppGroupAvailable else { return }
         guard var current = snapshot, let pomodoro = current.pomodoro else { return }
         let now = Date()
         var state = pomodoro.state.effective(at: now, settings: pomodoro.settings)
@@ -182,6 +189,7 @@ final class WatchStore: NSObject, ObservableObject {
     }
 
     func send(action: String, for entry: WatchEntry) {
+        guard isAppGroupAvailable else { return }
         // Titles hidden: no blind operations from the Watch.
         guard !hideTitles else { return }
         let watchAction = WatchAction(id: UUID(),
@@ -273,7 +281,18 @@ struct WatchContentView: View {
     var body: some View {
         NavigationStack(path: $path) {
             Group {
-                if store.snapshot == nil {
+                if !store.isAppGroupAvailable {
+                    VStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.title2)
+                        Text("共有できません")
+                            .font(.headline)
+                        Text("Watch本体とコンプリケーションの共有エリアが使えないため、操作を受け付けません。")
+                            .font(.footnote)
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding()
+                } else if store.snapshot == nil {
                     VStack(spacing: 8) {
                         Image(systemName: "iphone")
                             .font(.title2)

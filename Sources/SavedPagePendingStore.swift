@@ -140,17 +140,22 @@ enum SameURLSiteGroup {
 /// Whether a fetched page looks like a login screen rather
 /// than the page body. Generic signals only (password
 /// field, login wording, login-shaped URL); no site is
-/// special-cased. Used for automatic fetches (update check,
-/// prefetch, saved-page pending) so a login screen never
-/// overwrites the saved body. A page the user opens by hand
-/// is saved as before, login screen included.
+/// special-cased. Every save entrance uses this one
+/// judgement (automatic update, prefetch, saved-page
+/// pending, a page opened by hand, leaving the page, an
+/// ordinary site and a novel site alike): a login screen
+/// is displayed, but it never overwrites the saved body
+/// or the held body text, is not saved as the body when
+/// nothing is held, and is neither extracted nor a
+/// reason to discard page data.
 ///
 /// The judgement is deliberately biased towards detecting:
-/// a false positive only delays one automatic update (and
-/// shows it as failed), while a false negative replaces
-/// the saved body with a login screen. A long article that
-/// merely carries a login form in its header is not
-/// treated as a login screen.
+/// a false positive only delays one save (and shows it
+/// as failed), while a false negative replaces the saved
+/// body with a login screen. A long article that merely
+/// carries a login form in its header is not treated as
+/// a login screen. The signals and thresholds are the
+/// existing ones; widening them is a separate decision.
 enum LoginPageDetector {
     struct Assessment {
         var hasPasswordField = false
@@ -291,19 +296,15 @@ enum SavedPageSaveVerifier {
 // MARK: - Automatic page fetch with login guard
 
 /// One automatic fetch-and-save (prefetch / saved-page
-/// pending): loads the page through the shared page saver
-/// exactly like opening it, but a login-looking result is
-/// not kept as the body — the previous saved page is
-/// restored (or the just-saved login page removed when
-/// there was none) — and a save that did not land is
-/// reported as failure instead of success.
-///
-/// `PageSaver.load` saves before its HTML can be judged
-/// here, so the previous archive is held aside and put
-/// back when the result is a login screen. A
-/// `shouldSave` decision inside `PageSaver` would avoid
-/// the restore; until that API exists this keeps the
-/// previous body intact with the existing API.
+/// pending / contents fetch / HTML再取得): loads the
+/// page through the shared page saver exactly like
+/// opening it, capturing the archive unsaved so the
+/// one save judgement in `PageSaver.saveArchiveData`
+/// decides before anything is overwritten. A login
+/// screen and an error response keep the previous
+/// saved page and body text exactly as they were, and
+/// a save that did not land is reported as failure
+/// instead of success.
 @MainActor
 enum AutoPageFetcher {
     enum Outcome {
@@ -317,28 +318,41 @@ enum AutoPageFetcher {
         case fetchFailed
     }
 
+    /// Fetches one page off-screen and saves its
+    /// page data, queueing text extraction
+    /// separately. The archive is captured unsaved
+    /// and judged first: an error status and a
+    /// login screen overwrite nothing, and no
+    /// extraction is queued for them. Only a kept
+    /// page is saved, with the held body text
+    /// standing until the queued extraction
+    /// replaces it.
+    /// `token` is the clear generation captured
+    /// when the caller's operation began (a whole
+    /// pending pass, a prefetch run, an update),
+    /// carried through the load and the save. A
+    /// caller whose operation is this fetch itself
+    /// passes none and the generation is captured
+    /// as the fetch begins, before the load.
     static func fetchAndSave(
         itemID: UUID, registeredURL: URL?, url: URL,
         timeout: TimeInterval,
         origin: PageArchiveStore.SaveOrigin = .autoUpdate,
         itemOverride: LinkItem? = nil,
+        token: PageArchiveStore.SaveToken? = nil,
         acceptResult: @escaping () -> Bool = { true }
     ) async -> Outcome {
-        let previous = PageArchiveStore.load(
-            itemID: itemID, registeredURL: registeredURL,
-            expectedURL: url)
-        let previousIsThisPage = previous.map {
-            PageArchiveStore.normalizedPageKey($0.pageURL)
-                == PageArchiveStore.normalizedPageKey(url)
-        } ?? false
+        let token = token ?? PageArchiveStore.saveToken()
         let before = SavedPageSaveVerifier.snapshot(
             itemID: itemID, registeredURL: registeredURL,
             pageURL: url)
-        guard let loaded = await PageSaver.load(
+        guard var loaded = await PageSaver.load(
             itemID: itemID, registeredURL: registeredURL,
             url: url, timeout: timeout,
-            save: true, origin: origin,
+            save: false, captureArchiveData: true,
+            origin: origin,
             itemOverride: itemOverride,
+            token: token,
             acceptResult: acceptResult)
         else { return .fetchFailed }
         if let status = loaded.statusCode,
@@ -346,63 +360,30 @@ enum AutoPageFetcher {
                .isErrorStatus(status) {
             return .fetchFailed
         }
-        let assessment = LoginPageDetector.assess(
-            url: loaded.finalURL, html: loaded.html)
-        LoginPageDetector.recordDiagnostic(
-            url: loaded.finalURL, assessment: assessment,
-            entrance: origin.rawValue)
-        if assessment.isLikelyLoginPage {
-            // Only the version this fetch just saved may be
-            // removed or replaced. If a manual save landed
-            // after it, the current complete pair is newer
-            // and is left exactly as it is.
-            let current = PageArchiveStore.savedPageState(
-                itemID: itemID, registeredURL: registeredURL,
-                pageURL: loaded.finalURL)
-            let stillJustSaved = loaded.savedState.map {
-                current.isComplete
-                    && current.savedAt == $0.savedAt
-                    && current.byteCount == $0.byteCount
-                    && current.fileName == $0.fileName
-            } ?? false
-            if stillJustSaved {
-                if let previous, previousIsThisPage,
-                   PageArchiveStore.normalizedPageKey(previous.pageURL)
-                    == PageArchiveStore.normalizedPageKey(loaded.finalURL) {
-                    let extraction =
-                        await NovelBodyExtractionService.prepare(
-                            itemID: itemID,
-                            registeredURL: registeredURL,
-                            pageURL: previous.pageURL,
-                            archiveData: previous.data,
-                            itemOverride: itemOverride)
-                    PageArchiveStore.save(
-                        itemID: itemID, registeredURL: registeredURL,
-                        pageURL: previous.pageURL,
-                        data: previous.data,
-                        novelExtraction: extraction.record,
-                        novelLinkRecord: extraction.linkRecord,
-                        discardPageData:
-                            extraction.discardPageData,
-                        origin: origin)
-                } else if let savedState = loaded.savedState {
-                    PageArchiveStore.removePages(
-                        itemID: itemID, registeredURL: registeredURL,
-                        pageURLs: [loaded.finalURL],
-                        caller: "ログイン判定",
-                        expectedState: savedState)
-                }
-            } else {
-                PageDiagnostic.record(
-                    "ログイン判定削除見送り 入口=\(origin.rawValue)"
-                        + " host=\(loaded.finalURL.host ?? "-")"
-                        + " 理由=保存版が変わった")
-            }
-            return .loginPage
+        guard let archiveData = loaded.archiveData,
+              !archiveData.isEmpty else {
+            return .saveFailed
         }
-        guard loaded.saveSucceeded else { return .saveFailed }
-        // The archive is saved under the final URL, which
-        // a redirect may have changed.
+        let result = await PageSaver.saveArchiveData(
+            itemID: itemID, registeredURL: registeredURL,
+            pageURL: loaded.finalURL, data: archiveData,
+            statusCode: loaded.statusCode,
+            etag: loaded.etag,
+            lastModified: loaded.lastModified,
+            token: token,
+            origin: origin,
+            itemOverride: itemOverride,
+            acceptResult: acceptResult)
+        switch result.outcome {
+        case .loginPage:
+            return .loginPage
+        case .errorStatus:
+            return .fetchFailed
+        case .failed:
+            return .saveFailed
+        case .saved:
+            break
+        }
         let finalBefore = PageArchiveStore.normalizedPageKey(
             loaded.finalURL)
             == PageArchiveStore.normalizedPageKey(url)
@@ -412,6 +393,12 @@ enum AutoPageFetcher {
             itemID: itemID, registeredURL: registeredURL,
             pageURL: loaded.finalURL, before: finalBefore)
         else { return .saveFailed }
+        loaded.saveSucceeded = true
+        loaded.savedState = PageArchiveStore
+            .savedPageState(
+                itemID: itemID,
+                registeredURL: registeredURL,
+                pageURL: loaded.finalURL)
         return .saved(loaded)
     }
 }
@@ -502,7 +489,7 @@ enum SavedPagePendingStore {
         siteID: UUID, siteTitle: String, url: URL,
         timing: CheckTiming
     ) -> SavedPagePendingEntry? {
-        guard url.scheme == "http" || url.scheme == "https"
+        guard ShareSiteStore.isSupportedScheme(url)
         else { return nil }
         let normalized = PageArchiveStore.normalizedPageKey(url)
         lock.lock()
@@ -692,7 +679,7 @@ enum SavedPagePendingStore {
             // An entry with no fetchable URL cannot be
             // restored either, so it does not travel.
             guard let url = entry.url,
-                  url.scheme == "http" || url.scheme == "https"
+                  ShareSiteStore.isSupportedScheme(url)
             else { continue }
             groups[PageArchiveStore.normalizedPageKey(url),
                    default: []].append(entry)
@@ -839,8 +826,7 @@ enum SavedPagePendingStore {
         for pending in restored {
             guard let pageURL = URL(
                     string: pending.pageURLString),
-                  pageURL.scheme == "http"
-                    || pageURL.scheme == "https"
+                  ShareSiteStore.isSupportedScheme(pageURL)
             else { continue }
             let normalized = PageArchiveStore
                 .normalizedPageKey(pageURL)
@@ -943,6 +929,12 @@ enum SavedPagePendingProcessor {
         }
         isProcessing = true
         defer { isProcessing = false }
+        // The clear generation of the whole pass:
+        // clearing saved pages while it runs (which
+        // also cancels these entries) must not let
+        // a later entry of the same pass fetch its
+        // page back.
+        let token = PageArchiveStore.saveToken()
         // Entries whose site no longer exists are not
         // dropped here; they stay for the cleanup screen
         // and are skipped below because no site matches.
@@ -1057,7 +1049,7 @@ enum SavedPagePendingProcessor {
             let succeeded = await fetch(
                 entry: entry, site: site, url: url,
                 timeout: timeout, mode: mode,
-                deadline: deadline)
+                deadline: deadline, token: token)
             inFlightIDs.remove(entry.id)
             if succeeded {
                 succeededCount += 1
@@ -1124,7 +1116,8 @@ enum SavedPagePendingProcessor {
     private static func fetch(
         entry: SavedPagePendingEntry, site: LinkItem,
         url: URL, timeout: TimeInterval, mode: UpdateMode,
-        deadline: Date?
+        deadline: Date?,
+        token: PageArchiveStore.SaveToken
     ) async -> Bool {
         // Novel pages take a domain slot like an update
         // check, so pending fetches share the domain's
@@ -1133,7 +1126,8 @@ enum SavedPagePendingProcessor {
         var gateToken: String?
         if NovelStore.shared.isNovel(site),
            let host = url.host,
-           host.lowercased() == site.url?.host?.lowercased() {
+           NovelStore.shared.registeredDomain(
+               forHost: host) != nil {
             let settings = NovelStore.shared
                 .domainSettings(forHost: host)
             gateToken = await NovelDomainGate.acquire(
@@ -1155,6 +1149,7 @@ enum SavedPagePendingProcessor {
         let outcome = await AutoPageFetcher.fetchAndSave(
             itemID: site.id, registeredURL: site.url,
             url: url, timeout: remainingTimeout, origin: .pending,
+            token: token,
             acceptResult: {
                 guard let gateHost else { return true }
                 return NovelDomainGate.isLeaseValid(

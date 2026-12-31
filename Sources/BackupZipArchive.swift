@@ -47,6 +47,47 @@ struct SavedPageBackupManifest: Codable {
     /// while an empty array means it was recorded and
     /// nothing was waiting.
     var pendingSavedPages: [PendingSavedPage]? = nil
+    /// Fetched pages still waiting for text
+    /// extraction, and extraction failures with
+    /// the settings that produced them. Like
+    /// 保存待ち, these travel in every ZIP backup;
+    /// optional so older backups decode, nil means
+    /// unrecorded (restore leaves current records
+    /// alone), empty means recorded and none.
+    /// Update-check jobs do not travel: their
+    /// fetched archive is staged in a file outside
+    /// the backup, so the next update after a
+    /// restore fetches again.
+    var novelExtractionJobs: [NovelExtractionJob]? = nil
+    var novelExtractionFailures:
+        [NovelExtractionFailure]? = nil
+
+    struct NovelExtractionJob: Codable, Equatable {
+        var siteID: UUID? = nil
+        var siteTitle: String? = nil
+        var siteURLString: String? = nil
+        var pageURLString: String
+        var normalizedURL: String
+        var priorityRawValue: Int = 1
+        var sequence: Int64 = 0
+        var queuedAt: Date? = nil
+        var forceRetry: Bool = false
+        var archiveFingerprint:
+            PageArchiveStore.ContentFingerprint? = nil
+        var itemOverride: LinkItem? = nil
+    }
+
+    struct NovelExtractionFailure:
+        Codable, Equatable {
+        var siteID: UUID? = nil
+        var siteTitle: String? = nil
+        var siteURLString: String? = nil
+        var pageURLString: String
+        var normalizedURL: String
+        var signature:
+            NovelExtractionSettingsSignature
+        var failedAt: Date
+    }
 
     /// One 保存待ち entry as a backup carries it. The
     /// live queue's own record type belongs to the
@@ -1232,6 +1273,43 @@ enum BackupArchiveFile {
                           .normalizedPageKey(pageURL),
                   seenPending.insert(
                       pending.normalizedURL).inserted
+            else {
+                throw BackupZipError.invalidArchive
+            }
+        }
+        var seenExtractionJobs: Set<String> = []
+        for job in manifest.novelExtractionJobs ?? [] {
+            guard job.sequence >= 0,
+                  job.priorityRawValue == 0
+                      || job.priorityRawValue == 1,
+                  let pageURL = URL(
+                      string: job.pageURLString),
+                  pageURL.scheme == "http"
+                      || pageURL.scheme == "https",
+                  job.normalizedURL
+                      == PageArchiveStore
+                          .normalizedURLKey(pageURL),
+                  seenExtractionJobs.insert(
+                      (job.siteID?.uuidString ?? "")
+                          + "|" + job.normalizedURL)
+                      .inserted
+            else {
+                throw BackupZipError.invalidArchive
+            }
+        }
+        var seenExtractionFailures: Set<String> = []
+        for failure in manifest.novelExtractionFailures ?? [] {
+            guard let pageURL = URL(
+                      string: failure.pageURLString),
+                  pageURL.scheme == "http"
+                      || pageURL.scheme == "https",
+                  failure.normalizedURL
+                      == PageArchiveStore
+                          .normalizedURLKey(pageURL),
+                  seenExtractionFailures.insert(
+                      (failure.siteID?.uuidString ?? "")
+                          + "|" + failure.normalizedURL)
+                      .inserted
             else {
                 throw BackupZipError.invalidArchive
             }

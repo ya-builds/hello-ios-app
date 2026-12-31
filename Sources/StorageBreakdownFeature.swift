@@ -347,7 +347,13 @@ enum StorageBreakdownScanner {
             if $0.bytes != $1.bytes { return $0.bytes > $1.bytes }
             return $0.title < $1.title
         }
+        let extractionQueueStats =
+            PageArchiveStore.recursiveFileStats(
+                under: appSupport?.appendingPathComponent(
+                    "NovelExtractionQueue",
+                    isDirectory: true))
         let savedPageBytes = PageArchiveStore.totalBytes()
+            + extractionQueueStats.bytes
         let savedPageCount = siteGroups.reduce(0) {
             $0 + $1.pageCount
         }
@@ -526,7 +532,13 @@ enum StorageBreakdownScanner {
             appSupport?.appendingPathComponent(
                 "PomodoroAmbientSounds", isDirectory: true))
         let accountedDirectories: [URL] = [
-            "PageArchives", "TaskPhotos", "DailyNotePhotos"
+            "PageArchives", "TaskPhotos", "DailyNotePhotos",
+            // Fetched pages staged for the
+            // extraction queue are saved-page
+            // data, counted with 保存ページ below
+            // and skipped here so they are not
+            // counted twice as その他.
+            "NovelExtractionQueue"
         ].compactMap {
             appSupport?.appendingPathComponent(
                 $0, isDirectory: true)

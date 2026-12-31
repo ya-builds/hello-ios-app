@@ -116,10 +116,18 @@ enum WatchSharedStore {
     private static let startedKey = "watch.startedEntries.v1"
     private static let pausedKey = "watch.pausedEntries.v1"
 
-    private static var defaults: UserDefaults {
-        // Kept as before: no availability gate on the Watch
-        // side, only the shared ID resolution.
-        UserDefaults(suiteName: appGroupID) ?? .standard
+    /// Whether the signed App Group container is actually
+    /// reachable, the same judgement the iPhone widget uses.
+    /// When it is not, nothing is read from or written to a
+    /// per-process container the complication cannot see.
+    static var isAppGroupAvailable: Bool {
+        AppGroupResolver.isAvailable(
+            fallbackID: AppGroupResolver.watchFallbackID)
+    }
+
+    private static var defaults: UserDefaults? {
+        AppGroupResolver.defaults(
+            fallbackID: AppGroupResolver.watchFallbackID)
     }
 
     static func loadSnapshot() -> WatchSnapshot? {

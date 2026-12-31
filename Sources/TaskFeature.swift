@@ -1538,7 +1538,41 @@ extension TaskOccurrence {
     /// happen (pending only) stays with each entrance.
     mutating func applyStart(at date: Date) {
         skippedAt = nil
-        startedAt = date
+        startedAt = dateWithSecondsZeroed(date)
+    }
+
+    /// Whether a start, completion or skip later than
+    /// `date` is already recorded on this occurrence. A
+    /// queued operation from a previous day (Watch,
+    /// widget, notification) is settled on its operation
+    /// day only and must not overwrite the state such a
+    /// later operation left behind today. The actual
+    /// start of a finished run and an expiry count too:
+    /// both are traces of the occurrence having moved on
+    /// after `date`, even when it was later reopened.
+    func hasOperationAfter(_ date: Date) -> Bool {
+        [startedAt, actualStartedAt, completedAt, skippedAt,
+         expiredAt]
+            .compactMap(optionalDateWithSecondsZeroed)
+            .contains { $0 > date }
+    }
+
+    /// Whether a start, completion or skip later than
+    /// `date` but on the same logical day is recorded.
+    /// Such an operation is the final word for that day,
+    /// so an older queued operation for the same day is
+    /// not settled into that day's done history either;
+    /// a later operation on a following day leaves the
+    /// operation day's settlement standing.
+    func hasOperationAfter(_ date: Date,
+                           onSameLogicalDay boundary: DayBoundary)
+        -> Bool {
+        [startedAt, completedAt, skippedAt]
+            .compactMap(optionalDateWithSecondsZeroed)
+            .contains {
+                $0 > date
+                    && boundary.isSameLogicalDay($0, date)
+            }
     }
 }
 
@@ -3266,6 +3300,12 @@ final class TaskStore: ObservableObject {
     /// deleted-definition and frozen-version photos included,
     /// are always kept.
     func prunePhotoFilesNow() {
+        // A row that cannot be read may still reference
+        // a photo this decoded set cannot see. Keeping
+        // every file is the safe side until it can be
+        // read or explicitly replaced.
+        guard CoreDatabase.unreadableDataRowCount() == 0
+        else { return }
         TaskPhotoStore.pruneUnreferenced(
             referenced: referencedPhotoFileNames)
     }
@@ -3534,10 +3574,13 @@ final class TaskStore: ObservableObject {
     /// measured duration untouched. Freezes the definition
     /// version first, exactly as the in-app actions do.
     private nonisolated static func recordCompletionInState(
-        _ state: inout State, at index: Int, date: Date,
-        paused: Bool = false
+        _ state: inout State, at index: Int, date rawDate: Date,
+        paused: Bool = false,
+        boundary: DayBoundary = .current
     ) {
-        if let startedAt = state.occurrences[index].startedAt,
+        let date = dateWithSecondsZeroed(rawDate)
+        if let startedAt = optionalDateWithSecondsZeroed(
+                state.occurrences[index].startedAt),
            date >= startedAt {
             let actual = Int(date.timeIntervalSince(startedAt))
             state.occurrences[index].actualStartedAt = startedAt
@@ -3560,21 +3603,94 @@ final class TaskStore: ObservableObject {
         }
         state.occurrences[index].completedAt = date
         state.occurrences[index].finishedLogicalDay =
-            DayBoundary.operationLogicalDay(at: date)
+            boundary.operationLogicalDay(at: date)
         state.occurrences[index].skippedAt = nil
         state.occurrences[index].startedAt = nil
+    }
+
+    /// Settles a completion into the done history on its
+    /// operation day, without touching the occurrence
+    /// itself. Used when the occurrence cannot be
+    /// completed now because a later operation already
+    /// moved it on (started / completed / skipped today):
+    /// yesterday's 済み still counts for yesterday, and
+    /// today's state stays as it is. A later operation on
+    /// the same logical day is that day's final word, so
+    /// nothing is settled then; an occurrence already
+    /// completed on the operation day is already settled.
+    /// Returns whether the completion stands settled for
+    /// its operation day (recorded now, or already recorded
+    /// by the completion on that day).
+    @discardableResult
+    private nonisolated static func settleCompletionHistory(
+        state: State, at index: Int, date: Date,
+        boundary: DayBoundary
+    ) -> Bool {
+        let occurrence = state.occurrences[index]
+        guard occurrence.status != .deleted,
+              !occurrence.hasOperationAfter(
+                  date, onSameLogicalDay: boundary)
+        else { return false }
+        if occurrence.status == .completed {
+            let finishedDay = occurrence.finishedLogicalDay
+                ?? occurrence.completedAt.map {
+                    boundary.operationLogicalDay(at: $0)
+                }
+            if let finishedDay,
+               Calendar.current.isDate(
+                   finishedDay,
+                   inSameDayAs: boundary.operationLogicalDay(
+                       at: date)) {
+                return true
+            }
+        }
+        guard let definition = state.displayDefinition(
+            for: occurrence) else { return false }
+        DoneHistoryStore.record(
+            kind: .task, sourceID: occurrence.id,
+            name: EffectiveTaskValues(
+                definition: definition,
+                occurrence: occurrence).text,
+            at: date,
+            logicalDay: boundary.operationLogicalDay(at: date))
+        return true
+    }
+
+    /// Settles an old start / 今日はやらない into the done
+    /// history on its operation day, without touching the
+    /// occurrence itself: that day's completion entry is
+    /// removed when it does not postdate the operation,
+    /// and no other day's entry is touched. A later
+    /// operation on the same logical day is that day's
+    /// final word, so nothing is settled then.
+    private nonisolated static func settleRemovalHistory(
+        occurrence: TaskOccurrence, date: Date,
+        boundary: DayBoundary
+    ) {
+        guard occurrence.status != .deleted,
+              !occurrence.hasOperationAfter(
+                  date, onSameLogicalDay: boundary)
+        else { return }
+        DoneHistoryStore.remove(
+            kind: .task, sourceID: occurrence.id,
+            logicalDay: boundary.operationLogicalDay(at: date),
+            completedAtOrBefore: date)
     }
 
     /// Applies a notification action directly to the stored state, without
     /// needing a live store. `action` is "start", "pause", "complete" or "skip".
     /// Ending an occurrence freezes its definition version here
     /// exactly as the in-app actions do, through the same state.
-    nonisolated static func applyNotificationAction(occurrenceID: UUID, action: String, at date: Date = Date()) -> Bool {
+    nonisolated static func applyNotificationAction(occurrenceID: UUID, action: String, at rawDate: Date = Date()) -> Bool {
+        let date = dateWithSecondsZeroed(rawDate)
         var state = loadState()
         guard let index = state.occurrences.firstIndex(where: { $0.id == occurrenceID }),
               state.occurrences[index].status != .deleted else {
             return false
         }
+        // No live store here, so the stored day boundary
+        // is the judgement, as before.
+        let boundary = DayBoundary.current
         switch action.lowercased() {
         case "pause":
             guard state.occurrences[index].status == .pending,
@@ -3583,13 +3699,31 @@ final class TaskStore: ObservableObject {
             if paused { saveState(state) }
             return paused
         case "start":
-            guard state.occurrences[index].status == .pending else { return false }
+            // A later start / completion / skip already
+            // moved this occurrence on: settle the old
+            // start on its operation day only.
+            guard state.occurrences[index].status == .pending,
+                  !state.occurrences[index]
+                      .hasOperationAfter(date)
+            else {
+                settleRemovalHistory(
+                    occurrence: state.occurrences[index],
+                    date: date, boundary: boundary)
+                return false
+            }
             if let existing = state.occurrences[index].startedAt, existing <= date {
                 return true
             }
             state.occurrences[index].applyStart(at: date)
         case "complete", "completed", "done":
-            guard state.occurrences[index].status == .pending else { return false }
+            guard state.occurrences[index].status == .pending,
+                  !state.occurrences[index]
+                      .hasOperationAfter(date)
+            else {
+                return settleCompletionHistory(
+                    state: state, at: index, date: date,
+                    boundary: boundary)
+            }
             recordCompletionInState(&state, at: index, date: date)
             if let definition = state.displayDefinition(
                 for: state.occurrences[index]) {
@@ -3598,20 +3732,48 @@ final class TaskStore: ObservableObject {
                     name: EffectiveTaskValues(
                         definition: definition,
                         occurrence: state.occurrences[index]).text,
-                    at: date)
+                    at: date,
+                    logicalDay: boundary.operationLogicalDay(
+                        at: date))
             }
         case "skip", "skipped":
-            guard state.occurrences[index].status == .pending else { return false }
+            guard state.occurrences[index].status == .pending,
+                  !state.occurrences[index]
+                      .hasOperationAfter(date)
+            else {
+                settleRemovalHistory(
+                    occurrence: state.occurrences[index],
+                    date: date, boundary: boundary)
+                return false
+            }
+            // A dateless task is only out of today's
+            // targets, like the in-app skip: it stays
+            // pending and returns tomorrow.
+            if let definition = state.displayDefinition(
+                for: state.occurrences[index]),
+               !state.occurrences[index].hasScheduledDate(
+                   definition: definition) {
+                state.occurrences[index].skippedAt = date
+                state.occurrences[index].startedAt = nil
+                state.occurrences[index].actualStartedAt = nil
+                state.occurrences[index].actualSeconds = nil
+                settleRemovalHistory(
+                    occurrence: state.occurrences[index],
+                    date: date, boundary: boundary)
+                break
+            }
             freezeOccurrence(at: index, in: &state)
             state.occurrences[index].status = .skipped
             state.occurrences[index].skippedAt = date
             state.occurrences[index].finishedLogicalDay =
-                DayBoundary.operationLogicalDay(at: date)
+                boundary.operationLogicalDay(at: date)
             state.occurrences[index].completedAt = nil
             state.occurrences[index].startedAt = nil
             state.occurrences[index].actualStartedAt = nil
             state.occurrences[index].actualSeconds = nil
-            DoneHistoryStore.removeAll(kind: .task, sourceID: occurrenceID)
+            settleRemovalHistory(
+                occurrence: state.occurrences[index],
+                date: date, boundary: boundary)
         default:
             return false
         }
@@ -4755,7 +4917,8 @@ final class TaskStore: ObservableObject {
                   let deadline = effective.deadlineDate(
                       effectiveDay: occurrence.effectiveDay, boundary: boundary),
                   deadline <= now else { continue }
-            if let startedAt = occurrence.startedAt {
+            if let startedAt = optionalDateWithSecondsZeroed(
+                    occurrence.startedAt) {
                 startedExpired = true
                 if deadline >= startedAt {
                     state.occurrences[index].actualSeconds =
@@ -5719,28 +5882,61 @@ final class TaskStore: ObservableObject {
     // MARK: Occurrence actions
 
     func start(_ card: TaskCardData, at date: Date = Date()) { start(occurrenceID: card.id, at: date) }
-    func start(occurrenceID: UUID, at date: Date = Date()) {
-        updateOccurrence(id: occurrenceID) { occurrence in
-            guard occurrence.status == .pending else { return }
-            // Starting a dateless task taken out for today
-            // puts it back into today's targets, like a site.
-            if let existing = occurrence.startedAt, existing <= date { return }
-            occurrence.applyStart(at: date)
+    func start(occurrenceID: UUID, at rawDate: Date = Date()) {
+        let date = dateWithSecondsZeroed(rawDate)
+        guard let index = occurrences.firstIndex(
+            where: { $0.id == occurrenceID }) else { return }
+        // A later start / completion / skip already moved
+        // this occurrence on (for example today's start
+        // after yesterday's queued Watch start): settle
+        // the old start on its operation day only and
+        // leave today's state as it is.
+        guard occurrences[index].status == .pending,
+              !occurrences[index].hasOperationAfter(date)
+        else {
+            Self.settleRemovalHistory(
+                occurrence: occurrences[index], date: date,
+                boundary: dayBoundary)
+            return
         }
+        // Starting a dateless task taken out for today
+        // puts it back into today's targets, like a site.
+        // The earliest start stands, so a queued start
+        // cannot move a recorded start later.
+        if let existing = occurrences[index].startedAt,
+           existing <= date { return }
+        var occurrence = occurrences[index]
+        occurrence.applyStart(at: date)
+        occurrences[index] = occurrence
+        save()
     }
 
     func complete(_ card: TaskCardData, at date: Date = Date()) { complete(occurrenceID: card.id, at: date) }
     func complete(_ occurrence: TaskOccurrence, at date: Date = Date()) { complete(occurrenceID: occurrence.id, at: date) }
-    func complete(occurrenceID: UUID, at date: Date = Date()) {
+    func complete(occurrenceID: UUID, at rawDate: Date = Date()) {
+        let date = dateWithSecondsZeroed(rawDate)
         var state = currentState
         guard let index = state.occurrences.firstIndex(
-            where: { $0.id == occurrenceID }),
-              state.occurrences[index].status == .pending
-        else { return }
+            where: { $0.id == occurrenceID }) else { return }
+        // A later start / completion / skip already moved
+        // this occurrence on (for example started again
+        // today after yesterday's queued Watch 済み):
+        // settle yesterday's completion into yesterday's
+        // done history only and leave today's state as
+        // it is.
+        guard state.occurrences[index].status == .pending,
+              !state.occurrences[index].hasOperationAfter(date)
+        else {
+            Self.settleCompletionHistory(
+                state: state, at: index, date: date,
+                boundary: dayBoundary)
+            return
+        }
         // Freeze the whole definition (repeat conditions and
         // tag name included) as it stands at completion;
         // later definition edits never rewrite this record.
-        Self.recordCompletionInState(&state, at: index, date: date)
+        Self.recordCompletionInState(
+            &state, at: index, date: date, boundary: dayBoundary)
         let completedOccurrence = state.occurrences[index]
         let shownDefinition = state.displayDefinition(
             for: completedOccurrence)
@@ -5752,7 +5948,9 @@ final class TaskStore: ObservableObject {
                 name: EffectiveTaskValues(
                     definition: shownDefinition,
                     occurrence: completedOccurrence).text,
-                at: date)
+                at: date,
+                logicalDay: dayBoundary.operationLogicalDay(
+                    at: date))
         }
     }
 
@@ -5784,7 +5982,9 @@ final class TaskStore: ObservableObject {
     @discardableResult
     func pause(occurrenceID: UUID, at date: Date = Date()) -> Bool {
         var state = currentState
-        guard Self.pauseInState(&state, occurrenceID: occurrenceID, at: date) else { return false }
+        guard Self.pauseInState(
+            &state, occurrenceID: occurrenceID, at: date,
+            boundary: dayBoundary) else { return false }
         adopt(state)
         save()
         return true
@@ -5792,10 +5992,22 @@ final class TaskStore: ObservableObject {
 
     private nonisolated static func pauseInState(_ state: inout State,
                                                  occurrenceID: UUID,
-                                                 at date: Date) -> Bool {
+                                                 at rawDate: Date,
+                                                 boundary: DayBoundary = .current) -> Bool {
+        let date = dateWithSecondsZeroed(rawDate)
+        // A later start / completion / skip already moved
+        // this occurrence on: an old queued pause creates
+        // no remaining task and completes nothing today.
+        // (A later start alone already fails the
+        // `date >= startedAt` check below; this also
+        // covers a later completion or skip that was
+        // since reopened.)
         guard let occurrenceIndex = state.occurrences.firstIndex(where: { $0.id == occurrenceID }),
               state.occurrences[occurrenceIndex].status == .pending,
-              let startedAt = state.occurrences[occurrenceIndex].startedAt,
+              !state.occurrences[occurrenceIndex]
+                  .hasOperationAfter(date),
+              let startedAt = optionalDateWithSecondsZeroed(
+                  state.occurrences[occurrenceIndex].startedAt),
               date >= startedAt,
               // A pending occurrence left behind by a deleted
               // definition pauses by its frozen definition,
@@ -5816,7 +6028,8 @@ final class TaskStore: ObservableObject {
         let remainingMinutes = (remainingSeconds + 59) / 60
 
         recordCompletionInState(
-            &state, at: occurrenceIndex, date: date, paused: true)
+            &state, at: occurrenceIndex, date: date, paused: true,
+            boundary: boundary)
 
         // The effective memo already includes the extra memo (or
         // replaces it), and the new occurrence starts with no
@@ -5853,12 +6066,24 @@ final class TaskStore: ObservableObject {
 
     func skip(_ card: TaskCardData, at date: Date = Date()) { skip(occurrenceID: card.id, at: date) }
     func skip(_ occurrence: TaskOccurrence, at date: Date = Date()) { skip(occurrenceID: occurrence.id, at: date) }
-    func skip(occurrenceID: UUID, at date: Date = Date()) {
+    func skip(occurrenceID: UUID, at rawDate: Date = Date()) {
+        let date = dateWithSecondsZeroed(rawDate)
         var state = currentState
         guard let index = state.occurrences.firstIndex(
-            where: { $0.id == occurrenceID }),
-              state.occurrences[index].status == .pending
-        else { return }
+            where: { $0.id == occurrenceID }) else { return }
+        // A later start / completion / skip already moved
+        // this occurrence on (for example completed today
+        // after yesterday's queued Watch 今日はやらない):
+        // settle the old skip on its operation day only
+        // and leave today's state as it is.
+        guard state.occurrences[index].status == .pending,
+              !state.occurrences[index].hasOperationAfter(date)
+        else {
+            Self.settleRemovalHistory(
+                occurrence: state.occurrences[index],
+                date: date, boundary: dayBoundary)
+            return
+        }
         // A dateless task is only out of today's targets,
         // like a site: it stays pending and returns tomorrow.
         if let definition = state.displayDefinition(
@@ -5871,20 +6096,29 @@ final class TaskStore: ObservableObject {
             state.occurrences[index].actualSeconds = nil
             adopt(state)
             save()
+            Self.settleRemovalHistory(
+                occurrence: state.occurrences[index],
+                date: date, boundary: dayBoundary)
             return
         }
         Self.freezeOccurrence(at: index, in: &state)
         state.occurrences[index].status = .skipped
         state.occurrences[index].skippedAt = date
         state.occurrences[index].finishedLogicalDay =
-            DayBoundary.operationLogicalDay(at: date)
+            dayBoundary.operationLogicalDay(at: date)
         state.occurrences[index].completedAt = nil
         state.occurrences[index].startedAt = nil
         state.occurrences[index].actualStartedAt = nil
         state.occurrences[index].actualSeconds = nil
         adopt(state)
         save()
-        DoneHistoryStore.removeAll(kind: .task, sourceID: occurrenceID)
+        // Only the operation day's completion entry goes:
+        // another day's 済み for this same occurrence
+        // (completed, reopened, skipped on a later day)
+        // stays in the history.
+        Self.settleRemovalHistory(
+            occurrence: state.occurrences[index],
+            date: date, boundary: dayBoundary)
     }
 
     func deleteOccurrence(_ card: TaskCardData) { deleteOccurrence(occurrenceID: card.id) }
@@ -5923,19 +6157,82 @@ final class TaskStore: ObservableObject {
     /// version, shown exactly as before; nothing generates
     /// from it again.
     func reopen(occurrenceID: UUID) {
+        reopen(occurrenceID: occurrenceID, operationDate: nil)
+    }
+
+    /// Undoing a 済み / 今日はやらない tapped at `rawDate`
+    /// (a queued Watch / widget undo): the occurrence is
+    /// reopened only when the finish it would undo is
+    /// still the current one, judged by the current
+    /// `finishedLogicalDay` matching the operation's
+    /// logical day under the day boundary. When the
+    /// occurrence has since been finished again on a
+    /// later day, or a later start / completion / skip
+    /// already moved it on, nothing changes and this
+    /// returns false, so today's state is never undone
+    /// by yesterday's tap. Undoing 今日はやらない on a
+    /// dateless task (never finished, so no
+    /// `finishedLogicalDay`) matches on the logical day
+    /// of its skip mark instead.
+    @discardableResult
+    func reopen(occurrenceID: UUID, at rawDate: Date) -> Bool {
+        reopen(occurrenceID: occurrenceID,
+               operationDate: dateWithSecondsZeroed(rawDate))
+    }
+
+    @discardableResult
+    private func reopen(occurrenceID: UUID,
+                        operationDate: Date?) -> Bool {
         var state = currentState
         guard let index = state.occurrences.firstIndex(
-            where: { $0.id == occurrenceID }) else { return }
+            where: { $0.id == occurrenceID }) else { return false }
+        if let operationDate {
+            // An old undo never revives a deleted or
+            // expired occurrence, and never undoes a
+            // finish from another logical day.
+            guard !state.occurrences[index]
+                    .hasOperationAfter(operationDate)
+            else { return false }
+            switch state.occurrences[index].status {
+            case .pending:
+                guard let skippedAt = state.occurrences[index]
+                        .skippedAt,
+                      dayBoundary.isSameLogicalDay(
+                          skippedAt, operationDate)
+                else { return false }
+            case .completed, .skipped:
+                guard let finishedLogicalDay =
+                        state.occurrences[index]
+                            .finishedLogicalDay,
+                      Calendar.current.isDate(
+                          finishedLogicalDay,
+                          inSameDayAs: dayBoundary
+                              .operationLogicalDay(
+                                  at: operationDate))
+                else { return false }
+            case .expired, .deleted:
+                return false
+            }
+        }
         // Undoing 今日はやらない on a dateless task only
         // clears that day's mark; the task never finished.
         if state.occurrences[index].status == .pending {
             guard state.occurrences[index].skippedAt != nil
-            else { return }
+            else { return false }
             state.occurrences[index].skippedAt = nil
             adopt(state)
             save()
-            return
+            return true
         }
+        // The day whose done-history entry this reopen
+        // removes, judged before the finish is cleared
+        // below. Only that day's entry goes: another
+        // day's 済み for this same occurrence stays.
+        let finishedDay = state.occurrences[index]
+            .finishedLogicalDay
+            ?? state.occurrences[index].operatedAt.map {
+                dayBoundary.operationLogicalDay(at: $0)
+            }
         let occurrence = state.occurrences[index]
         if let latest = state.definitions.first(where: {
             $0.id == occurrence.definitionID
@@ -5963,10 +6260,10 @@ final class TaskStore: ObservableObject {
         // completion registration goes either way. Judged
         // before the end is cleared below.
         let runningStart: Date?
-        if let actualStartedAt =
-            state.occurrences[index].actualStartedAt,
-           let completedAt =
-            state.occurrences[index].completedAt,
+        if let actualStartedAt = optionalDateWithSecondsZeroed(
+                state.occurrences[index].actualStartedAt),
+           let completedAt = optionalDateWithSecondsZeroed(
+                state.occurrences[index].completedAt),
            actualStartedAt < completedAt,
            state.occurrences[index].pausedCompletion != true {
             runningStart = actualStartedAt
@@ -5984,7 +6281,12 @@ final class TaskStore: ObservableObject {
         state.occurrences[index].hasFinishedBefore = true
         adopt(state)
         save()
-        DoneHistoryStore.removeAll(kind: .task, sourceID: occurrenceID)
+        if let finishedDay {
+            DoneHistoryStore.remove(
+                kind: .task, sourceID: occurrenceID,
+                logicalDay: finishedDay)
+        }
+        return true
     }
 
     /// Rewrites an occurrence's overrides so that, following
@@ -6387,8 +6689,12 @@ final class TaskStore: ObservableObject {
     /// whether entering a start revives them is not
     /// decided, and the editor does not offer it.
     func applyActualTimingEdit(cardID: UUID,
-                               actualStartedAt: Date?,
-                               completedAt: Date?) {
+                               actualStartedAt rawActualStartedAt: Date?,
+                               completedAt rawCompletedAt: Date?) {
+        let actualStartedAt =
+            optionalDateWithSecondsZeroed(rawActualStartedAt)
+        let completedAt =
+            optionalDateWithSecondsZeroed(rawCompletedAt)
         guard let index = occurrences.firstIndex(
             where: { $0.id == cardID }) else { return }
         var occurrence = occurrences[index]
@@ -8483,7 +8789,8 @@ struct TaskOccurrenceEditView: View {
             || actualCompletedAt
                 != initialSnapshot.actualCompletedAt) {
             onSaveActualTiming?(
-                actualStartedAt, actualCompletedAt)
+                optionalDateWithSecondsZeroed(actualStartedAt),
+                optionalDateWithSecondsZeroed(actualCompletedAt))
         }
     }
 
@@ -9249,7 +9556,11 @@ struct TaskOccurrenceNavigationView: View {
         for card: TaskCardData
     ) -> ((Date?, Date?) -> Void)? {
         guard let save = onSaveActualTiming else { return nil }
-        return { (startedAt: Date?, completedAt: Date?) in
+        return { (rawStartedAt: Date?, rawCompletedAt: Date?) in
+            let startedAt =
+                optionalDateWithSecondsZeroed(rawStartedAt)
+            let completedAt =
+                optionalDateWithSecondsZeroed(rawCompletedAt)
             save(card, startedAt, completedAt)
             // Keep this sequence's card in step,
             // so coming back shows the saved

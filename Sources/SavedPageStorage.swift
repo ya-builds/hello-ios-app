@@ -46,6 +46,19 @@ enum SavedPageStorageStore {
         var expiresAt: Date? = nil
     }
 
+    /// One IndexedDB record (or whole store) the page
+    /// deleted. Kept as a tombstone so a stale page that
+    /// still holds the record cannot seed it back.
+    /// `keyJSON` is the type-tagged key from the dump,
+    /// serialized with sorted keys; nil with `clear`
+    /// means the whole store was cleared.
+    struct IndexedDBDeletion: Codable, Equatable, Hashable {
+        var database: String
+        var store: String
+        var keyJSON: String? = nil
+        var clear: Bool = false
+    }
+
     struct Snapshot: Codable {
         var origin: String
         var entries: [String: String]
@@ -61,6 +74,18 @@ enum SavedPageStorageStore {
         var indexedDBJSON: String? = nil
         /// Clear generation this snapshot belongs to.
         var epoch: Int? = nil
+        /// Tombstones: keys / cookies / IndexedDB records
+        /// deleted on a page. Seeding removes them from
+        /// the real container instead of only merging
+        /// what is held, so a deletion is not undone by
+        /// a container (or a stale page) that still has
+        /// the old record. Optional so snapshots written
+        /// before tombstones existed still decode.
+        var deletedLocalKeys: [String]? = nil
+        var deletedSessionKeys: [String]? = nil
+        /// "name|path" identities, as in capture merging.
+        var deletedCookies: [String]? = nil
+        var deletedIndexedDB: [IndexedDBDeletion]? = nil
     }
 
     /// Everything held for one origin, for backup / restore.
@@ -70,6 +95,10 @@ enum SavedPageStorageStore {
         var sessionEntries: [String: String] = [:]
         var cookies: [HeldCookie] = []
         var indexedDBJSON: String? = nil
+        var deletedLocalKeys: [String]? = nil
+        var deletedSessionKeys: [String]? = nil
+        var deletedCookies: [String]? = nil
+        var deletedIndexedDB: [IndexedDBDeletion]? = nil
     }
 
     /// One capture from a page. A nil part means "unchanged,
@@ -88,6 +117,17 @@ enum SavedPageStorageStore {
         var indexedDBRejection: String? = nil
         var deletedLocalKeys: [String] = []
         var deletedSessionKeys: [String] = []
+        /// Keys this page set again after they had been
+        /// deleted (tombstoned) before it was seeded, so
+        /// the tombstone can be lifted for exactly those.
+        var restoredLocalKeys: [String] = []
+        var restoredSessionKeys: [String] = []
+        var deletedIndexedDB: [IndexedDBDeletion] = []
+        var restoredIndexedDB: [IndexedDBDeletion] = []
+        /// Which bridge instance sent this capture, so
+        /// the version acknowledgement only reaches the
+        /// page that was actually captured.
+        var bridgeID: String? = nil
         var seedVersion: Int = 0
         /// Clear generation the page was seeded in; a capture
         /// from before a clear is refused whole, so clearing
@@ -109,6 +149,9 @@ enum SavedPageStorageStore {
         var staleEpoch: Bool
         /// Held version after the capture.
         var version: Int
+        /// Bridge instance that sent the capture, echoed
+        /// back so its seed version can be advanced.
+        var bridgeID: String? = nil
     }
 
     /// Posted when part of a capture could not be held.
@@ -232,11 +275,14 @@ enum SavedPageStorageStore {
     /// When the page was seeded with the current version, its
     /// snapshot already contains everything held, so it replaces
     /// the held copy and deletions/reset work as the site
-    /// intends. When another page has captured since (stale
-    /// seed), values are union-merged instead so concurrent
-    /// edits cannot erase each other, and a stale page's
-    /// deletions and cookie/IndexedDB removals are not honoured
-    /// over newer held data.
+    /// intends; what disappeared becomes a tombstone. When
+    /// another page has captured since (stale seed), values are
+    /// union-merged instead so concurrent edits cannot erase
+    /// each other, but explicit deletions from either side are
+    /// honoured through the tombstones: a stale page neither
+    /// overwrites newer records nor seeds deleted ones back.
+    /// The capturing page's seed version is advanced by the
+    /// acknowledgement, so its own next capture is not stale.
     @discardableResult
     static func capture(_ capture: Capture) -> CaptureResult {
         lock.lock()
@@ -247,7 +293,8 @@ enum SavedPageStorageStore {
             lock.unlock()
             return CaptureResult(
                 stored: false, rejectedKinds: [],
-                staleEpoch: true, version: version)
+                staleEpoch: true, version: version,
+                bridgeID: capture.bridgeID)
         }
         // A snapshot written in an earlier session can carry
         // a higher generation than this session has seen;
@@ -301,6 +348,72 @@ enum SavedPageStorageStore {
             incoming: capture.sessionEntries,
             kind: "sessionStorage")
 
+        // Tombstones meet the merged entries. A current
+        // page's snapshot is authoritative: keys it no
+        // longer has were deleted, keys it has again are
+        // restored. A stale page only lifts a tombstone
+        // for a key it explicitly set after seeding;
+        // merely still holding an old value does not.
+        // Explicit deletions win over the union merge
+        // unless the same capture has the key again.
+        func reconciled(
+            entries: [String: String],
+            held: [String: String],
+            incoming: [String: String]?,
+            deleted: [String],
+            restored: [String],
+            tombstones: Set<String>
+        ) -> (entries: [String: String],
+              tombstones: Set<String>) {
+            var entries = entries
+            var tombstones = tombstones
+            if let incoming {
+                if stale {
+                    tombstones.subtract(restored)
+                } else {
+                    tombstones.subtract(incoming.keys)
+                    tombstones.formUnion(
+                        held.keys.filter {
+                            incoming[$0] == nil
+                        })
+                }
+                tombstones.formUnion(
+                    deleted.filter { incoming[$0] == nil })
+                for key in restored {
+                    if let value = incoming[key],
+                       value.utf8.count <= maxValueBytes {
+                        entries[key] = value
+                        tombstones.remove(key)
+                    }
+                }
+            } else {
+                tombstones.formUnion(deleted)
+            }
+            for key in tombstones {
+                entries.removeValue(forKey: key)
+            }
+            return (entries, tombstones)
+        }
+        let localReconciled = reconciled(
+            entries: local,
+            held: existing?.entries ?? [:],
+            incoming: capture.localEntries,
+            deleted: capture.deletedLocalKeys,
+            restored: capture.restoredLocalKeys,
+            tombstones: Set(existing?.deletedLocalKeys ?? []))
+        local = localReconciled.entries
+        var deletedLocalKeys = localReconciled.tombstones
+        let sessionReconciled = reconciled(
+            entries: session,
+            held: existing?.sessionEntries ?? [:],
+            incoming: capture.sessionEntries,
+            deleted: capture.deletedSessionKeys,
+            restored: capture.restoredSessionKeys,
+            tombstones: Set(
+                existing?.deletedSessionKeys ?? []))
+        session = sessionReconciled.entries
+        var deletedSessionKeys = sessionReconciled.tombstones
+
         var cookies = existing?.cookies ?? []
         if let incoming = capture.cookies {
             let now = Date()
@@ -333,6 +446,27 @@ enum SavedPageStorageStore {
                 cookies = usable
             }
         }
+        var deletedCookies = Set(existing?.deletedCookies ?? [])
+        if let incoming = capture.cookies {
+            if !stale {
+                // Present in the raw snapshot counts even
+                // when too large to hold, so a refused
+                // cookie is not tombstoned and deleted
+                // from the real container.
+                let present = Set(incoming.map {
+                    $0.name + "|" + $0.path
+                })
+                deletedCookies.subtract(present)
+                deletedCookies.formUnion(
+                    (existing?.cookies ?? []).map {
+                        $0.name + "|" + $0.path
+                    }.filter { !present.contains($0) })
+            }
+            cookies.removeAll {
+                deletedCookies.contains(
+                    $0.name + "|" + $0.path)
+            }
+        }
 
         var indexedDB = existing?.indexedDBJSON
         if capture.indexedDBRejection != nil {
@@ -348,6 +482,35 @@ enum SavedPageStorageStore {
             } else {
                 indexedDB = incoming
             }
+        }
+        var deletedIndexedDB = Set(
+            existing?.deletedIndexedDB ?? [])
+        let deletedIndexedDBBeforeCapture = deletedIndexedDB
+        deletedIndexedDB.subtract(capture.restoredIndexedDB)
+        // A whole-store clear is applied to this capture
+        // but not kept as a tombstone: it would delete
+        // records created after the clear as well. The
+        // records it removed are tombstoned one by one
+        // below (from the held dump, and from the
+        // bridge's cached dump in the payload).
+        deletedIndexedDB.formUnion(
+            capture.deletedIndexedDB.filter { !$0.clear })
+        if !stale,
+           capture.indexedDBRejection == nil,
+           let incoming = capture.indexedDBJSON,
+           incoming.utf8.count <= maxTotalBytes,
+           largestIndexedDBRecordBytes(incoming)
+            <= maxValueBytes,
+           let held = existing?.indexedDBJSON {
+            deletedIndexedDB.formUnion(
+                indexedDBDeletions(
+                    from: held, absentFrom: incoming))
+        }
+        if let current = indexedDB {
+            indexedDB = applyingIndexedDBDeletions(
+                deletedIndexedDB.union(
+                    capture.deletedIndexedDB.filter(\.clear)),
+                to: current) ?? current
         }
 
         // The 8 MB total is for everything held together.
@@ -366,6 +529,14 @@ enum SavedPageStorageStore {
         if totalBytes() > maxTotalBytes,
            indexedDB != existing?.indexedDBJSON {
             indexedDB = existing?.indexedDBJSON
+            // The dump part was refused, so deletions
+            // derived from it are refused too; explicit
+            // deletions the bridge reported stay.
+            deletedIndexedDB = deletedIndexedDBBeforeCapture
+                .subtracting(capture.restoredIndexedDB)
+                .union(capture.deletedIndexedDB.filter {
+                    !$0.clear
+                })
             if !rejected.contains("indexedDB") {
                 rejected.append("indexedDB")
             }
@@ -373,6 +544,7 @@ enum SavedPageStorageStore {
         if totalBytes() > maxTotalBytes,
            cookies != (existing?.cookies ?? []) {
             cookies = existing?.cookies ?? []
+            deletedCookies = Set(existing?.deletedCookies ?? [])
             if !rejected.contains("cookies") {
                 rejected.append("cookies")
             }
@@ -380,6 +552,8 @@ enum SavedPageStorageStore {
         if totalBytes() > maxTotalBytes,
            session != (existing?.sessionEntries ?? [:]) {
             session = existing?.sessionEntries ?? [:]
+            deletedSessionKeys = Set(
+                existing?.deletedSessionKeys ?? [])
             if !rejected.contains("sessionStorage") {
                 rejected.append("sessionStorage")
             }
@@ -390,6 +564,8 @@ enum SavedPageStorageStore {
             // of this capture is refused whole rather than
             // held half-way.
             local = existing?.entries ?? [:]
+            deletedLocalKeys = Set(
+                existing?.deletedLocalKeys ?? [])
             if capture.localEntries != nil,
                !rejected.contains("localStorage") {
                 rejected.append("localStorage")
@@ -400,12 +576,21 @@ enum SavedPageStorageStore {
             && session == (existing?.sessionEntries ?? [:])
             && cookies == (existing?.cookies ?? [])
             && indexedDB == existing?.indexedDBJSON
+            && deletedLocalKeys
+                == Set(existing?.deletedLocalKeys ?? [])
+            && deletedSessionKeys
+                == Set(existing?.deletedSessionKeys ?? [])
+            && deletedCookies
+                == Set(existing?.deletedCookies ?? [])
+            && deletedIndexedDB
+                == Set(existing?.deletedIndexedDB ?? [])
         let result: CaptureResult
         if unchanged {
             result = CaptureResult(
                 stored: false, rejectedKinds: rejected,
                 staleEpoch: false,
-                version: existing?.version ?? 0)
+                version: existing?.version ?? 0,
+                bridgeID: capture.bridgeID)
         } else {
             let snapshot = Snapshot(
                 origin: capture.origin,
@@ -415,7 +600,19 @@ enum SavedPageStorageStore {
                 sessionEntries: session.isEmpty ? nil : session,
                 cookies: cookies.isEmpty ? nil : cookies,
                 indexedDBJSON: indexedDB,
-                epoch: epoch)
+                epoch: epoch,
+                deletedLocalKeys: deletedLocalKeys.isEmpty
+                    ? nil : deletedLocalKeys.sorted(),
+                deletedSessionKeys: deletedSessionKeys.isEmpty
+                    ? nil : deletedSessionKeys.sorted(),
+                deletedCookies: deletedCookies.isEmpty
+                    ? nil : deletedCookies.sorted(),
+                deletedIndexedDB: deletedIndexedDB.isEmpty
+                    ? nil : deletedIndexedDB.sorted {
+                        ($0.database, $0.store, $0.keyJSON ?? "")
+                            < ($1.database, $1.store,
+                               $1.keyJSON ?? "")
+                    })
             var stored = false
             if let fileURL = fileURL(forOrigin: capture.origin),
                let directory = Self.directory,
@@ -426,7 +623,8 @@ enum SavedPageStorageStore {
             }
             result = CaptureResult(
                 stored: stored, rejectedKinds: rejected,
-                staleEpoch: false, version: snapshot.version)
+                staleEpoch: false, version: snapshot.version,
+                bridgeID: capture.bridgeID)
         }
         lock.unlock()
         if !rejected.isEmpty {
@@ -495,12 +693,7 @@ enum SavedPageStorageStore {
               let incomingDatabases = databases(incoming)
         else { return nil }
         func identity(_ value: Any) -> String {
-            if let data = try? JSONSerialization.data(
-                withJSONObject: [value]),
-               let text = String(data: data, encoding: .utf8) {
-                return text
-            }
-            return String(describing: value)
+            jsonIdentity(value)
         }
         var result = heldDatabases
         for incomingDatabase in incomingDatabases {
@@ -554,6 +747,119 @@ enum SavedPageStorageStore {
         return text
     }
 
+    /// Records present in `held` but absent from
+    /// `incoming`, as tombstones. Used when a current
+    /// page's fresh dump replaces the held one, so the
+    /// records it deleted stay deleted even if a stale
+    /// page still holds them.
+    private static func indexedDBDeletions(
+        from held: String, absentFrom incoming: String
+    ) -> Set<IndexedDBDeletion> {
+        func identities(
+            _ json: String
+        ) -> [String: IndexedDBDeletion]? {
+            guard let root = try? JSONSerialization
+                .jsonObject(with: Data(json.utf8))
+                    as? [String: Any],
+                let databases = root["databases"]
+                    as? [[String: Any]]
+            else { return nil }
+            var result: [String: IndexedDBDeletion] = [:]
+            for database in databases {
+                guard let name = database["name"] as? String
+                else { continue }
+                for store in database["stores"]
+                    as? [[String: Any]] ?? [] {
+                    guard let storeName = store["name"]
+                        as? String else { continue }
+                    for record in store["records"]
+                        as? [[String: Any]] ?? [] {
+                        let key = record["key"] ?? NSNull()
+                        let identity = name + "\u{1}"
+                            + storeName + "\u{1}"
+                            + jsonIdentity(key)
+                        let keyJSON = (try? JSONSerialization
+                            .data(
+                                withJSONObject: key,
+                                options: [.sortedKeys]))
+                            .flatMap {
+                                String(data: $0, encoding: .utf8)
+                            }
+                        result[identity] = IndexedDBDeletion(
+                            database: name, store: storeName,
+                            keyJSON: keyJSON)
+                    }
+                }
+            }
+            return result
+        }
+        guard let heldRecords = identities(held),
+              let incomingRecords = identities(incoming)
+        else { return [] }
+        return Set(heldRecords.compactMap { identity, deletion in
+            incomingRecords[identity] == nil ? deletion : nil
+        })
+    }
+
+    /// Removes tombstoned records from a dump. Nil when
+    /// the dump cannot be read; the caller then keeps
+    /// the dump as it was rather than losing it.
+    private static func applyingIndexedDBDeletions(
+        _ deletions: Set<IndexedDBDeletion>, to json: String
+    ) -> String? {
+        guard !deletions.isEmpty else { return json }
+        guard let root = try? JSONSerialization.jsonObject(
+            with: Data(json.utf8)) as? [String: Any],
+            var databases = root["databases"]
+                as? [[String: Any]]
+        else { return nil }
+        var clearedStores: Set<String> = []
+        var deletedRecords: Set<String> = []
+        for deletion in deletions {
+            let storeIdentity = deletion.database + "\u{1}"
+                + deletion.store
+            if deletion.clear {
+                clearedStores.insert(storeIdentity)
+            } else if let keyJSON = deletion.keyJSON,
+                      let key = try? JSONSerialization
+                        .jsonObject(with: Data(keyJSON.utf8)) {
+                deletedRecords.insert(
+                    storeIdentity + "\u{1}" + jsonIdentity(key))
+            }
+        }
+        for databaseIndex in databases.indices {
+            guard let name = databases[databaseIndex]["name"]
+                as? String else { continue }
+            var stores = databases[databaseIndex]["stores"]
+                as? [[String: Any]] ?? []
+            for storeIndex in stores.indices {
+                guard let storeName = stores[storeIndex]["name"]
+                    as? String else { continue }
+                let storeIdentity = name + "\u{1}" + storeName
+                var records = stores[storeIndex]["records"]
+                    as? [[String: Any]] ?? []
+                if clearedStores.contains(storeIdentity) {
+                    records = []
+                } else {
+                    records.removeAll { record in
+                        deletedRecords.contains(
+                            storeIdentity + "\u{1}"
+                                + jsonIdentity(
+                                    record["key"] ?? NSNull()))
+                    }
+                }
+                stores[storeIndex]["records"] = records
+            }
+            databases[databaseIndex]["stores"] = stores
+        }
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: ["databases": databases],
+            options: [.sortedKeys]),
+            let text = String(data: data, encoding: .utf8)
+        else { return nil }
+        return text
+    }
+
     /// Union-merges two localStorage values. JSON objects merge key
     /// by key and JSON arrays union their elements, which is how
     /// record stores (records keyed by id, attempts as arrays) keep
@@ -598,7 +904,10 @@ enum SavedPageStorageStore {
     }
 
     private static func jsonIdentity(_ value: Any) -> String {
-        if let data = try? JSONSerialization.data(withJSONObject: [value]),
+        // Sorted keys: dictionary order must not make the
+        // same record look like two different ones.
+        if let data = try? JSONSerialization.data(
+            withJSONObject: [value], options: [.sortedKeys]),
            let text = String(data: data, encoding: .utf8) {
             return text
         }
@@ -632,7 +941,11 @@ enum SavedPageStorageStore {
                 localEntries: snapshot.entries,
                 sessionEntries: snapshot.sessionEntries ?? [:],
                 cookies: snapshot.cookies ?? [],
-                indexedDBJSON: snapshot.indexedDBJSON)
+                indexedDBJSON: snapshot.indexedDBJSON,
+                deletedLocalKeys: snapshot.deletedLocalKeys,
+                deletedSessionKeys: snapshot.deletedSessionKeys,
+                deletedCookies: snapshot.deletedCookies,
+                deletedIndexedDB: snapshot.deletedIndexedDB)
         }.sorted { $0.origin < $1.origin }
     }
 
@@ -677,6 +990,23 @@ enum SavedPageStorageStore {
                 && merged[key] == nil {
                 merged[key] = value
             }
+            // Tombstones: an added restore must not seed
+            // back what was deleted here; a replacing
+            // restore deletes what the backup no longer
+            // has. The other kinds keep their tombstones.
+            var deletedLocalKeys = Set(
+                existing?.deletedLocalKeys ?? [])
+            if mode == .replaceAll {
+                deletedLocalKeys.subtract(entries.keys)
+                deletedLocalKeys.formUnion(
+                    (existing?.entries ?? [:]).keys.filter {
+                        entries[$0] == nil
+                    })
+            } else {
+                for key in deletedLocalKeys {
+                    merged.removeValue(forKey: key)
+                }
+            }
             guard merged.values.reduce(0, {
                 $0 + $1.utf8.count
             }) <= maxTotalBytes else { continue }
@@ -687,7 +1017,12 @@ enum SavedPageStorageStore {
                 sessionEntries: existing?.sessionEntries,
                 cookies: existing?.cookies,
                 indexedDBJSON: existing?.indexedDBJSON,
-                epoch: epoch))
+                epoch: epoch,
+                deletedLocalKeys: deletedLocalKeys.isEmpty
+                    ? nil : deletedLocalKeys.sorted(),
+                deletedSessionKeys: existing?.deletedSessionKeys,
+                deletedCookies: existing?.deletedCookies,
+                deletedIndexedDB: existing?.deletedIndexedDB))
         }
     }
 
@@ -717,12 +1052,29 @@ enum SavedPageStorageStore {
                 }
                 return merged
             }
-            let local = mergedEntries(
+            var local = mergedEntries(
                 held: existing?.entries ?? [:],
                 incoming: data.localEntries)
-            let session = mergedEntries(
+            var session = mergedEntries(
                 held: existing?.sessionEntries ?? [:],
                 incoming: data.sessionEntries)
+            // Tombstones from both sides apply, except
+            // where the backup itself holds the record
+            // again (it was restored after deletion).
+            var deletedLocalKeys = Set(
+                existing?.deletedLocalKeys ?? [])
+                .union(data.deletedLocalKeys ?? [])
+            deletedLocalKeys.subtract(data.localEntries.keys)
+            for key in deletedLocalKeys {
+                local.removeValue(forKey: key)
+            }
+            var deletedSessionKeys = Set(
+                existing?.deletedSessionKeys ?? [])
+                .union(data.deletedSessionKeys ?? [])
+            deletedSessionKeys.subtract(data.sessionEntries.keys)
+            for key in deletedSessionKeys {
+                session.removeValue(forKey: key)
+            }
             var cookies = existing?.cookies ?? []
             let cookieKeys = Set(cookies.map {
                 $0.name + "|" + $0.path
@@ -733,6 +1085,16 @@ enum SavedPageStorageStore {
                     cookie.name + "|" + cookie.path) {
                 cookies.append(cookie)
             }
+            var deletedCookies = Set(
+                existing?.deletedCookies ?? [])
+                .union(data.deletedCookies ?? [])
+            deletedCookies.subtract(data.cookies.map {
+                $0.name + "|" + $0.path
+            })
+            cookies.removeAll {
+                deletedCookies.contains(
+                    $0.name + "|" + $0.path)
+            }
             var indexedDB = existing?.indexedDBJSON
             if indexedDB == nil,
                let incoming = data.indexedDBJSON,
@@ -740,6 +1102,23 @@ enum SavedPageStorageStore {
                largestIndexedDBRecordBytes(incoming)
                 <= maxValueBytes {
                 indexedDB = incoming
+            }
+            var deletedIndexedDB = Set(
+                existing?.deletedIndexedDB ?? [])
+                .union(data.deletedIndexedDB ?? [])
+            if let backupDump = data.indexedDBJSON {
+                // Records the backup holds again were
+                // restored after deletion there, so their
+                // tombstones lift. Every record in the
+                // backup is "absent" from an empty dump.
+                deletedIndexedDB.subtract(
+                    indexedDBDeletions(
+                        from: backupDump,
+                        absentFrom: "{\"databases\":[]}"))
+            }
+            if let current = indexedDB {
+                indexedDB = applyingIndexedDBDeletions(
+                    deletedIndexedDB, to: current) ?? current
             }
             let total = local.values.reduce(0) {
                     $0 + $1.utf8.count
@@ -760,7 +1139,15 @@ enum SavedPageStorageStore {
                 sessionEntries: session.isEmpty ? nil : session,
                 cookies: cookies.isEmpty ? nil : cookies,
                 indexedDBJSON: indexedDB,
-                epoch: epoch))
+                epoch: epoch,
+                deletedLocalKeys: deletedLocalKeys.isEmpty
+                    ? nil : deletedLocalKeys.sorted(),
+                deletedSessionKeys: deletedSessionKeys.isEmpty
+                    ? nil : deletedSessionKeys.sorted(),
+                deletedCookies: deletedCookies.isEmpty
+                    ? nil : deletedCookies.sorted(),
+                deletedIndexedDB: deletedIndexedDB.isEmpty
+                    ? nil : Array(deletedIndexedDB)))
         }
     }
 
@@ -825,6 +1212,22 @@ enum SavedPageStorageBridge {
         let cookiesJSON = jsonLiteral(snapshot?.cookies ?? [])
         let indexedDBJSON = snapshot?.indexedDBJSON
             .map { jsonLiteral($0) } ?? "null"
+        let deletedLocalJSON = jsonLiteral(
+            snapshot?.deletedLocalKeys ?? [])
+        let deletedSessionJSON = jsonLiteral(
+            snapshot?.deletedSessionKeys ?? [])
+        let deletedCookiesJSON = jsonLiteral(
+            (snapshot?.deletedCookies ?? []).map { identity in
+                let parts = identity.split(
+                    separator: "|", maxSplits: 1)
+                return [
+                    "name": parts.first.map(String.init) ?? "",
+                    "path": parts.count > 1
+                        ? String(parts[1]) : "/",
+                ]
+            })
+        let deletedIndexedDBJSON = jsonLiteral(
+            snapshot?.deletedIndexedDB ?? [])
         let originJSON = jsonLiteral(origin)
         let seedVersion = snapshot?.version ?? 0
         let epoch = max(
@@ -842,6 +1245,22 @@ enum SavedPageStorageBridge {
           var heldSession = \(sessionJSON);
           var heldCookies = \(cookiesJSON);
           var heldIndexedDB = \(indexedDBJSON);
+          var heldDeletedLocal = \(deletedLocalJSON);
+          var heldDeletedSession = \(deletedSessionJSON);
+          var heldDeletedCookies = \(deletedCookiesJSON);
+          var heldDeletedIndexedDB = \(deletedIndexedDBJSON);
+          var bridgeID = Math.random().toString(36).slice(2)
+            + Date.now().toString(36);
+          // The app answers each capture with the held
+          // version, so this page's next capture is not
+          // treated as stale and merged with itself.
+          window.__savedPageStorageAck = function(version, id) {
+            if (id !== bridgeID) return;
+            if (typeof version === 'number'
+                && version > seedVersion) {
+              seedVersion = version;
+            }
+          };
           function mergeJSON(a, b) {
             if (a && b && typeof a === 'object' && typeof b === 'object' && !Array.isArray(a) && !Array.isArray(b)) {
               var out = {};
@@ -889,6 +1308,19 @@ enum SavedPageStorageBridge {
               });
             } catch (e) {}
           }
+          // Tombstones first: a deleted key is removed
+          // from this container and not seeded back, even
+          // if the container still holds the old value.
+          function applyDeleted(storage, held, deleted) {
+            deleted.forEach(function(key) {
+              delete held[key];
+              if (storage) {
+                try { rawRemove.call(storage, key); } catch (e) {}
+              }
+            });
+          }
+          applyDeleted(local, heldLocal, heldDeletedLocal);
+          applyDeleted(session, heldSession, heldDeletedSession);
           // Seed before the page's own scripts read anything:
           // union-merge held entries with whatever this container
           // already has, so neither side's records disappear.
@@ -897,6 +1329,15 @@ enum SavedPageStorageBridge {
           // Cookies: seed only names the page does not already
           // have, so a live newer value is never overwritten.
           try {
+            heldDeletedCookies.forEach(function(cookie) {
+              var text = cookie.name
+                + '=; expires=Thu, 01 Jan 1970 00:00:00 GMT'
+                + '; path=' + (cookie.path || '/');
+              if (location.protocol === 'https:') {
+                text += '; Secure';
+              }
+              document.cookie = text;
+            });
             var present = {};
             document.cookie.split(';').forEach(function(part) {
               var eq = part.indexOf('=');
@@ -914,6 +1355,15 @@ enum SavedPageStorageBridge {
             });
           } catch (e) {}
           var deletedLocalKeys = [], deletedSessionKeys = [];
+          var restoredLocalKeys = [], restoredSessionKeys = [];
+          var deletedIndexedDB = [], restoredIndexedDB = [];
+          function addUnique(list, value) {
+            if (list.indexOf(value) < 0) list.push(value);
+          }
+          function removeValue(list, value) {
+            var index = list.indexOf(value);
+            if (index >= 0) list.splice(index, 1);
+          }
           var timer = null, idbTimer = null;
           // True while a captured write has not been posted
           // yet (the initial seeded-state capture included).
@@ -946,26 +1396,35 @@ enum SavedPageStorageBridge {
             } catch (e) {}
             return cookies;
           }
-          function payload() {
+          // A preview payload (the synchronous snapshot)
+          // must not mark session/cookies as posted: the
+          // real capture that follows would then omit
+          // them and the update would be lost.
+          function payload(preview) {
             var body = {
               origin: location.origin,
+              bridgeID: bridgeID,
               seedVersion: seedVersion,
               epoch: epoch,
               entries: snapshotOf(local),
-              deletedKeys: deletedLocalKeys,
-              deletedSessionKeys: deletedSessionKeys
+              deletedKeys: deletedLocalKeys.slice(),
+              deletedSessionKeys: deletedSessionKeys.slice(),
+              restoredKeys: restoredLocalKeys.slice(),
+              restoredSessionKeys: restoredSessionKeys.slice(),
+              deletedIndexedDB: deletedIndexedDB.slice(),
+              restoredIndexedDB: restoredIndexedDB.slice()
             };
             var sessionEntries = snapshotOf(session);
             var sessionText = JSON.stringify(sessionEntries);
             if (sessionText !== lastPostedSession) {
               body.sessionEntries = sessionEntries;
-              lastPostedSession = sessionText;
+              if (!preview) lastPostedSession = sessionText;
             }
             var cookies = cookieSnapshot();
             var cookiesText = JSON.stringify(cookies);
             if (cookiesText !== lastPostedCookies) {
               body.cookies = cookies;
-              lastPostedCookies = cookiesText;
+              if (!preview) lastPostedCookies = cookiesText;
             }
             if (indexedDBDirty) {
               if (cachedIndexedDBStatus) {
@@ -976,15 +1435,22 @@ enum SavedPageStorageBridge {
             }
             return body;
           }
+          function clearPosted() {
+            deletedLocalKeys = [];
+            deletedSessionKeys = [];
+            restoredLocalKeys = [];
+            restoredSessionKeys = [];
+            deletedIndexedDB = [];
+            restoredIndexedDB = [];
+          }
           function post() {
             timer = null;
             try {
-              window.webkit.messageHandlers.\(messageHandlerName).postMessage(payload());
+              window.webkit.messageHandlers.\(messageHandlerName).postMessage(payload(false));
               dirty = false;
               indexedDBDirty = false;
             } catch (e) {}
-            deletedLocalKeys = [];
-            deletedSessionKeys = [];
+            clearPosted();
           }
           function schedule() {
             dirty = true;
@@ -993,17 +1459,38 @@ enum SavedPageStorageBridge {
           }
           window.__savedPageStorageSnapshot = function(onlyIfChanged) {
             if (onlyIfChanged && !dirty && !indexedDBDirty) return null;
-            return JSON.stringify(payload());
+            return JSON.stringify(payload(true));
           };
           proto.setItem = function(key, value) {
             var result = rawSet.apply(this, arguments);
-            if (this === local || this === session) schedule();
+            if (this === local) {
+              removeValue(deletedLocalKeys, String(key));
+              if (heldDeletedLocal.indexOf(String(key)) >= 0) {
+                addUnique(restoredLocalKeys, String(key));
+              }
+              schedule();
+            }
+            if (this === session) {
+              removeValue(deletedSessionKeys, String(key));
+              if (heldDeletedSession.indexOf(String(key)) >= 0) {
+                addUnique(restoredSessionKeys, String(key));
+              }
+              schedule();
+            }
             return result;
           };
           proto.removeItem = function(key) {
             var result = rawRemove.apply(this, arguments);
-            if (this === local) { deletedLocalKeys.push(String(key)); schedule(); }
-            if (this === session) { deletedSessionKeys.push(String(key)); schedule(); }
+            if (this === local) {
+              removeValue(restoredLocalKeys, String(key));
+              addUnique(deletedLocalKeys, String(key));
+              schedule();
+            }
+            if (this === session) {
+              removeValue(restoredSessionKeys, String(key));
+              addUnique(deletedSessionKeys, String(key));
+              schedule();
+            }
             return result;
           };
           proto.clear = function() {
@@ -1017,8 +1504,20 @@ enum SavedPageStorageBridge {
               } catch (e) {}
             }
             var result = rawClear.apply(this, arguments);
-            if (this === local) { deletedLocalKeys = deletedLocalKeys.concat(keys); schedule(); }
-            if (this === session) { deletedSessionKeys = deletedSessionKeys.concat(keys); schedule(); }
+            if (this === local) {
+              keys.forEach(function(key) {
+                removeValue(restoredLocalKeys, key);
+                addUnique(deletedLocalKeys, key);
+              });
+              schedule();
+            }
+            if (this === session) {
+              keys.forEach(function(key) {
+                removeValue(restoredSessionKeys, key);
+                addUnique(deletedSessionKeys, key);
+              });
+              schedule();
+            }
             return result;
           };
           // ---- IndexedDB ----
@@ -1148,10 +1647,172 @@ enum SavedPageStorageBridge {
               request.onblocked = function() { reject(new Error('blocked')); };
             });
           }
+          function canonicalJSON(value) {
+            if (Array.isArray(value)) {
+              return '[' + value.map(canonicalJSON).join(',') + ']';
+            }
+            if (value && typeof value === 'object') {
+              return '{' + Object.keys(value).sort().map(function(key) {
+                return JSON.stringify(key) + ':'
+                  + canonicalJSON(value[key]);
+              }).join(',') + '}';
+            }
+            return JSON.stringify(value);
+          }
+          function indexedDBDeletionIdentity(entry) {
+            var key = entry.clear ? 'clear'
+              : (entry.keyJSON || canonicalJSON(entry.key));
+            return entry.database + '\u0001' + entry.store
+              + '\u0001' + key;
+          }
+          function addIndexedDBEntry(list, entry) {
+            var identity = indexedDBDeletionIdentity(entry);
+            var exists = list.some(function(item) {
+              return indexedDBDeletionIdentity(item) === identity;
+            });
+            if (!exists) list.push(entry);
+          }
+          function removeIndexedDBEntry(list, entry) {
+            var identity = indexedDBDeletionIdentity(entry);
+            for (var i = list.length - 1; i >= 0; i--) {
+              if (indexedDBDeletionIdentity(list[i]) === identity) {
+                list.splice(i, 1);
+              }
+            }
+          }
+          function encodeKeySync(value) {
+            if (typeof value === 'string') {
+              return {t: 'string', v: value};
+            }
+            if (typeof value === 'number') {
+              return {t: 'number', v: value};
+            }
+            if (value instanceof Date) {
+              return {t: 'date', v: value.getTime()};
+            }
+            if (value instanceof ArrayBuffer) {
+              return {t: 'buffer', v: bytesToBase64(value)};
+            }
+            if (Array.isArray(value)) {
+              var items = value.map(encodeKeySync);
+              if (items.indexOf(null) >= 0) return null;
+              return {t: 'array', v: items};
+            }
+            return null;
+          }
+          function cachedIndexedDBDeletions(database, store, matches) {
+            var entries = [];
+            var text = cachedIndexedDB || heldIndexedDB;
+            if (!text) return entries;
+            try {
+              var dump = JSON.parse(text);
+              (dump.databases || []).forEach(function(db) {
+                if (db.name !== database) return;
+                (db.stores || []).forEach(function(item) {
+                  if (item.name !== store) return;
+                  (item.records || []).forEach(function(record) {
+                    var key = decodeValue(record.key);
+                    if (!matches || matches(key)) {
+                      entries.push({
+                        database: database, store: store,
+                        key: record.key
+                      });
+                    }
+                  });
+                });
+              });
+            } catch (e) {}
+            return entries;
+          }
+          function isHeldIndexedDBDeletion(entry) {
+            var identity = indexedDBDeletionIdentity(entry);
+            return heldDeletedIndexedDB.some(function(item) {
+              return indexedDBDeletionIdentity(item) === identity;
+            });
+          }
+          function applyHeldIndexedDBDeletions(knownNames) {
+            if (!heldDeletedIndexedDB.length || !window.indexedDB) {
+              return Promise.resolve();
+            }
+            var byDatabase = {};
+            heldDeletedIndexedDB.forEach(function(entry) {
+              if (!byDatabase[entry.database]) {
+                byDatabase[entry.database] = [];
+              }
+              byDatabase[entry.database].push(entry);
+            });
+            var namesPromise;
+            if (indexedDB.databases) {
+              namesPromise = indexedDB.databases().then(function(list) {
+                return list.map(function(item) { return item.name; });
+              }).catch(function() { return knownNames; });
+            } else {
+              namesPromise = Promise.resolve(knownNames);
+            }
+            return namesPromise.then(function(existingNames) {
+              var chain = Promise.resolve();
+              Object.keys(byDatabase).forEach(function(name) {
+                if (existingNames.indexOf(name) < 0) return;
+                chain = chain.then(function() {
+                  return openDatabase(name, null, null).then(function(db) {
+                    var writes = [];
+                    byDatabase[name].forEach(function(entry) {
+                      if (!db.objectStoreNames.contains(entry.store)) {
+                        return;
+                      }
+                      var tx = db.transaction(entry.store, 'readwrite');
+                      var objectStore = tx.objectStore(entry.store);
+                      try {
+                        if (entry.clear) {
+                          objectStore.clear();
+                        } else if (entry.keyJSON) {
+                          objectStore.delete(
+                            decodeValue(JSON.parse(entry.keyJSON)));
+                        }
+                      } catch (e) {}
+                      writes.push(new Promise(function(resolve) {
+                        tx.oncomplete = resolve;
+                        tx.onerror = resolve;
+                        tx.onabort = resolve;
+                      }));
+                    });
+                    return Promise.all(writes).then(function() {
+                      db.close();
+                    });
+                  }).catch(function() {});
+                });
+              });
+              return chain;
+            });
+          }
           function restoreIndexedDB() {
-            if (!heldIndexedDB || !window.indexedDB) return Promise.resolve();
-            var dump;
-            try { dump = JSON.parse(heldIndexedDB); } catch (e) { return Promise.resolve(); }
+            if (!window.indexedDB) return Promise.resolve();
+            var dump = null;
+            if (heldIndexedDB) {
+              try { dump = JSON.parse(heldIndexedDB); } catch (e) {}
+            }
+            if (!dump) {
+              return applyHeldIndexedDBDeletions([]);
+            }
+            // Tombstoned records are neither restored
+            // from the held dump nor left in the real
+            // database.
+            (dump.databases || []).forEach(function(database) {
+              (database.stores || []).forEach(function(store) {
+                store.records = (store.records || []).filter(
+                  function(record) {
+                    return !isHeldIndexedDBDeletion({
+                      database: database.name,
+                      store: store.name,
+                      key: record.key
+                    }) && !isHeldIndexedDBDeletion({
+                      database: database.name,
+                      store: store.name,
+                      clear: true
+                    });
+                  });
+              });
+            });
             var chain = Promise.resolve();
             (dump.databases || []).forEach(function(database) {
               chain = chain.then(function() {
@@ -1180,7 +1841,12 @@ enum SavedPageStorageBridge {
                   .catch(function() {});
               });
             });
-            return chain;
+            return chain.then(function() {
+              return applyHeldIndexedDBDeletions(
+                (dump.databases || []).map(function(database) {
+                  return database.name;
+                }));
+            });
           }
           function dumpStore(db, storeName) {
             return new Promise(function(resolve) {
@@ -1292,13 +1958,108 @@ enum SavedPageStorageBridge {
               refreshIndexedDBCache().then(function() { schedule(); });
             }, 500);
           }
+          function objectStoreKey(store, value, explicitKey) {
+            if (explicitKey !== undefined) return explicitKey;
+            if (!store.keyPath || !value
+                || typeof value !== 'object') return undefined;
+            if (Array.isArray(store.keyPath)) {
+              return store.keyPath.map(function(path) {
+                return objectStoreKey(
+                  {keyPath: path}, value, undefined);
+              });
+            }
+            var current = value;
+            var parts = String(store.keyPath).split('.');
+            for (var i = 0; i < parts.length; i++) {
+              if (!current || typeof current !== 'object') {
+                return undefined;
+              }
+              current = current[parts[i]];
+            }
+            return current;
+          }
           try {
             if (window.IDBObjectStore) {
               ['put', 'add', 'delete', 'clear'].forEach(function(method) {
                 var raw = IDBObjectStore.prototype[method];
                 if (!raw) return;
                 IDBObjectStore.prototype[method] = function() {
+                  var database = this.transaction
+                    && this.transaction.db
+                    ? this.transaction.db.name : null;
+                  var store = this.name;
                   var result = raw.apply(this, arguments);
+                  try {
+                    if (database && store) {
+                      if (method === 'put' || method === 'add') {
+                        var key = objectStoreKey(
+                          this, arguments[0], arguments[1]);
+                        var encoded = encodeKeySync(key);
+                        if (encoded) {
+                          var entry = {
+                            database: database, store: store,
+                            key: encoded
+                          };
+                          removeIndexedDBEntry(
+                            deletedIndexedDB, entry);
+                          if (isHeldIndexedDBDeletion(entry)) {
+                            addIndexedDBEntry(
+                              restoredIndexedDB, entry);
+                          }
+                        }
+                        var clearEntry = {
+                          database: database, store: store,
+                          clear: true
+                        };
+                        removeIndexedDBEntry(
+                          deletedIndexedDB, clearEntry);
+                        if (isHeldIndexedDBDeletion(clearEntry)) {
+                          addIndexedDBEntry(
+                            restoredIndexedDB, clearEntry);
+                        }
+                      } else if (method === 'delete') {
+                        var entries = [];
+                        if (window.IDBKeyRange
+                            && arguments[0] instanceof IDBKeyRange) {
+                          var range = arguments[0];
+                          entries = cachedIndexedDBDeletions(
+                            database, store, function(key) {
+                              try {
+                                return range.includes(key);
+                              } catch (e) { return false; }
+                            });
+                        } else {
+                          var encodedKey = encodeKeySync(
+                            arguments[0]);
+                          if (encodedKey) {
+                            entries = [{
+                              database: database, store: store,
+                              key: encodedKey
+                            }];
+                          }
+                        }
+                        entries.forEach(function(entry) {
+                          removeIndexedDBEntry(
+                            restoredIndexedDB, entry);
+                          addIndexedDBEntry(
+                            deletedIndexedDB, entry);
+                        });
+                      } else if (method === 'clear') {
+                        cachedIndexedDBDeletions(
+                          database, store, null
+                        ).forEach(function(entry) {
+                          removeIndexedDBEntry(
+                            restoredIndexedDB, entry);
+                          addIndexedDBEntry(
+                            deletedIndexedDB, entry);
+                        });
+                        addIndexedDBEntry(deletedIndexedDB, {
+                          database: database, store: store,
+                          clear: true
+                        });
+                      }
+                    }
+                  } catch (e) {}
                   scheduleIndexedDBDump();
                   return result;
                 };
@@ -1307,11 +2068,10 @@ enum SavedPageStorageBridge {
           } catch (e) {}
           window.__savedPageStorageFlush = function() {
             return refreshIndexedDBCache().then(function() {
-              var body = payload();
+              var body = payload(false);
               dirty = false;
               indexedDBDirty = false;
-              deletedLocalKeys = [];
-              deletedSessionKeys = [];
+              clearPosted();
               return JSON.stringify(body);
             });
           };
@@ -1403,6 +2163,34 @@ enum SavedPageStorageBridge {
                         })
             }
         }
+        func strings(_ key: String) -> [String] {
+            (object[key] as? [Any])?
+                .compactMap { $0 as? String } ?? []
+        }
+        func indexedDBDeletions(
+            _ key: String
+        ) -> [SavedPageStorageStore.IndexedDBDeletion] {
+            (object[key] as? [Any])?.compactMap { raw in
+                guard let dict = raw as? [String: Any],
+                      let database = dict["database"] as? String,
+                      let store = dict["store"] as? String
+                else { return nil }
+                let clear = (dict["clear"] as? NSNumber)?
+                    .boolValue ?? false
+                var keyJSON: String? = nil
+                if !clear, let key = dict["key"],
+                   let data = try? JSONSerialization.data(
+                    withJSONObject: key,
+                    options: [.sortedKeys]) {
+                    keyJSON = String(
+                        data: data, encoding: .utf8)
+                }
+                guard clear || keyJSON != nil else { return nil }
+                return SavedPageStorageStore.IndexedDBDeletion(
+                    database: database, store: store,
+                    keyJSON: keyJSON, clear: clear)
+            } ?? []
+        }
         return SavedPageStorageStore.capture(
             SavedPageStorageStore.Capture(
                 origin: origin,
@@ -1412,25 +2200,52 @@ enum SavedPageStorageBridge {
                 indexedDBJSON: object["indexedDBJSON"] as? String,
                 indexedDBRejection: object["indexedDBRejection"]
                     as? String,
-                deletedLocalKeys: (object["deletedKeys"]
-                    as? [Any])?.compactMap { $0 as? String }
-                    ?? [],
-                deletedSessionKeys: (object["deletedSessionKeys"]
-                    as? [Any])?.compactMap { $0 as? String }
-                    ?? [],
+                deletedLocalKeys: strings("deletedKeys"),
+                deletedSessionKeys: strings("deletedSessionKeys"),
+                restoredLocalKeys: strings("restoredKeys"),
+                restoredSessionKeys: strings(
+                    "restoredSessionKeys"),
+                deletedIndexedDB: indexedDBDeletions(
+                    "deletedIndexedDB"),
+                restoredIndexedDB: indexedDBDeletions(
+                    "restoredIndexedDB"),
+                bridgeID: object["bridgeID"] as? String,
                 seedVersion: (object["seedVersion"]
                     as? NSNumber)?.intValue ?? 0,
                 epoch: (object["epoch"] as? NSNumber)?.intValue))
+    }
+
+    /// Advances the capturing page's seed version to
+    /// the held version, in that page's frame only and
+    /// only for the bridge instance that captured, so
+    /// its next capture replaces instead of merging
+    /// with its own previous one.
+    static func acknowledge(
+        _ result: SavedPageStorageStore.CaptureResult?,
+        in webView: WKWebView?,
+        frame: WKFrameInfo? = nil
+    ) {
+        guard let result, let bridgeID = result.bridgeID,
+              let webView else { return }
+        let script = "window.__savedPageStorageAck"
+            + " && window.__savedPageStorageAck("
+            + "\(result.version), \(jsonLiteral(bridgeID)))"
+        webView.evaluateJavaScript(
+            script, in: frame, in: .page,
+            completionHandler: nil)
     }
 }
 
 /// WKUserContentController retains its message handlers; this proxy
 /// keeps the WebPage (which owns the web view) out of a retain
-/// cycle. Captures are handled without touching the page, so the
-/// proxy needs no reference back.
+/// cycle. The only touch back into the page is advancing the
+/// capturing bridge's seed version.
 final class SavedPageStorageMessageHandler: NSObject, WKScriptMessageHandler {
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.name == SavedPageStorageBridge.messageHandlerName else { return }
-        SavedPageStorageBridge.handleCapture(message.body)
+        let result = SavedPageStorageBridge.handleCapture(message.body)
+        SavedPageStorageBridge.acknowledge(
+            result, in: message.webView,
+            frame: message.frameInfo)
     }
 }

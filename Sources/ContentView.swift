@@ -60,6 +60,30 @@ struct SettingsExplanationView: View {
     }
 }
 
+/// The one web-URL reading for the site editor, its
+/// contents fields and 「リンクで追加」: surrounding
+/// whitespace is ignored and only http / https URLs
+/// with a host count. The editor additionally fills
+/// in https:// when no scheme was typed; 「リンクで
+/// 追加」 does not, because its scheme decides whether
+/// the link is a task link or a website.
+func normalizedWebURL(
+    from rawValue: String,
+    addingHTTPSIfMissing: Bool
+) -> URL? {
+    var text = rawValue.trimmingCharacters(
+        in: .whitespacesAndNewlines)
+    guard !text.isEmpty else { return nil }
+    if addingHTTPSIfMissing, !text.contains("://") {
+        text = "https://" + text
+    }
+    guard let url = URL(string: text),
+          ["http", "https"].contains(
+              url.scheme?.lowercased() ?? ""),
+          url.host != nil else { return nil }
+    return url
+}
+
 struct LinkItem: Identifiable, Codable, Equatable {
     var id: UUID
     var title: String
@@ -387,8 +411,9 @@ struct LinkItem: Identifiable, Codable, Equatable {
     /// duration untouched. The one completion recording
     /// for every entrance (list, widget, Watch,
     /// notification, shortcut).
-    mutating func recordCompletion(at date: Date) {
-        if let startedAt,
+    mutating func recordCompletion(at rawDate: Date) {
+        let date = dateWithSecondsZeroed(rawDate)
+        if let startedAt = optionalDateWithSecondsZeroed(startedAt),
            DayBoundary.isSameLogicalDay(startedAt, date),
            date >= startedAt {
             actualStartedAt = startedAt
@@ -413,7 +438,9 @@ struct LinkItem: Identifiable, Codable, Equatable {
         // moment as start and end (zero seconds), so
         // only a start strictly before the end was
         // really running before finishing.
-        if let actualStartedAt, let doneAt,
+        if let actualStartedAt = optionalDateWithSecondsZeroed(
+                actualStartedAt),
+           let doneAt = optionalDateWithSecondsZeroed(doneAt),
            actualStartedAt < doneAt {
             startedAt = actualStartedAt
         } else {
@@ -441,7 +468,7 @@ struct LinkItem: Identifiable, Codable, Equatable {
     /// whether a start may happen stay with each
     /// entrance.
     mutating func applyStart(at date: Date) {
-        startedAt = date
+        startedAt = dateWithSecondsZeroed(date)
         doneAt = nil
         doneLogicalDay = nil
         clearCompletionRecord()
@@ -742,6 +769,21 @@ struct TimingLineView: View {
     }
 }
 
+/// The one minute-precision form for times shown and
+/// edited only to the hour and minute: seconds are
+/// always zero. Scheduled starts and deadlines already
+/// store hour and minute only; actual start/end and
+/// the other date-time fields in that form pass
+/// through here when they are recorded or saved.
+func dateWithSecondsZeroed(_ date: Date) -> Date {
+    Calendar.current.dateInterval(of: .minute, for: date)?.start
+        ?? date
+}
+
+func optionalDateWithSecondsZeroed(_ date: Date?) -> Date? {
+    date.map(dateWithSecondsZeroed)
+}
+
 /// Actual duration for edited start/end values, the
 /// same for a task and a site. Equal start and end is
 /// the startless-completion form and registers zero
@@ -749,7 +791,8 @@ struct TimingLineView: View {
 /// does; no end (or no start) registers nothing.
 func editedActualSeconds(startedAt: Date?,
                          completedAt: Date?) -> Int? {
-    guard let startedAt, let completedAt,
+    guard let startedAt = optionalDateWithSecondsZeroed(startedAt),
+          let completedAt = optionalDateWithSecondsZeroed(completedAt),
           completedAt >= startedAt else { return nil }
     return Int(completedAt.timeIntervalSince(startedAt))
 }
@@ -762,7 +805,8 @@ func actualTimingValidationMessage(
     if startedAt == nil, completedAt != nil {
         return "実績終了時刻だけでは登録できません。開始時刻も入れるか、終了時刻を消してください。"
     }
-    if let startedAt, let completedAt,
+    if let startedAt = optionalDateWithSecondsZeroed(startedAt),
+       let completedAt = optionalDateWithSecondsZeroed(completedAt),
        startedAt > completedAt {
         return "実績の開始時刻は終了時刻より前にしてください。"
     }
@@ -792,7 +836,7 @@ private struct ActualTimingRow: View {
                 DatePicker(
                     "", selection: Binding(
                         get: { value ?? Date() },
-                        set: { value = $0 }),
+                        set: { value = dateWithSecondsZeroed($0) }),
                     displayedComponents: [.date, .hourAndMinute])
                     .labelsHidden()
                 Button {
@@ -805,7 +849,7 @@ private struct ActualTimingRow: View {
                 .accessibilityLabel("\(label)を消す")
             } else if canAdd {
                 Button {
-                    value = Date()
+                    value = dateWithSecondsZeroed(Date())
                 } label: {
                     Text("")
                         .frame(minWidth: 110, minHeight: 28)
@@ -1241,6 +1285,10 @@ enum SequenceAction {
 
 enum CheckFetchKind {
     case fresh, cache
+    /// Fetched and queued for extraction and
+    /// the changed-or-not judgement; counted as
+    /// 判定待ち, not as a decided result.
+    case queued
 }
 
 /// Stores each site's last ETag / Last-Modified on-device and asks the
@@ -1706,10 +1754,14 @@ final class LinkStore: ObservableObject {
             guard let oldItem = oldByID[newItem.id],
                   let oldURL = oldItem.url,
                   let newURL = newItem.url else { continue }
-            PageArchiveStore.transferSavedPages(
+            if !PageArchiveStore.transferSavedPages(
                 itemID: newItem.id,
                 fromRegisteredURL: oldURL,
-                toRegisteredURL: newURL)
+                toRegisteredURL: newURL) {
+                PageDiagnostic.record(
+                    "保存ページ引き継ぎ失敗 host="
+                        + (newURL.host ?? "-"))
+            }
         }
     }
 
@@ -1778,6 +1830,8 @@ final class LinkStore: ObservableObject {
         // same-URL registration remains; that judgement
         // is in the database finalisation.)
         SavedPagePendingStore.removeForSites(Set(finalized))
+        NovelExtractionQueueStore.removeForSites(
+            Set(finalized))
         // Reload either way: another entrance may already
         // have finalised them in the database.
         reloadFromDefaults()
@@ -2058,7 +2112,8 @@ final class LinkStore: ObservableObject {
 
     /// Records the actual start tap. The earliest start for the logical
     /// day wins, so a late widget/Watch action cannot move it later.
-    func startToday(_ item: LinkItem, at date: Date = Date()) {
+    func startToday(_ item: LinkItem, at rawDate: Date = Date()) {
+        let date = dateWithSecondsZeroed(rawDate)
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
         // A queued start from before a Live Activity completion must
         // not reopen the site when the app later applies it.
@@ -2079,7 +2134,8 @@ final class LinkStore: ObservableObject {
                                 logicalDay: DayBoundary.operationLogicalDay(at: date))
     }
 
-    func setDoneToday(_ item: LinkItem, _ done: Bool, at date: Date = Date()) {
+    func setDoneToday(_ item: LinkItem, _ done: Bool, at rawDate: Date = Date()) {
+        let date = dateWithSecondsZeroed(rawDate)
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
         // One assignment, so one publish and one save
         // (same shape as markChecked).
@@ -2102,9 +2158,11 @@ final class LinkStore: ObservableObject {
     /// no remaining entry is created). Starting again begins a new
     /// timing period.
     @discardableResult
-    func pauseToday(_ item: LinkItem, at date: Date = Date()) -> Bool {
+    func pauseToday(_ item: LinkItem, at rawDate: Date = Date()) -> Bool {
+        let date = dateWithSecondsZeroed(rawDate)
         guard let index = items.firstIndex(where: { $0.id == item.id }),
-              let startedAt = items[index].startedAt,
+              let startedAt = optionalDateWithSecondsZeroed(
+                  items[index].startedAt),
               DayBoundary.isSameLogicalDay(startedAt, date),
               date >= startedAt else {
             return false
@@ -2116,7 +2174,8 @@ final class LinkStore: ObservableObject {
         return true
     }
 
-    func setSkippedToday(_ item: LinkItem, _ skipped: Bool, at date: Date = Date()) {
+    func setSkippedToday(_ item: LinkItem, _ skipped: Bool, at rawDate: Date = Date()) {
+        let date = dateWithSecondsZeroed(rawDate)
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
         // One assignment, so one publish and one save
         // (same shape as markChecked).
@@ -2141,7 +2200,8 @@ final class LinkStore: ObservableObject {
     /// "skip"; sites cannot be paused, so "pause" is not
     /// applied and the started entry stays as it is. A
     /// deletion-pending site is not touched.
-    nonisolated static func applyTimingNotificationAction(itemID: UUID, action: String, at date: Date = Date()) -> Bool {
+    nonisolated static func applyTimingNotificationAction(itemID: UUID, action: String, at rawDate: Date = Date()) -> Bool {
+        let date = dateWithSecondsZeroed(rawDate)
         var data = CoreDatabase.loadLinkData()
         guard data.hasData,
               let index = data.items.firstIndex(where: { $0.id == itemID }) else {
@@ -3002,9 +3062,15 @@ struct BackupCookie: Codable {
     var expiresAt: Date? = nil
     var isSecure: Bool = false
     var isHTTPOnly: Bool = false
+    /// SameSite policy as written by the cookie store.
+    /// Optional so older backups still decode; missing
+    /// means the attribute was not recorded, not that it
+    /// was absent.
+    var sameSite: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case name, value, domain, path, expiresAt, isSecure, isHTTPOnly
+        case name, value, domain, path, expiresAt, isSecure,
+             isHTTPOnly, sameSite
     }
 }
 
@@ -4024,6 +4090,15 @@ struct PendingBackup: Identifiable {
     /// waiting, so a replace clears the queue.
     var pendingSavedPages:
         [SavedPageBackupManifest.PendingSavedPage]? = nil
+    /// Extraction queue / failure records from a
+    /// ZIP backup's catalogue, with the same
+    /// recorded / unrecorded meaning as 保存待ち.
+    var novelExtractionJobs:
+        [SavedPageBackupManifest
+            .NovelExtractionJob]? = nil
+    var novelExtractionFailures:
+        [SavedPageBackupManifest
+            .NovelExtractionFailure]? = nil
     /// Temporary copy of the chosen ZIP, kept until the
     /// restore is applied or the sheet is dismissed (the
     /// picked file itself is only reachable while picking).
@@ -4453,7 +4528,7 @@ extension PendingBackup {
             let novelSingleLabels = [
                 "小説モード", "小説モードのバーの位置",
                 "小説モードの自動送り", "小説モードの自動送りの秒数",
-                "小説モードの文字サイズ", "小説モードの背景色"
+                "小説の文字サイズ", "小説モードの背景色"
             ]
             if novelSingleLabels.contains(label) {
                 return options.novel == .replace
@@ -4753,6 +4828,13 @@ struct ContentView: View {
     @State private var showingPasteLink = false
     @State private var pastedLinkText = ""
     @State private var pastedLinkMessage: String?
+    /// A website opened from 「リンクで追加」 before
+    /// it is registered, and the one waiting for the
+    /// input sheet to finish closing.
+    @State private var unregisteredPreview:
+        UnregisteredPagePreview?
+    @State private var pendingUnregisteredPreview:
+        UnregisteredPagePreview?
     @State private var editingTaskDefinition: TaskDefinition?
     /// Notice for the definition editor when it was opened
     /// from a completed task.
@@ -4898,6 +4980,8 @@ struct ContentView: View {
     /// stopping an update stops the novel check too.
     @State private var novelUpdateCheckTasks:
         [UUID: Task<Void, Never>] = [:]
+    @State private var siteCheckMarkTokens:
+        [UUID: String] = [:]
     @State private var novelUpdateCheckGenerations:
         [UUID: Int] = [:]
     @State private var individualCheckKinds: [UUID: CheckFetchKind] = [:]
@@ -4978,6 +5062,7 @@ struct ContentView: View {
     @State private var checkBatchSuccessIDs: Set<UUID> = []
     @State private var checkBatchFreshIDs: Set<UUID> = []
     @State private var checkBatchCacheIDs: Set<UUID> = []
+    @State private var checkBatchQueuedIDs: Set<UUID> = []
     @State private var checkResultText: String?
     @State private var checkResultToken = UUID()
     @State private var lastPrefetchSkippedNoticeDay = ""
@@ -6152,6 +6237,7 @@ struct ContentView: View {
                 ensureDefaultTaskTag()
                 stripTaskTagsFromSites()
                 SiteCheckMarkStore.pruneStale()
+                NovelExtractionQueue.shared.start()
                 generateTaskOccurrences()
                 lastLogicalDay = DayBoundary.logicalDay(for: Date())
                 loadDayRecords()
@@ -6268,6 +6354,15 @@ struct ContentView: View {
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.sitePageIncreased"))) { notification in
                 _ = handlePageIncreasedNotification(
                     notification)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.siteChecked"))) { notification in
+                // Extraction-queue completion
+                // already wrote the targeted
+                // metadata; reflect that one row.
+                if let id = notification.userInfo?["siteID"] as? UUID,
+                   let date = notification.userInfo?["checkedAt"] as? Date {
+                    store.markChecked(id, at: date)
+                }
             }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.pageIncreased"))) { notification in
                 // The dedicated page-increase notice:
@@ -7033,7 +7128,13 @@ struct ContentView: View {
             }
             .preferredColorScheme(appearanceColorScheme)
         }
-        .sheet(isPresented: $showingPasteLink, onDismiss: { refreshListNow() }) {
+        .sheet(isPresented: $showingPasteLink, onDismiss: {
+            refreshListNow()
+            if let pending = pendingUnregisteredPreview {
+                pendingUnregisteredPreview = nil
+                unregisteredPreview = pending
+            }
+        }) {
             pasteLinkSheet
                 .preferredColorScheme(appearanceColorScheme)
         }
@@ -7186,6 +7287,63 @@ struct ContentView: View {
                 return (scope, group.map(\.id))
             }, onCardChanged: { cardDidChange() }, updateResultText: checkResultText, requestSiteUpdate: { requestSiteUpdateFromNovelScreen($0) }, confirmSiteUpdate: { confirmSiteUpdateFromNovelScreen($0) }, requestAllSitesUpdate: { requestAllSitesUpdateFromNovelScreen() }, confirmAllSitesUpdate: { confirmAllSitesUpdateFromNovelScreen(includeWiFiOnly: $0) })
                 .preferredColorScheme(appearanceColorScheme)
+        }
+        .fullScreenCover(
+            item: $unregisteredPreview,
+            onDismiss: { refreshListNow() }
+        ) { preview in
+            BrowserView(
+                item: preview.item,
+                session: browserSession,
+                items: store.items,
+                effectiveTiming: {
+                    effectiveTiming(for: $0)
+                },
+                globalPageZoom: globalPageZoom,
+                onChecked: { id, date, kind in
+                    handleChecked(
+                        id, at: date, kind: kind)
+                },
+                onZoomChanged: { id, zoom in
+                    store.setZoom(id, zoom: zoom)
+                },
+                onUpdateItem: { store.upsert($0) },
+                editCategories: normalCategories,
+                editGroupInfo: { item in
+                    let group = SameURLSiteGroup
+                        .registrations(
+                            of: item,
+                            in: store.allRegistrations)
+                    let scope = group
+                        .filter { $0.id != item.id }
+                        .map(\.savedPageDeleteScope)
+                        .max {
+                            SameURLSiteGroup
+                                .deleteHardness(of: $0)
+                                < SameURLSiteGroup
+                                    .deleteHardness(of: $1)
+                        } ?? "all"
+                    return (scope, group.map(\.id))
+                },
+                onCardChanged: { cardDidChange() },
+                updateResultText: checkResultText,
+                requestSiteUpdate: {
+                    requestSiteUpdateFromNovelScreen($0)
+                },
+                confirmSiteUpdate: {
+                    confirmSiteUpdateFromNovelScreen($0)
+                },
+                requestAllSitesUpdate: {
+                    requestAllSitesUpdateFromNovelScreen()
+                },
+                confirmAllSitesUpdate: {
+                    confirmAllSitesUpdateFromNovelScreen(
+                        includeWiFiOnly: $0)
+                },
+                unregisteredPreview: preview)
+                .id(preview.id)
+                .preferredColorScheme(
+                    appearanceColorScheme)
         }
         .fullScreenCover(item: $sequenceTaskCard, onDismiss: { refreshListNow() }) { card in
             SequenceTaskView(card: card, remaining: sequenceQueue.count,
@@ -8232,7 +8390,7 @@ struct ContentView: View {
                   doneAt >= activatedAt else { continue }
             let day = item.doneLogicalDay
                 ?? boundary.logicalDate(for: doneAt)
-            guard day > windowStart, day <= logicalToday
+            guard day >= windowStart, day <= logicalToday
             else { continue }
             awards.append((
                 key: "\(Self.dayKey(forLogicalDay: day))|site-\(item.id.uuidString)|done",
@@ -8245,7 +8403,7 @@ struct ContentView: View {
                   completedAt >= activatedAt else { continue }
             let day = occurrence.finishedLogicalDay
                 ?? boundary.logicalDate(for: completedAt)
-            guard day > windowStart, day <= logicalToday
+            guard day >= windowStart, day <= logicalToday
             else { continue }
             awards.append((
                 key: "task-\(occurrence.id.uuidString)|done",
@@ -8440,14 +8598,16 @@ struct ContentView: View {
         applyPendingWidgetActions()
     }
 
-    /// Paste a `mainichi-chotto://add-task?...` link copied from
-    /// elsewhere (for example the morning digest) and run it
-    /// through the same addition as a tapped link.
+    /// Paste a link copied from elsewhere: a
+    /// `mainichi-chotto://add-task?...` task link runs
+    /// through the same addition as a tapped link, and
+    /// an http / https URL opens inside the app before
+    /// it is registered.
     private var pasteLinkSheet: some View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("mainichi-chotto://add-task?…",
+                    TextField("リンクを貼る",
                               text: $pastedLinkText, axis: .vertical)
                         .lineLimit(2...4)
                         .autocorrectionDisabled()
@@ -8458,6 +8618,11 @@ struct ContentView: View {
                     } label: {
                         Label("貼り付け", systemImage: "doc.on.clipboard")
                     }
+                } footer: {
+                    Text("タスク追加リンクはタスクの確認画面を開きます。WebサイトのURLは、登録せずに表示します。")
+                        .fixedSize(
+                            horizontal: false,
+                            vertical: true)
                 }
                 if let pastedLinkMessage {
                     Section {
@@ -8467,14 +8632,14 @@ struct ContentView: View {
                     }
                 }
             }
-            .navigationTitle("リンクを貼って追加")
+            .navigationTitle("リンクで追加")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("キャンセル") { showingPasteLink = false }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("実行") { runPastedLink() }
+                    Button(pastedLinkActionTitle) { runPastedLink() }
                         .disabled(pastedLinkText
                             .trimmingCharacters(
                                 in: .whitespacesAndNewlines).isEmpty)
@@ -8483,17 +8648,72 @@ struct ContentView: View {
         }
     }
 
+    /// The confirmation button follows the pasted
+    /// link: a website URL is opened, anything else
+    /// is run as a task link (and refused there when
+    /// it is not one).
+    private var pastedLinkActionTitle: String {
+        normalizedWebURL(
+            from: pastedLinkText,
+            addingHTTPSIfMissing: false) != nil
+            ? "開く" : "実行"
+    }
+
     private func runPastedLink() {
         let text = pastedLinkText
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: text),
-              TaskAddParameters(url: url) != nil else {
-            pastedLinkMessage =
-                "タスク追加リンクの形になっていません。"
+        if let url = URL(string: text),
+           TaskAddParameters(url: url) != nil {
+            showingPasteLink = false
+            handleAddTaskLink(url, fromPaste: true)
             return
         }
-        showingPasteLink = false
-        handleAddTaskLink(url, fromPaste: true)
+        if let url = normalizedWebURL(
+            from: text, addingHTTPSIfMissing: false) {
+            pendingUnregisteredPreview =
+                makeUnregisteredPreview(for: url)
+            pastedLinkMessage = nil
+            showingPasteLink = false
+            return
+        }
+        pastedLinkMessage =
+            "タスク追加リンクか、WebサイトのURLを入力してください。"
+    }
+
+    /// The unregistered page for a website URL from
+    /// 「リンクで追加」. When the URL is already a
+    /// registered base page / site URL or a contents
+    /// URL, the page still opens unregistered exactly
+    /// as entered — the saved pages and reading
+    /// position of that registration are not used —
+    /// and the screen says which registration it
+    /// matches. With several matches the name shown
+    /// is deterministic: a base-page / site-URL match
+    /// wins over a contents match, and within each
+    /// kind the first registration in list order.
+    private func makeUnregisteredPreview(
+        for url: URL
+    ) -> UnregisteredPagePreview {
+        let key = PageArchiveStore.normalizedURLKey(url)
+        func matches(_ candidate: URL?) -> Bool {
+            candidate.map(
+                PageArchiveStore.normalizedURLKey) == key
+        }
+        let registeredName =
+            store.items.first { matches($0.url) }?.title
+            ?? store.items.first {
+                $0.contentsURLs.contains {
+                    matches($0)
+                }
+            }?.title
+        let item = LinkItem(
+            title: url.host ?? "リンク",
+            urlString: url.absoluteString,
+            category: nil, tags: [],
+            isOptional: true)
+        return UnregisteredPagePreview(
+            item: item,
+            registeredName: registeredName)
     }
 
     /// A `mainichi-chotto://add-task?title=...` link. Adding from a
@@ -9146,7 +9366,6 @@ struct ContentView: View {
         notificationRefreshTask?.cancel()
         let context = RemainingNotificationContext(
             items: store.items,
-            badgeWeekdaysByTag: badgeWeekdaysByTag,
             badgeDaySelectionsByTag: badgeDaySelectionsByTag,
             dayPeriodOverrides: dayPeriods,
             taskCards: cards,
@@ -9824,7 +10043,7 @@ struct ContentView: View {
                 }
             }
             .tint(.primary)
-            Picker("サイトの文字サイズ", selection: $globalPageZoom) {
+            Picker(AppSettings.label(.globalPageZoom), selection: $globalPageZoom) {
                 ForEach(AppSettings.choices(.globalPageZoom),
                         id: \.value) { choice in
                     Text(choice.label).tag(Double(choice.value) ?? 0)
@@ -10291,7 +10510,7 @@ struct ContentView: View {
                     .onChange(of: appLockWidgetDisplayRaw) { _, _ in
                         refreshAppLockSurfaces()
                     }
-                    Text("Live Activityも同じ表示になります。件数だけ表示・内容を隠すときは、ウィジェットから操作できません。")
+                    Text("Live Activityとショートカット「今日の残りを聞く」も同じ表示になります。件数だけ表示・内容を隠すときは、ウィジェットから操作できません。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Picker("ロック中の通知", selection: $appLockNotificationDisplayRaw) {
@@ -11091,7 +11310,7 @@ struct ContentView: View {
             }
         }
     } message: {
-        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの文字サイズ、バッジの対象とタグごとの過ごし方、過ごし方の期間、過ごし方ごとの通知開始時刻、休みの日の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・やらないの表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み、空き時間を表示する間隔）、キャラクター・アクセントカラー・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ（プリセットも消えます）、ヘルスケア、天気、未完了通知ルール、時報（全部消えます）、日替わり処理で昨日分の通知を消す設定、リマインダー（全部消えます）、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、診断の記録（全体と裏処理、バックアップに含めるかどうか）、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説モードの文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 過ごし方（名前・色・印と、増やした過ごし方の登録先カレンダー・予定名）、登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）、ダウンロード済みのポモドーロ環境音。")
+        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの表示倍率、バッジの対象とタグごとの過ごし方、過ごし方の期間、過ごし方ごとの通知開始時刻、休みの日の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・やらないの表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み、空き時間を表示する間隔）、キャラクター・アクセントカラー・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ（プリセットも消えます）、ヘルスケア、天気、未完了通知ルール、時報（全部消えます）、日替わり処理で昨日分の通知を消す設定、リマインダー（全部消えます）、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、診断の記録（全体と裏処理、バックアップに含めるかどうか）、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説の文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 過ごし方（名前・色・印と、増やした過ごし方の登録先カレンダー・予定名）、登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）、ダウンロード済みのポモドーロ環境音。")
     }
     .onAppear {
         pageDiagnosticText = PageDiagnostic.text
@@ -12080,7 +12299,7 @@ struct ContentView: View {
                     pastedLinkText = ""
                     pastedLinkMessage = nil
                     showingPasteLink = true
-                } label: { Label("リンクを貼って追加", systemImage: "doc.on.clipboard") }
+                } label: { Label("リンクで追加", systemImage: "doc.on.clipboard") }
             } label: {
                 Image(systemName: "plus")
                     .font(.system(size: 16, weight: .semibold))
@@ -13428,15 +13647,20 @@ struct ContentView: View {
     }
 
     /// Adds back whichever of the initial sites are missing,
-    /// matched by exact URL. Nothing is deleted or replaced:
-    /// current sites and tasks stay as they are, and a missing
-    /// category is added with its site.
+    /// matched by the shared registered-URL identity (case,
+    /// default port and fragment folded). Deletion-pending
+    /// sites count as existing, as at first launch. Nothing
+    /// is deleted or replaced.
     private func addMissingInitialSites() {
-        var existingURLs = Set(store.items.map(\.urlString))
+        var existingURLs = Set(store.allRegistrations.map {
+            SameURLSiteGroup.key(for: $0) ?? $0.urlString
+        })
         var addedCount = 0
         for item in LinkStore.defaults
-        where !existingURLs.contains(item.urlString) {
-            existingURLs.insert(item.urlString)
+        where !existingURLs.contains(
+            SameURLSiteGroup.key(for: item) ?? item.urlString) {
+            existingURLs.insert(
+                SameURLSiteGroup.key(for: item) ?? item.urlString)
             var copy = item
             copy.id = UUID()
             store.upsert(copy)
@@ -13616,7 +13840,7 @@ struct ContentView: View {
             store.hiddenFromTagBarTags = []
             store.excludedFromAllTags = []
         }
-        novelStore.updateSettings { $0 = NovelSettings() }
+        novelStore.resetSettings()
         taskStore.setDayBoundaryMinutes(
             AppSettings.resetInt(.dayBoundaryMinutes))
         refreshAppLockSurfaces()
@@ -13767,6 +13991,7 @@ struct ContentView: View {
         PageArchiveStore.removeAll(caller: "保存ページ全削除")
         SavedPagePendingStore.removeForSites(
             Set(store.allRegistrations.map(\.id)))
+        NovelExtractionQueueStore.cancelAll()
         // Reading positions and known totals stay.
         cardDidChange()
         message = "保存したページを全部消しました。各サイトの記録は消していません。"
@@ -14137,6 +14362,7 @@ struct ContentView: View {
         checkBatchSuccessIDs = []
         checkBatchFreshIDs = []
         checkBatchCacheIDs = []
+        checkBatchQueuedIDs = []
         successfulCheckIDs.subtract(checkAllIDs)
         checkBatchExpectedEpisodes =
             expectedPrefetchEpisodes(
@@ -14234,8 +14460,12 @@ struct ContentView: View {
         let cache = checkBatchCacheIDs
             .intersection(checkAllIDs)
             .subtracting(bodyFailed).count
+        let queued = checkBatchQueuedIDs
+            .intersection(checkAllIDs)
+            .subtracting(bodyFailed).count
         let failed = max(
             0, checkAllIDs.count - fresh - cache
+                - queued
                 - checkBatchSkippedTargetIDs
                     .intersection(checkAllIDs).count)
         prefetchBodyFailureIDs.subtract(checkAllIDs)
@@ -14244,13 +14474,17 @@ struct ContentView: View {
                 "一括終了 種別=サイト更新 機会=\(checkBatchManual ? "手動" : "自動")"
                     + " 対象=\(checkBatchTargetCount) 取得=\(fresh)"
                     + " キャッシュ=\(cache) 失敗=\(failed)"
+                    + " 判定待ち=\(queued)"
                     + " 見送り=\(checkBatchSkippedCount)")
             let failureMessages = Array(Set(
                 checkAllIDs.compactMap {
                     updateFailureMessages[$0]
                 })).sorted()
             showCheckResult(
-                "更新 対象\(checkBatchTargetCount)・取得\(fresh)・キャッシュ\(cache)・失敗\(failed)・見送り\(checkBatchSkippedCount)"
+                "更新 対象\(checkBatchTargetCount)・取得\(fresh)・キャッシュ\(cache)・失敗\(failed)"
+                + (queued > 0
+                    ? "・判定待ち\(queued)" : "")
+                + "・見送り\(checkBatchSkippedCount)"
                 + (failureMessages.isEmpty
                     ? ""
                     : " " + failureMessages
@@ -14286,6 +14520,7 @@ struct ContentView: View {
         checkBatchSuccessIDs = []
         checkBatchFreshIDs = []
         checkBatchCacheIDs = []
+        checkBatchQueuedIDs = []
         Task { await updateWebsiteDataSize() }
         // The update (site checks + prefetch) is over: one
         // re-notification for everything it changed,
@@ -14420,8 +14655,11 @@ struct ContentView: View {
     private func exactReminderDuplicate(_ imported: ReminderItem, backupLinks: [LinkItem]?) -> Bool {
         func linkedURL(_ item: ReminderItem, links: [LinkItem]?) -> String? {
             guard let linkID = item.linkID else { return nil }
-            if let url = links?.first(where: { $0.id == linkID })?.urlString { return url }
-            return store.items.first(where: { $0.id == linkID })?.urlString
+            let linked = links?.first(where: { $0.id == linkID })
+                ?? store.allRegistrations.first(where: { $0.id == linkID })
+            return linked.map {
+                SameURLSiteGroup.key(for: $0) ?? $0.urlString
+            }
         }
         return reminderStore.items.contains { existing in
             existing.message == imported.message
@@ -14480,13 +14718,40 @@ struct ContentView: View {
             if let pending = backup.pendingSavedPages {
                 preview.linkText! += "・保存待ち \(pending.count)件"
             }
+            if let jobs = backup.novelExtractionJobs {
+                preview.linkText! += "・抽出待ち \(jobs.count)件"
+            }
+            if let failures =
+                backup.novelExtractionFailures {
+                preview.linkText! += "・抽出失敗 \(failures.count)件"
+            }
         } else if backup.settings != nil {
             preview.linkText = "タグ \(backup.settings?.categories?.count ?? 0)件（リンクは含まれていません）"
             if let pending = backup.pendingSavedPages {
                 preview.linkText! += "・保存待ち \(pending.count)件"
             }
-        } else if let pending = backup.pendingSavedPages {
-            preview.linkText = "保存待ち \(pending.count)件"
+            if let jobs = backup.novelExtractionJobs {
+                preview.linkText! += "・抽出待ち \(jobs.count)件"
+            }
+            if let failures =
+                backup.novelExtractionFailures {
+                preview.linkText! += "・抽出失敗 \(failures.count)件"
+            }
+        } else if backup.pendingSavedPages != nil
+            || backup.novelExtractionJobs != nil
+            || backup.novelExtractionFailures != nil {
+            var parts: [String] = []
+            if let pending = backup.pendingSavedPages {
+                parts.append("保存待ち \(pending.count)件")
+            }
+            if let jobs = backup.novelExtractionJobs {
+                parts.append("抽出待ち \(jobs.count)件")
+            }
+            if let failures =
+                backup.novelExtractionFailures {
+                parts.append("抽出失敗 \(failures.count)件")
+            }
+            preview.linkText = parts.joined(separator: "・")
         }
         if let tasks = backup.settings?.tasks {
             preview.taskText = "タスク \(tasks.definitions.count)件・回 \(tasks.occurrences.count)件・テンプレート \(tasks.templates?.count ?? 0)件・追加後 \(taskStore.definitions.count + tasks.definitions.count)件／置換後 \(tasks.definitions.count)件"
@@ -14535,8 +14800,14 @@ struct ContentView: View {
             }
             let progress = settings.novelProgress ?? [:]
             let episodes = settings.novelEpisodeLists ?? [:]
-            let currentByURL = Dictionary(store.items.map { ($0.urlString, $0.id.uuidString) }, uniquingKeysWith: { first, _ in first })
-            let backupByID = Dictionary((backup.links ?? []).map { ($0.id.uuidString, $0.urlString) }, uniquingKeysWith: { first, _ in first })
+            let currentByURL = Dictionary(store.allRegistrations.map {
+                (SameURLSiteGroup.key(for: $0) ?? $0.urlString,
+                 $0.id.uuidString)
+            }, uniquingKeysWith: { first, _ in first })
+            let backupByID = Dictionary((backup.links ?? []).map {
+                ($0.id.uuidString,
+                 SameURLSiteGroup.key(for: $0) ?? $0.urlString)
+            }, uniquingKeysWith: { first, _ in first })
             let conflicts = progress.keys.filter { key in
                 let mapped = backupByID[key].flatMap { currentByURL[$0] } ?? key
                 return novelStore.progressByItem[mapped] != nil
@@ -14900,7 +15171,184 @@ struct ContentView: View {
         backup.settings = settings
     }
 
-    private func finishImport(_ backup: PendingBackup, options: ImportOptions) {
+    private func finishImport(_ importedBackup: PendingBackup, options: ImportOptions) {
+        var backup = importedBackup
+        // 48: in an adding restore, a backup site whose URL
+        // differs from the existing site with the same ID is a
+        // different site. Give it a fresh ID in the backup copy
+        // and move every reference to that fresh ID before any
+        // merge runs, so both registrations survive. A site
+        // whose URL matches an existing one keeps the existing
+        // handling (it is not registered again).
+        if options.links == .add {
+            let existingByID = Dictionary(
+                store.allRegistrations.map { ($0.id, $0) },
+                uniquingKeysWith: { first, _ in first })
+            var remappedIDs: [UUID: UUID] = [:]
+            func urlKey(_ item: LinkItem) -> String {
+                SameURLSiteGroup.key(for: item) ?? item.urlString
+            }
+            for item in (backup.links ?? [])
+                + (backup.deletionPendingLinks ?? []) {
+                if let existing = existingByID[item.id],
+                   urlKey(existing) != urlKey(item),
+                   remappedIDs[item.id] == nil {
+                    remappedIDs[item.id] = UUID()
+                }
+            }
+            if !remappedIDs.isEmpty {
+                func remap(_ id: UUID) -> UUID {
+                    remappedIDs[id] ?? id
+                }
+                func remapKeyed<V>(
+                    _ dict: [String: V]?
+                ) -> [String: V]? {
+                    guard let dict else { return nil }
+                    var result: [String: V] = [:]
+                    for (key, value) in dict {
+                        if let uuid = UUID(uuidString: key),
+                           let newID = remappedIDs[uuid] {
+                            result[newID.uuidString] = value
+                        } else {
+                            result[key] = value
+                        }
+                    }
+                    return result
+                }
+                backup.links = backup.links?.map { item in
+                    var item = item
+                    item.id = remap(item.id)
+                    return item
+                }
+                backup.deletionPendingLinks =
+                    backup.deletionPendingLinks?.map { item in
+                        var item = item
+                        item.id = remap(item.id)
+                        return item
+                    }
+                backup.doneHistory = backup.doneHistory?.map { entry in
+                    var entry = entry
+                    if entry.kind == .site {
+                        entry.sourceID = remap(entry.sourceID)
+                    }
+                    return entry
+                }
+                if var manifest = backup.savedPagesManifest {
+                    manifest.pages = manifest.pages.map { page in
+                        var page = page
+                        page.siteID = remap(page.siteID)
+                        return page
+                    }
+                    manifest.pendingSavedPages =
+                        manifest.pendingSavedPages?.map { entry in
+                            var entry = entry
+                            if let siteID = entry.siteID {
+                                entry.siteID = remap(siteID)
+                            }
+                            return entry
+                        }
+                    manifest.novelExtractionJobs =
+                        manifest.novelExtractionJobs?.map { job in
+                            var job = job
+                            if let siteID = job.siteID {
+                                job.siteID = remap(siteID)
+                            }
+                            if var override = job.itemOverride {
+                                override.id = remap(override.id)
+                                job.itemOverride = override
+                            }
+                            return job
+                        }
+                    manifest.novelExtractionFailures =
+                        manifest.novelExtractionFailures?.map { failure in
+                            var failure = failure
+                            if let siteID = failure.siteID {
+                                failure.siteID = remap(siteID)
+                            }
+                            return failure
+                        }
+                    backup.savedPagesManifest = manifest
+                }
+                backup.pendingSavedPages =
+                    backup.pendingSavedPages?.map { entry in
+                        var entry = entry
+                        if let siteID = entry.siteID {
+                            entry.siteID = remap(siteID)
+                        }
+                        return entry
+                    }
+                backup.novelExtractionJobs =
+                    backup.novelExtractionJobs?.map { job in
+                        var job = job
+                        if let siteID = job.siteID {
+                            job.siteID = remap(siteID)
+                        }
+                        if var override = job.itemOverride {
+                            override.id = remap(override.id)
+                            job.itemOverride = override
+                        }
+                        return job
+                    }
+                backup.novelExtractionFailures =
+                    backup.novelExtractionFailures?.map { failure in
+                        var failure = failure
+                        if let siteID = failure.siteID {
+                            failure.siteID = remap(siteID)
+                        }
+                        return failure
+                    }
+                if var settings = backup.settings {
+                    settings.reminders = settings.reminders?.map { item in
+                        var item = item
+                        if let linkID = item.linkID {
+                            item.linkID = remap(linkID)
+                        }
+                        return item
+                    }
+                    settings.novelProgress =
+                        remapKeyed(settings.novelProgress)
+                    settings.novelEpisodeLists =
+                        remapKeyed(settings.novelEpisodeLists)
+                    settings.novelEpisodeChains =
+                        remapKeyed(settings.novelEpisodeChains)
+                    settings.novelEpisodeChainStarts =
+                        remapKeyed(settings.novelEpisodeChainStarts)
+                    settings.novelEpisodeChainEnds =
+                        remapKeyed(settings.novelEpisodeChainEnds)
+                    settings.novelContentsRecords =
+                        remapKeyed(settings.novelContentsRecords)
+                    if var points = settings.appearance?.points {
+                        func remapAwardKey(_ key: String) -> String {
+                            for (oldID, newID) in remappedIDs {
+                                let marker = "site-\(oldID.uuidString)|"
+                                if key.contains(marker) {
+                                    return key.replacingOccurrences(
+                                        of: marker,
+                                        with: "site-\(newID.uuidString)|")
+                                }
+                            }
+                            return key
+                        }
+                        points.awardedKeys =
+                            points.awardedKeys.map(remapAwardKey)
+                        if let awardedAt = points.awardedAtByKey {
+                            points.awardedAtByKey = Dictionary(
+                                uniqueKeysWithValues: awardedAt.map {
+                                    (remapAwardKey($0.key), $0.value)
+                                })
+                        }
+                        if let awardedPoints = points.awardedPointsByKey {
+                            points.awardedPointsByKey = Dictionary(
+                                uniqueKeysWithValues: awardedPoints.map {
+                                    (remapAwardKey($0.key), $0.value)
+                                })
+                        }
+                        settings.appearance?.points = points
+                    }
+                    backup.settings = settings
+                }
+            }
+        }
         // Saved pages follow the links choice: 置換 swaps
         // the held pages for the backup's, 追加 adds only
         // pages the destination site does not have yet, and
@@ -15029,7 +15477,13 @@ struct ContentView: View {
                     }
                 } else if let currentID = currentByURL[key] {
                     linkIDMap[item.id.uuidString] = currentID
+                } else if let firstID = firstIDByURL[key] {
+                    // Same URL twice in the file: only the
+                    // first registers, so references from the
+                    // later copy follow it instead of orphaning.
+                    linkIDMap[item.id.uuidString] = firstID
                 } else {
+                    firstIDByURL[key] = item.id.uuidString
                     linkIDMap[item.id.uuidString] = item.id.uuidString
                 }
             }
@@ -15045,7 +15499,10 @@ struct ContentView: View {
                     // across the replace, even when its ID
                     // changes.
                     let previousIDByURL = Dictionary(
-                        store.items.map { ($0.urlString, $0.id) },
+                        store.allRegistrations.map {
+                            (SameURLSiteGroup.key(for: $0)
+                                ?? $0.urlString, $0.id)
+                        },
                         uniquingKeysWith: { first, _ in first })
                     store.importItems(uniqueLinks, merge: false)
                     // Only a backup that actually carries
@@ -15056,10 +15513,16 @@ struct ContentView: View {
                     if backup.savedPagesManifest?
                         .includesSavedPages != true {
                         for item in uniqueLinks {
-                            if let previousID = previousIDByURL[item.urlString],
-                               previousID != item.id {
-                                PageArchiveStore.transferSavedPages(
-                                    from: previousID, to: item.id)
+                            if let previousID = previousIDByURL[
+                                SameURLSiteGroup.key(for: item)
+                                    ?? item.urlString],
+                               previousID != item.id,
+                               !PageArchiveStore
+                                   .transferSavedPages(
+                                       from: previousID,
+                                       to: item.id) {
+                                restoreNotices.append(
+                                    "保存ページの引き継ぎを最後までできませんでした。")
                             }
                         }
                     }
@@ -15134,7 +15597,11 @@ struct ContentView: View {
                                         .eventTitle
                             }
                             return style
-                        })
+                        },
+                        // A confirmed replace restore is
+                        // the explicit replacement that may
+                        // overwrite an unreadable stored list.
+                        replacingUnreadableStoredValue: true)
                     dayPeriods = settings.dayPeriodOverrides ?? []
                     DayPeriodStore.save(dayPeriods)
                     if let kinds = settings.tasks?.tagKinds {
@@ -15248,13 +15715,17 @@ struct ContentView: View {
                 // dedicated field both count.
                 var pending = store.deletionPendingItems
                 var seenURLs = Set(
-                    (store.items + pending).map(\.urlString))
+                    (store.items + pending).map {
+                        SameURLSiteGroup.key(for: $0) ?? $0.urlString
+                    })
                 var seenIDs = Set(
                     (store.items + pending).map(\.id))
                 for var item in backup.deletionPendingLinks ?? []
-                where !seenURLs.contains(item.urlString)
+                where !seenURLs.contains(
+                    SameURLSiteGroup.key(for: item) ?? item.urlString)
                     && !seenIDs.contains(item.id) {
-                    seenURLs.insert(item.urlString)
+                    seenURLs.insert(
+                        SameURLSiteGroup.key(for: item) ?? item.urlString)
                     seenIDs.insert(item.id)
                     if item.deletionPendingAt == nil {
                         item.deletionPendingAt =
@@ -15266,15 +15737,18 @@ struct ContentView: View {
             } else if let importedPending =
                         backup.deletionPendingLinks {
                 var seenURLs = Set(
-                    (store.items + store.deletionPendingItems)
-                        .map(\.urlString))
+                    (store.items + store.deletionPendingItems).map {
+                        SameURLSiteGroup.key(for: $0) ?? $0.urlString
+                    })
                 var seenIDs = Set(
                     (store.items + store.deletionPendingItems)
                         .map(\.id))
                 for var item in importedPending
-                where !seenURLs.contains(item.urlString)
+                where !seenURLs.contains(
+                    SameURLSiteGroup.key(for: item) ?? item.urlString)
                     && !seenIDs.contains(item.id) {
-                    seenURLs.insert(item.urlString)
+                    seenURLs.insert(
+                        SameURLSiteGroup.key(for: item) ?? item.urlString)
                     seenIDs.insert(item.id)
                     if item.deletionPendingAt == nil {
                         item.deletionPendingAt =
@@ -15926,7 +16400,10 @@ struct ContentView: View {
                 destinations.map { ($0.id, $0.id) },
                 uniquingKeysWith: { first, _ in first })
             let destinationByURL = Dictionary(
-                destinations.map { ($0.urlString, $0.id) },
+                destinations.map {
+                    (SameURLSiteGroup.key(for: $0) ?? $0.urlString,
+                     $0.id)
+                },
                 uniquingKeysWith: { first, _ in first })
             var restoredPages: [PageArchiveStore
                 .RestoredSavedPage] = []
@@ -15934,7 +16411,8 @@ struct ContentView: View {
                 let page = staged.page
                 let mapped = destinationByID[page.siteID]
                     ?? page.siteURLString.flatMap {
-                        destinationByURL[$0]
+                        destinationByURL[
+                            SharedURLNormalization.key(forString: $0)]
                     }
                 let destinationID = options.links == .replace
                     ? (mapped ?? page.siteID) : mapped
@@ -16005,6 +16483,28 @@ struct ContentView: View {
                 SavedPagePendingStore.addMissingRestored(
                     pendingSavedPages, sites: destinations)
             }
+        }
+        if options.links != .skip,
+           backup.novelExtractionJobs != nil
+            || backup.novelExtractionFailures != nil {
+            let destinations = store.items
+                + store.deletionPendingItems
+            if options.links == .replace {
+                NovelExtractionQueueStore
+                    .replaceWithRestored(
+                        jobs: backup.novelExtractionJobs,
+                        failures:
+                            backup.novelExtractionFailures,
+                        sites: destinations)
+            } else {
+                NovelExtractionQueueStore
+                    .addMissingRestored(
+                        jobs: backup.novelExtractionJobs,
+                        failures:
+                            backup.novelExtractionFailures,
+                        sites: destinations)
+            }
+            NovelExtractionQueue.shared.start()
         }
         _ = store.finalizeExpiredSiteDeletions()
         // Novel data the restore did not touch (小説を
@@ -16199,7 +16699,9 @@ struct ContentView: View {
         }
         // Shared with background checks: never check the same site
         // twice at once. A stale mark (60s+) is ignored.
-        guard SiteCheckMarkStore.claim(item.id) else {
+        guard let markToken =
+            SiteCheckMarkStore.claimToken(item.id)
+        else {
             // Nothing started for this row, so
             // nothing holds its place either.
             releaseSiteSortOrder(ownerID: item.id)
@@ -16223,6 +16725,7 @@ struct ContentView: View {
             flushDeferredSurfaceRebuildsIfSiteUpdateFinished()
             return
         }
+        siteCheckMarkTokens[item.id] = markToken
         if individual {
             pendingIndividualCheckIDs.insert(item.id)
             individualCheckKinds[item.id] = nil
@@ -16266,7 +16769,15 @@ struct ContentView: View {
                 let outcome = await novelStore
                     .checkForUpdate(
                         item, mode: .screen,
-                        deadline: deadline)
+                        deadline: deadline,
+                        onSiteAccessFinished: {
+                            // Site access is over;
+                            // extraction continues in
+                            // its queue without holding
+                            // the site mark.
+                            SiteCheckMarkStore.release(
+                                item.id, token: markToken)
+                        })
                 if !Task.isCancelled,
                    !stoppedCheckIDs.contains(item.id) {
                     switch outcome.kind {
@@ -16278,6 +16789,20 @@ struct ContentView: View {
                         handleChecked(
                             item.id, at: Date(),
                             kind: .cache)
+                    case .queued:
+                        // Site access is over and
+                        // extraction continues in
+                        // its queue: count 判定待ち,
+                        // and prefetch below starts
+                        // without waiting for it.
+                        if individual {
+                            individualCheckKinds[item.id]
+                                = .queued
+                        }
+                        if checkAllIDs.contains(item.id) {
+                            checkBatchQueuedIDs
+                                .insert(item.id)
+                        }
                     case .skipped:
                         // A manual update never
                         // skips; nothing to record.
@@ -16345,6 +16870,7 @@ struct ContentView: View {
             switch kind {
             case .fresh: checkBatchFreshIDs.insert(id)
             case .cache: checkBatchCacheIDs.insert(id)
+            case .queued: checkBatchQueuedIDs.insert(id)
             }
         }
     }
@@ -16466,7 +16992,13 @@ struct ContentView: View {
     }
 
     private func handleCheckingFinished(removed: Set<UUID>) {
-        for id in removed { SiteCheckMarkStore.release(id) }
+        for id in removed {
+            if let token = siteCheckMarkTokens[id] {
+                SiteCheckMarkStore.release(
+                    id, token: token)
+                siteCheckMarkTokens[id] = nil
+            }
+        }
         guard !removed.isEmpty else { return }
         // End the display spinner for batch targets
         // whose update is over. A target still
@@ -16526,7 +17058,13 @@ struct ContentView: View {
                 individualCheckKinds[$0] == .cache
                     && !bodyFailed.contains($0)
             }.count
-            let failed = max(0, finishedIndividualIDs.count - fresh - cache)
+            let queued = finishedIndividualIDs.filter {
+                individualCheckKinds[$0] == .queued
+                    && !bodyFailed.contains($0)
+            }.count
+            let failed = max(
+                0, finishedIndividualIDs.count
+                    - fresh - cache - queued)
             prefetchBodyFailureIDs.subtract(finishedIndividualIDs)
             let failureMessages = finishedIndividualIDs
                 .compactMap { updateFailureMessages[$0] }
@@ -16534,7 +17072,10 @@ struct ContentView: View {
                 updateFailureMessages[id] = nil
             }
             showCheckResult(
-                "更新 対象\(finishedIndividualIDs.count)・取得\(fresh)・キャッシュ\(cache)・失敗\(failed)・見送り0"
+                "更新 対象\(finishedIndividualIDs.count)・取得\(fresh)・キャッシュ\(cache)・失敗\(failed)"
+                + (queued > 0
+                    ? "・判定待ち\(queued)" : "")
+                + "・見送り0"
                 + (failureMessages.isEmpty
                     ? ""
                     : " " + failureMessages
@@ -16647,8 +17188,7 @@ struct ContentView: View {
 
     private var badgeDaySelectionsByTag: [String: DaySelection] {
         get {
-            BackgroundBadgeTargets.selections(
-                emptyStoredSelectionsMeanNone: true)
+            BackgroundBadgeTargets.selections()
         }
         nonmutating set {
             if let text = StoredJSON.stringEncoded(newValue) {
@@ -16929,6 +17469,10 @@ struct ContentView: View {
     }
 
     private func pruneDailyNotePhotos() {
+        // An unreadable day record may still reference
+        // a photo the decoded records cannot see.
+        guard CoreDatabase.unreadableDataRowCount() == 0
+        else { return }
         DailyNotePhotoStore.pruneUnreferenced(
             referenced: Set(dayRecords.values.compactMap(\.dailyPhotoFileName)))
     }
@@ -17370,6 +17914,12 @@ struct ContentView: View {
             var savedPagesManifest: SavedPageBackupManifest?
             var pendingSavedPages:
                 [SavedPageBackupManifest.PendingSavedPage]?
+            var novelExtractionJobs:
+                [SavedPageBackupManifest
+                    .NovelExtractionJob]?
+            var novelExtractionFailures:
+                [SavedPageBackupManifest
+                    .NovelExtractionFailure]?
             if isZip {
                 // An empty ZIP, one without the catalogue,
                 // a broken one, or an unrelated ZIP is
@@ -17383,6 +17933,10 @@ struct ContentView: View {
                 // kept only for a saved-page restore.
                 pendingSavedPages =
                     read.manifest.pendingSavedPages
+                novelExtractionJobs =
+                    read.manifest.novelExtractionJobs
+                novelExtractionFailures =
+                    read.manifest.novelExtractionFailures
                 if read.manifest.includesSavedPages {
                     savedPagesManifest = read.manifest
                     let copy = FileManager.default
@@ -17500,6 +18054,10 @@ struct ContentView: View {
             }
             pending.savedPagesManifest = savedPagesManifest
             pending.pendingSavedPages = pendingSavedPages
+            pending.novelExtractionJobs =
+                novelExtractionJobs
+            pending.novelExtractionFailures =
+                novelExtractionFailures
             pending.savedPagesArchiveURL = keptArchiveURL
             pending.prepareForRestore()
             pendingBackup = pending
@@ -17751,6 +18309,8 @@ struct ImportBackupView: View {
         // even when the file carries no links or settings.
         backup.links != nil || backup.settings != nil
             || backup.pendingSavedPages != nil
+            || backup.novelExtractionJobs != nil
+            || backup.novelExtractionFailures != nil
     }
     private var hasTasks: Bool { backup.settings?.tasks != nil }
     private var hasNotifications: Bool { backup.settings != nil }
@@ -18019,6 +18579,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.125", ["リンクで追加からWebサイトを開いて、基準ページや目次ページとして登録できるようにしました。", "小説の次の話の取得と本文テキスト抽出を見直し、表示が待たされにくくしました。", "実績の開始・終了時刻を分単位で保存するようにしました。", "Dynamic Islandをタップしたとき、対応する画面を開くようにしました。", "復元や保存でデータが黙って上書き・削除されないよう、扱いを見直しました。"]),
         ("7.124", ["予定一覧の合計を上に固定し、時間の表示を見やすくしました。"]),
         ("7.123", ["予定一覧の一番上に、目安・空き時間・完了予定の合計を表示するようにしました。全部終わったら実績の合計を表示します。", "設定画面を開いたままポモドーロのDynamic Islandをタップしても、ポモドーロ画面が開くようにしました。"]),
         ("7.122", ["設定のサイト一覧とアーカイブ一覧で、名前とドメインで絞り込めるようにしました。", "表示形式に本棚を追加しました。", "予定一覧で、開始時刻も目安時間もないサイトにアイコンを表示するようにしました。", "予定一覧の空き時間が60分以上のとき、時間と分で表示するようにしました。", "小説で次の話へ移ったとき、標準の見た目がちらっと見えることがある問題を見直しました。", "小説で文字サイズを大きくしたとき、横スクロールになることがある問題を直しました。", "編集画面で実績終了時刻を入れられるようにしました。入れると、その時刻で完了になります。", "ポモドーロのLive Activityをタップしたとき、設定画面が表示されることがある問題を直しました。"]),
@@ -18371,7 +18932,7 @@ struct WeekdayToggleRowView: View {
 }
 
 /// The one place defining a site's individual settings (取得条件,
-/// サイトの文字サイズ, 任意サイト, もう更新対象にしない, 上に固定): option
+/// サイトの表示倍率, 任意サイト, もう更新対象にしない, 上に固定): option
 /// lists and labels shared by the edit screen, 設定→サイト, the list
 /// long-press menu (上に固定) and the site screen's … menu, so the
 /// entrances cannot drift apart. Entrances and visible behaviour
@@ -18486,7 +19047,7 @@ struct SiteSettingsRowView: View {
                     }
                 } label: {
                     HStack(spacing: 3) {
-                        Image(systemName: "textformat.size")
+                        Image(systemName: "magnifyingglass")
                         Text(zoomLabel).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                     }
                     .font(.caption.weight(.semibold))
@@ -18494,7 +19055,7 @@ struct SiteSettingsRowView: View {
                 .buttonStyle(.bordered)
                 .tint(.primary)
                 .controlSize(.small)
-                .accessibilityLabel("サイトの文字サイズ：\(zoomLabel)")
+                .accessibilityLabel("サイトの表示倍率：\(zoomLabel)")
                 Spacer(minLength: 0)
                 Button { onUpdateExcluded(!item.isUpdateExcludedSite) } label: {
                     ZStack(alignment: item.isUpdateExcludedSite ? .leading : .trailing) {
@@ -20703,14 +21264,23 @@ final class LinkEditDraft: ObservableObject {
 
     init(item: LinkItem?, categories: [String],
          initialTitle: String = "",
-         initialURLString: String = "") {
-        siteID = item?.id ?? UUID()
+         initialURLString: String = "",
+         initialSiteID: UUID? = nil,
+         initialContentsURLStrings: [String] = [],
+         initialBaseEpisode: Int? = nil) {
+        // A page opened before registration keeps
+        // its identity into the registration, so the
+        // screen being read becomes the registered
+        // site's screen without being rebuilt.
+        siteID = item?.id ?? initialSiteID ?? UUID()
         title = item?.title ?? initialTitle
         memo = item?.memo ?? ""
         urlString = item?.urlString ?? initialURLString
         contentsURLStrings =
-            item?.registeredContentsURLStrings ?? []
-        baseEpisodeText = item?.baseEpisode.map(String.init) ?? ""
+            item?.registeredContentsURLStrings
+            ?? initialContentsURLStrings
+        baseEpisodeText = item?.baseEpisode.map(String.init)
+            ?? initialBaseEpisode.map(String.init) ?? ""
         isPinned = item?.isPinned ?? false
         isOptional = item?.isOptionalSite
             ?? LinkItem.newSiteIsOptional
@@ -20759,6 +21329,14 @@ struct LinkEditView: View {
     /// clear button here must too.
     var otherRegistrationsDeleteScope: String = "all"
     var groupRegistrationIDs: [UUID] = []
+    /// Opened from an unregistered preview:
+    /// 「目次から1話目を設定」 fetches and judges
+    /// only, saving nothing and queueing no
+    /// extraction, so cancelling leaves no saved
+    /// page belonging to no registration. The
+    /// ordinary add / edit screens keep saving
+    /// the fetched contents page as before.
+    var judgesContentsWithoutSaving: Bool = false
 
     @StateObject private var draft: LinkEditDraft
     /// Shown when the registered URL is about to change
@@ -20768,7 +21346,7 @@ struct LinkEditView: View {
     @State private var showingURLChangeConfirmation = false
     @State private var showingSavedPageDeleteConfirmation = false
     @State private var savedPageDeleteResult: String?
-    init(item: LinkItem?, categories: [String], initialTitle: String = "", initialURLString: String = "", onSave: @escaping (LinkItem) -> Void, onCardChanged: @escaping () -> Void = {}, otherRegistrationsDeleteScope: String = "all", groupRegistrationIDs: [UUID] = []) {
+    init(item: LinkItem?, categories: [String], initialTitle: String = "", initialURLString: String = "", initialSiteID: UUID? = nil, initialContentsURLStrings: [String] = [], initialBaseEpisode: Int? = nil, judgesContentsWithoutSaving: Bool = false, onSave: @escaping (LinkItem) -> Void, onCardChanged: @escaping () -> Void = {}, otherRegistrationsDeleteScope: String = "all", groupRegistrationIDs: [UUID] = []) {
         original = item
         self.categories = categories
         self.onSave = onSave
@@ -20776,7 +21354,9 @@ struct LinkEditView: View {
         self.otherRegistrationsDeleteScope =
             otherRegistrationsDeleteScope
         self.groupRegistrationIDs = groupRegistrationIDs
-        _draft = StateObject(wrappedValue: LinkEditDraft(item: item, categories: categories, initialTitle: initialTitle, initialURLString: initialURLString))
+        self.judgesContentsWithoutSaving =
+            judgesContentsWithoutSaving
+        _draft = StateObject(wrappedValue: LinkEditDraft(item: item, categories: categories, initialTitle: initialTitle, initialURLString: initialURLString, initialSiteID: initialSiteID, initialContentsURLStrings: initialContentsURLStrings, initialBaseEpisode: initialBaseEpisode))
     }
 
     private var effectiveDeleteScope: String {
@@ -21254,7 +21834,9 @@ struct LinkEditView: View {
             entered.map(\.absoluteString))
         let result = await NovelStore.shared
             .fetchFirstEpisodeFromContents(
-                item: item, contentsURL: contentsURL)
+                item: item, contentsURL: contentsURL,
+                savingPage:
+                    !judgesContentsWithoutSaving)
         switch result {
         case .found(let firstEpisode):
             // The contents page stays registered:
@@ -21273,7 +21855,12 @@ struct LinkEditView: View {
             draft.urlString =
                 firstEpisode.absoluteString
             draft.baseEpisodeText = "1"
-            draft.fetchedContentsURL = contentsURL
+            // A judgement-only fetch saved no page,
+            // so there is nothing to hand across
+            // to the base page on save.
+            draft.fetchedContentsURL =
+                judgesContentsWithoutSaving
+                ? nil : contentsURL
             draft.errorMessage = nil
             draft.firstEpisodeMessage =
                 "1話目を基準ページURLに設定しました。"
@@ -21300,15 +21887,9 @@ struct LinkEditView: View {
     }
 
     private var normalizedURL: URL? {
-        var text = draft.urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return nil }
-        if !text.contains("://") {
-            text = "https://" + text
-        }
-        guard let url = URL(string: text),
-              ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
-              url.host != nil else { return nil }
-        return url
+        normalizedWebURL(
+            from: draft.urlString,
+            addingHTTPSIfMissing: true)
     }
 
     /// Whether saving would change the registered URL
@@ -21390,6 +21971,17 @@ struct LinkEditView: View {
                 != draft.initialActualStartedAt
             || draft.actualCompletedAt
                 != draft.initialActualCompletedAt
+        if actualTouched {
+            // Editing either actual time saves both in
+            // minute precision, including the one that
+            // was not touched in this edit.
+            draft.actualStartedAt =
+                optionalDateWithSecondsZeroed(
+                    draft.actualStartedAt)
+            draft.actualCompletedAt =
+                optionalDateWithSecondsZeroed(
+                    draft.actualCompletedAt)
+        }
         if actualTouched, let original {
             if original.isDoneToday {
                 if draft.actualCompletedAt == nil {
@@ -21507,10 +22099,14 @@ struct LinkEditView: View {
             // the base page being saved, like a
             // base-page move does. Nothing is
             // deleted.
-            PageArchiveStore.transferSavedPages(
+            if !PageArchiveStore.transferSavedPages(
                 itemID: draft.siteID,
                 fromRegisteredURL: fetchedContentsURL,
-                toRegisteredURL: url)
+                toRegisteredURL: url) {
+                PageDiagnostic.record(
+                    "保存ページ引き継ぎ失敗 host="
+                        + (url.host ?? "-"))
+            }
         }
         onSave(LinkItem(
             id: draft.siteID,
@@ -21575,16 +22171,10 @@ struct LinkEditView: View {
         var seen: Set<String> = []
         var result: [URL] = []
         for value in values {
-            var text = value.trimmingCharacters(
-                in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { continue }
-            if !text.contains("://") {
-                text = "https://" + text
-            }
-            guard let url = URL(string: text),
-                  ["http", "https"].contains(
-                      url.scheme?.lowercased() ?? ""),
-                  url.host != nil else { continue }
+            guard let url = normalizedWebURL(
+                from: value,
+                addingHTTPSIfMissing: true)
+            else { continue }
             let key = PageArchiveStore
                 .normalizedURLKey(url)
             if seen.insert(key).inserted {
@@ -21601,6 +22191,33 @@ struct LinkEditView: View {
         do {
             var request = URLRequest(url: url)
             request.timeoutInterval = TimeInterval(TimeoutSettingsStore.parameters(for: .screen).updateCheckSeconds)
+            // A title fetch to a registered novel
+            // domain takes a domain slot like
+            // every other site access; manual
+            // display still goes first.
+            var gateToken: String?
+            if let host = url.host,
+               NovelStore.shared.registeredDomain(
+                   forHost: host) != nil {
+                gateToken = await NovelDomainGate
+                    .acquire(
+                        host: host,
+                        settings: NovelStore.shared
+                            .domainSettings(
+                                forHost: host),
+                        priority: .update)
+                guard gateToken != nil else {
+                    draft.errorMessage = "名前を取得できませんでした。手で入力してください。"
+                    return
+                }
+            }
+            defer {
+                if let host = url.host,
+                   let gateToken {
+                    NovelDomainGate.release(
+                        host: host, token: gateToken)
+                }
+            }
             let (data, _) = try await NetworkActivityCenter.shared.data(for: request)
             let html = String(decoding: data.prefix(200_000), as: UTF8.self)
             if let fetched = Self.extractTitle(from: html), !fetched.isEmpty {
@@ -23009,6 +23626,14 @@ final class BrowserSession: ObservableObject {
     /// checking spinner going until it finishes.
     private var checkRetainCounts: [UUID: Int] = [:]
     private var pages: [UUID: WebPage] = [:]
+    /// Pages opened from 「リンクで追加」 before
+    /// registration. They are not opened sites:
+    /// they never enter `openedIDs` (so they are
+    /// not restored at launch), save nothing and
+    /// run no update check until the registration
+    /// is saved, when the same page is adopted as
+    /// the registered site's page.
+    private var previewPages: [UUID: WebPage] = [:]
     /// Last onChecked per site, so a display
     /// entrance's unified check can stamp the
     /// last-checked date the same way an update
@@ -23225,7 +23850,13 @@ final class BrowserSession: ObservableObject {
     func requestDisplayUpdateCheck(
         _ item: LinkItem, timing: CheckTiming
     ) {
-        guard NovelStore.shared.isNovel(item),
+        // Only an opened (registered) site is
+        // checked: a page opened from
+        // 「リンクで追加」 before registration
+        // never enters `openedIDs`, so no entrance
+        // can start its update check early.
+        guard openedIDs.contains(item.id),
+              NovelStore.shared.isNovel(item),
               pages[item.id]?.isDisplayCovered != true
         else { return }
         refreshWiFiJudgement()
@@ -23233,20 +23864,47 @@ final class BrowserSession: ObservableObject {
         let isOnline = self.isOnline
         let onChecked = checkedHandlers[item.id]
         Task { @MainActor [weak self] in
-            guard SiteCheckMarkStore.claim(item.id)
+            guard let markToken =
+                SiteCheckMarkStore.claimToken(item.id)
             else { return }
-            defer { SiteCheckMarkStore.release(item.id) }
+            defer {
+                SiteCheckMarkStore.release(
+                    item.id, token: markToken)
+            }
             let outcome = await NovelStore.shared
                 .checkForUpdate(
                     item, entrance: .display(
                         timing: timing, isWiFi: isWiFi,
-                        isOnline: isOnline))
+                        isOnline: isOnline),
+                    onSiteAccessFinished: {
+                        SiteCheckMarkStore.release(
+                            item.id, token: markToken)
+                    })
             guard self != nil else { return }
             switch outcome.kind {
             case .fresh:
                 onChecked?(item.id, Date(), .fresh)
             case .cache:
                 onChecked?(item.id, Date(), .cache)
+            case .queued:
+                // Site access is over; the final
+                // result is observed without
+                // holding the site mark. The queue
+                // completion stamps the
+                // last-checked date itself.
+                guard let jobID = outcome.queuedJobID
+                else { break }
+                let result = await NovelExtractionQueue
+                    .shared.waitUnlessCancelled(
+                        jobID: jobID)
+                switch result?.updateOutcome?.kind {
+                case .fresh:
+                    onChecked?(item.id, Date(), .fresh)
+                case .cache:
+                    onChecked?(item.id, Date(), .cache)
+                default:
+                    break
+                }
             case .failed, .skipped:
                 break
             }
@@ -23410,6 +24068,16 @@ final class BrowserSession: ObservableObject {
 
     func page(for item: LinkItem, timing: CheckTiming, globalPageZoom: Double = 1, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void) -> WebPage {
         checkedHandlers[item.id] = onChecked
+        // The page that was being read when the
+        // registration was saved stays on screen
+        // for that screen, even when the registered
+        // base page is another page (the contents
+        // page was shown, or the base page was
+        // edited in the registration screen).
+        if let page = pages[item.id],
+           page.keepsShownPageAfterRegistration {
+            return page
+        }
         if let page = pages[item.id], page.url == item.url, page.timing == timing {
             let zoom = item.pageZoom ?? globalPageZoom
             if page.webView.pageZoom != zoom {
@@ -23425,6 +24093,97 @@ final class BrowserSession: ObservableObject {
         })
         pages[item.id] = page
         return page
+    }
+
+    /// The page for an unregistered preview, kept
+    /// apart from the opened sites. It always
+    /// fetches the entered URL itself (page
+    /// display, no saved page, no reading
+    /// position), whatever the fetch condition.
+    func previewPage(
+        for item: LinkItem,
+        globalPageZoom: Double = 1,
+        onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void
+    ) -> WebPage {
+        if let page = previewPages[item.id] {
+            return page
+        }
+        if let page = pages[item.id],
+           page.keepsShownPageAfterRegistration {
+            return page
+        }
+        let page = WebPage(
+            item: item, timing: .always,
+            isWiFi: isWiFi,
+            globalPageZoom: globalPageZoom,
+            initialURL: item.url,
+            allowArchive: false,
+            isUnregisteredPreview: true,
+            novelGateHost:
+                NovelStore.shared.isNovel(item)
+                ? item.url?.host : nil,
+            onChecked: { [weak self] id, date, kind in
+                onChecked(id, date, kind)
+                self?.finishChecking(id)
+            },
+            onCheckEnded: { [weak self] id in
+                self?.finishChecking(id)
+            })
+        previewPages[item.id] = page
+        return page
+    }
+
+    /// The preview was closed without registering:
+    /// its page is dropped and nothing was saved.
+    func discardPreview(_ id: UUID) {
+        previewPages[id]?.webView.stopLoading()
+        previewPages[id] = nil
+    }
+
+    /// The registration was saved from the preview
+    /// screen: the page being read becomes the
+    /// registered site's opened page, in place.
+    func adoptPreviewPage(
+        _ item: LinkItem,
+        shownBelongsToRegistration: Bool = true,
+        onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void
+    ) {
+        checkedHandlers[item.id] = onChecked
+        if let page = previewPages.removeValue(
+            forKey: item.id) {
+            page.convertToRegistered(
+                item,
+                shownBelongsToRegistration:
+                    shownBelongsToRegistration)
+            pages[item.id] = page
+        }
+        if !openedIDs.contains(item.id) {
+            openedIDs.append(item.id)
+        }
+        currentID = item.id
+        while openedIDs.count > maxOpened {
+            guard let oldest = openedIDs.first(
+                where: { $0 != currentID })
+            else { break }
+            close(oldest)
+        }
+    }
+
+    /// The preview-origin screen closed after
+    /// registering. The shown page stops being
+    /// pinned to that screen; when it is not the
+    /// registered base page, the retained page is
+    /// dropped so opening the site again follows
+    /// its reading position and display settings.
+    func finishPreviewOriginPage(_ item: LinkItem) {
+        guard let page = pages[item.id],
+              page.keepsShownPageAfterRegistration
+        else { return }
+        page.keepsShownPageAfterRegistration = false
+        if page.shownPageDetachedFromRegistration
+            || page.webView.url != item.url {
+            pages[item.id] = nil
+        }
     }
 }
 
@@ -23456,19 +24215,45 @@ enum NovelFailureContent {
 
 @MainActor
 final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
-    let url: URL?
+    private(set) var url: URL?
     let timing: CheckTiming
     @Published var isLoading = true
     @Published var needsAccessPrompt = false
     @Published var loadFailed = false
     @Published var savedPageFallbackMessage: String?
+    /// One line at the bottom of the novel
+    /// screen when text extraction failed,
+    /// cleared after five seconds.
+    @Published private(set) var
+        extractionFailureMessage: String?
+    private var extractionFailureMessageToken =
+        UUID()
     @Published var canGoBack = false
     @Published var canGoForward = false
     let webView: WKWebView
     private let itemID: UUID
-    private let allowArchive: Bool
-    private let onChecked: (UUID, Date, CheckFetchKind) -> Void
-    private let onCheckEnded: (UUID) -> Void
+    private var allowArchive: Bool
+    private var onChecked: (UUID, Date, CheckFetchKind) -> Void
+    private var onCheckEnded: (UUID) -> Void
+    /// Opened from 「リンクで追加」 before
+    /// registration: nothing is saved, extracted,
+    /// queued or checked, and no held saved page
+    /// is shown, until the registration is saved
+    /// and `convertToRegistered` runs.
+    private(set) var isUnregisteredPreview = false
+    /// The page being read when the registration
+    /// was saved stays on screen for that screen,
+    /// in page display, even when the registered
+    /// base page is another page.
+    var keepsShownPageAfterRegistration = false
+    /// Registered from the preview screen while
+    /// the shown page was not part of what was
+    /// registered: it is not saved under the
+    /// registration until it belongs to it,
+    /// judged by the one
+    /// `pageBelongsToRegistration`.
+    private(set) var shownPageDetachedFromRegistration =
+        false
     /// What a failed update check's response says
     /// about the broken-link mark, set by
     /// `BrowserSession.check` for that check only.
@@ -23628,16 +24413,39 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// checking-only pages (gated by BrowserSession instead).
     private let novelGateHost: String?
     private var manualGateToken: String?
+    private var manualGateHost: String?
     private var manualGateBypass = false
+    /// Stage times for the display operation in
+    /// progress (operation, gate wait,
+    /// communication, save, extraction queue,
+    /// extraction, cover), recorded once when it
+    /// completes or fails, with no title or
+    /// address.
+    private var displayStage:
+        NovelDisplayStageDiagnostic?
+    private var coverStartedAt: Date?
+    private var communicationStartedAt: Date?
+    private var displayTimeoutTask:
+        Task<Void, Never>?
     private var manualPauseActive = false
-    private let itemTitle: String
+    private var itemTitle: String
     /// How the page on screen was reached. Only a page
-    /// the user opened themselves is saved as-is (login
-    /// screen included) and re-saved when leaving it; an
-    /// automatic check must not overwrite the previous
-    /// body with a login screen.
+    /// the user opened themselves is re-saved when
+    /// leaving it. A login screen is shown for signing
+    /// in at every entrance, but never saved as the
+    /// page body or allowed to overwrite the held
+    /// saved page / body text.
     private enum PageOrigin { case manual, autoCheck, archive }
     private var pageOrigin: PageOrigin = .manual
+    /// Clear generation captured when the shown page's
+    /// load began. The finish save and the leaving
+    /// re-save carry this same token, so clearing all
+    /// saved pages while the page loads, is read, or
+    /// is being left discards those saves instead of
+    /// resurrecting the page. A new load captures a
+    /// fresh token when it begins.
+    private var shownPageSaveToken =
+        PageArchiveStore.saveToken()
     private var lastFinishedURL: URL?
     /// Status of the last finished main-frame
     /// load, so leaving a page never re-saves an
@@ -23646,10 +24454,13 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     private var lastNavigationType: WKNavigationType = .other
     private var leaveTask: Task<Void, Never>?
 
-    init(item: LinkItem, timing: CheckTiming, isWiFi: Bool, globalPageZoom: Double = 1, initialURL: URL? = nil, allowArchive: Bool = true, deferInitialLoad: Bool = false, novelGateHost: String? = nil, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void, onCheckEnded: @escaping (UUID) -> Void = { _ in }) {
+    init(item: LinkItem, timing: CheckTiming, isWiFi: Bool, globalPageZoom: Double = 1, initialURL: URL? = nil, allowArchive: Bool = true, deferInitialLoad: Bool = false, isUnregisteredPreview: Bool = false, novelGateHost: String? = nil, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void, onCheckEnded: @escaping (UUID) -> Void = { _ in }) {
         itemID = item.id
         itemTitle = item.title
         self.allowArchive = allowArchive
+            && !isUnregisteredPreview
+        self.isUnregisteredPreview =
+            isUnregisteredPreview
         self.novelGateHost = novelGateHost
         allowsSavedPageFallback = !deferInitialLoad
         self.onChecked = onChecked
@@ -23659,14 +24470,20 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         // one update check is the unified check,
         // and a display acquisition stamps the
         // last-checked date itself below.
-        pendingNetworkCheck = novelGateHost == nil
+        pendingNetworkCheck = !isUnregisteredPreview
+            && novelGateHost == nil
             && !deferInitialLoad
             && (timing == .always
                 || (timing == .wifiOnly && isWiFi))
         url = item.url
         self.timing = timing
-        novelTextPriority = NovelStore.shared
-            .openingDisplay(for: item).isText
+        // An unregistered preview is always page
+        // display, whatever the domain / site
+        // opening-display settings say.
+        novelTextPriority = isUnregisteredPreview
+            ? false
+            : NovelStore.shared
+                .openingDisplay(for: item).isText
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .default()
         configuration.allowsInlineMediaPlayback = true
@@ -23680,6 +24497,15 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         super.init()
         webView.navigationDelegate = self
         webView.uiDelegate = self
+        if novelGateHost != nil,
+           let hex = NovelStore.shared.settings
+               .backgroundHex {
+            webView.backgroundColor =
+                UIColor(Color(hex: hex.background))
+            webView.isOpaque = true
+            webView.underPageBackgroundColor =
+                UIColor(Color(hex: hex.background))
+        }
         webView.allowsBackForwardNavigationGestures = true
         webView.pageZoom = item.pageZoom ?? globalPageZoom
         if deferInitialLoad {
@@ -23722,8 +24548,9 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             // saved page first and switching after
             // judgement. Without a record the page
             // shows as before, setting untouched.
-            let openingIsText = NovelStore.shared
-                .openingDisplay(for: item).isText
+            let openingIsText = !isUnregisteredPreview
+                && NovelStore.shared
+                    .openingDisplay(for: item).isText
             var savedNovelText = showsSavedOnOpen
                 ? groupSavedNovelText(expectedURL: loadURL)
                 : nil
@@ -23841,15 +24668,32 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     }
 
     /// Manual online load of a novel page: take a domain slot
-    /// first (priority over prefetch, which also pauses), then
-    /// load. Saved pages never come through here.
+    /// first (priority over update confirmation, prefetch
+    /// and pending-save fetch, which also pause), then
+    /// load. A page under a registered domain takes a
+    /// slot on its own host, sibling and subdomain
+    /// hosts included, under that domain's settings.
+    /// Saved pages never come through here. The
+    /// communication alone carries the screen
+    /// prefetch timeout setting; waiting for the
+    /// slot, saving and extraction have no deadline.
     private func loadManualGated(_ request: URLRequest) {
+        // The operation begins here, before any domain
+        // slot wait: a clear-all during the wait must
+        // discard this load's save too.
+        shownPageSaveToken = PageArchiveStore.saveToken()
         manualLoadGeneration += 1
         let generation = manualLoadGeneration
         let coverGeneration = displayCoverGeneration
-        guard let host = novelGateHost,
-              request.url?.host?.lowercased() == host.lowercased() else {
+        beginDisplayStageIfNeeded()
+        guard let targetHost = request.url?.host,
+              novelGateHost != nil,
+              NovelStore.shared.registeredDomain(
+                  forHost: targetHost) != nil else {
+            communicationStartedAt = Date()
             issueLoad(webView.load(request))
+            scheduleDisplayTimeout(
+                generation: generation)
             return
         }
         isLoading = true
@@ -23858,19 +24702,25 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             NovelPrefetchCoordinator.shared.beginManualOpen()
         }
         let replacementEpoch = beginPendingReplacement()
-        let settings = NovelStore.shared.domainSettings(forHost: host)
+        let settings = NovelStore.shared
+            .domainSettings(forHost: targetHost)
+        let gateWaitStartedAt = Date()
         Task { @MainActor [weak self] in
             let token = await NovelDomainGate.acquire(
-                host: host, settings: settings, priority: .manual)
+                host: targetHost, settings: settings,
+                priority: .manual)
             guard let self else {
                 if let token {
                     NovelDomainGate.release(
-                        host: host, token: token)
+                        host: targetHost, token: token)
                 }
                 return
             }
             self.endPendingReplacement(
                 epoch: replacementEpoch)
+            self.displayStage?.gateWaitSeconds +=
+                Date().timeIntervalSince(
+                    gateWaitStartedAt)
             // Stopped while waiting for the slot:
             // the stop already decided what shows,
             // so this load must not be issued over
@@ -23879,7 +24729,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             else {
                 if let token {
                     NovelDomainGate.release(
-                        host: host, token: token)
+                        host: targetHost, token: token)
                 }
                 return
             }
@@ -23893,6 +24743,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                         == coverGeneration
                 else { return }
                 self.isLoading = false
+                self.finishDisplayStage(
+                    result: "失敗（順番待ち）")
                 if self.isDisplayCovered,
                    self.showFailureContent(
                        pageURL: request.url) {
@@ -23903,9 +24755,96 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 self.loadFailed = true
                 return
             }
+            // A second issued load releases the
+            // earlier lease instead of overwriting
+            // its token and leaking it to expiry.
+            if let oldHost = self.manualGateHost,
+               let oldToken = self.manualGateToken {
+                NovelDomainGate.release(
+                    host: oldHost, token: oldToken)
+            }
+            self.manualGateHost = targetHost
             self.manualGateToken = token
             self.manualGateBypass = true
+            self.communicationStartedAt = Date()
             self.issueLoad(self.webView.load(request))
+            self.scheduleDisplayTimeout(
+                generation: generation)
+        }
+    }
+
+    /// Communication-only limit for a display
+    /// fetch, from the screen prefetch timeout
+    /// setting. It starts when the navigation is
+    /// issued, never while waiting for a domain
+    /// slot, and once the load has finished it
+    /// cannot interrupt saving or extraction.
+    private func scheduleDisplayTimeout(
+        generation: Int
+    ) {
+        displayTimeoutTask?.cancel()
+        guard novelGateHost != nil,
+              allowsSavedPageFallback
+        else { return }
+        let seconds = TimeoutSettingsStore.load()
+            .screen.prefetchSeconds
+        displayStage?.timeoutSeconds = TimeInterval(seconds)
+        displayTimeoutTask = Task { @MainActor
+            [weak self] in
+            try? await Task.sleep(
+                for: .seconds(seconds))
+            guard !Task.isCancelled, let self,
+                  generation
+                      == self.manualLoadGeneration,
+                  self.isLoading,
+                  self.activeNavigation != nil
+            else { return }
+            self.handleDisplayTimeout(
+                generation: generation,
+                seconds: seconds)
+        }
+    }
+
+    private func handleDisplayTimeout(
+        generation: Int, seconds: Int
+    ) {
+        if let communicationStartedAt {
+            displayStage?.communicationSeconds +=
+                Date().timeIntervalSince(
+                    communicationStartedAt)
+            self.communicationStartedAt = nil
+        }
+        // Invalidate the cancellation callback
+        // stopLoading is about to produce: this
+        // terminal handling decides the display.
+        manualLoadGeneration += 1
+        activeNavigation = nil
+        awaitingNavigationStart = false
+        webView.stopLoading()
+        endManualGate()
+        endNetworkActivity()
+        registerPendingAfterFailure(
+            code: NSURLErrorTimedOut)
+        suppressNextArchiveSave = false
+        isLoading = false
+        finishDisplayStage(
+            result: "失敗（通信制限）")
+        if showSavedPageAfterNetworkFailure(
+            errorCode: NSURLErrorTimedOut)
+            || showFailureContent(
+                pageURL: lastNetworkURL
+                    ?? webView.url) {
+            if pendingNetworkCheck {
+                pendingNetworkCheck = false
+                onCheckEnded(itemID)
+            }
+            return
+        }
+        endDisplayCover()
+        loadFailed = true
+        if pendingNetworkCheck {
+            pendingNetworkCheck = false
+            onCheckEnded(itemID)
         }
     }
 
@@ -23945,20 +24884,28 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     func loadDisplayRequest(_ request: URLRequest) {
         showingNovelText = false
         showingFailureContent = false
+        loadedFromArchive = false
+        offlineArchiveMode = false
+        pageOrigin = .manual
+        lastNavigationType = .linkActivated
         lastNetworkURL = request.url
         if let requestURL = request.url {
             installStorageBridge(for: requestURL)
         }
         beginDisplayCover()
-        issueLoad(webView.load(request))
+        loadManualGated(request)
     }
 
     private func endManualGate() {
         manualGateBypass = false
-        if let host = novelGateHost, let token = manualGateToken {
+        displayTimeoutTask?.cancel()
+        displayTimeoutTask = nil
+        if let host = manualGateHost ?? novelGateHost,
+           let token = manualGateToken {
             NovelDomainGate.release(host: host, token: token)
         }
         manualGateToken = nil
+        manualGateHost = nil
         if manualPauseActive {
             manualPauseActive = false
             NovelPrefetchCoordinator.shared.endManualOpen()
@@ -23999,6 +24946,10 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         // the hidden view.
         webView.isHidden = true
         isDisplayCovered = true
+        beginDisplayStageIfNeeded()
+        if coverStartedAt == nil {
+            coverStartedAt = Date()
+        }
     }
 
     /// The one place the gate lifts. A caller
@@ -24014,6 +24965,11 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         displayExtractionPending = false
         isDisplayCovered = false
         webView.isHidden = false
+        if let coverStartedAt {
+            displayStage?.coverSeconds +=
+                Date().timeIntervalSince(coverStartedAt)
+            self.coverStartedAt = nil
+        }
     }
 
     /// A display load replacing whatever the
@@ -24052,7 +25008,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         // outside every registered domain (an
         // external page, the contents page) is not
         // extracted and shows as the page it is.
-        guard novelTextPriority,
+        guard allowArchive, novelTextPriority,
               novelGateHost != nil,
               NovelStore.shared.registeredDomain(
                   forHost: pageURL.host) != nil,
@@ -24065,9 +25021,11 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         let generation = displayLoadGeneration
         let coverGeneration = displayCoverGeneration
         Task { @MainActor [weak self] in
-            let extracted = await NovelBodyExtractionService
-                .reextractSavedPage(
+            let result = await NovelExtractionQueue
+                .shared.extractForDisplay(
                     item: item, pageURL: pageURL)
+            let extracted =
+                result.outcome == .extracted
             guard let self,
                   self.displayExtractionPending,
                   self.displayLoadGeneration
@@ -24084,9 +25042,19 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             // exception is a login screen, which
             // must show for signing in instead of
             // being covered by older text.
+            self.displayStage?
+                .extractionQueueWaitSeconds +=
+                result.queueWaitSeconds
+            self.displayStage?.extractionSeconds +=
+                result.extractionSeconds
+            if result.outcome == .failed {
+                self.showExtractionFailureMessage()
+            }
             var text = self.groupSavedNovelText(
                 expectedURL: pageURL)
-            if !extracted, text != nil,
+            if result.outcome == .login {
+                text = nil
+            } else if !extracted, text != nil,
                let html = PageArchiveStore.savedHTML(
                    itemID: self.itemID,
                    registeredURL: self.url,
@@ -24101,12 +25069,17 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 // over and lifts it when it
                 // finishes; lifting here would
                 // flash the page underneath.
+                self.finishDisplayStage(
+                    result: "表示完了")
                 self.showNovelText(
                     text.record, pageURL: text.pageURL,
                     showImages: NovelStore.shared
                         .openingTextShowsImages(
                             for: item))
             } else {
+                self.finishDisplayStage(
+                    result: result.outcome == .failed
+                        ? "失敗（抽出）" : "表示完了")
                 self.endDisplayCover(
                     generation: coverGeneration)
             }
@@ -24196,10 +25169,14 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         addNovelStyleUserScript(to: controller)
     }
 
-    /// Pulls the current page's localStorage into the app's copy
+    /// Pulls the current page's records into the app's copy
     /// before switching loads, so writes inside the capture
-    /// debounce window are not lost. Runs the completion either
-    /// way; a page without the bridge simply has nothing to pull.
+    /// debounce window are not lost. The flush waits for a
+    /// fresh IndexedDB dump, so a write made just before
+    /// leaving is collected too; the synchronous snapshot
+    /// is only the fallback when the flush cannot run.
+    /// Runs the completion either way; a page without the
+    /// bridge simply has nothing to pull.
     func captureStorageNow(onlyIfChanged: Bool = false) {
         captureCurrentStorage(onlyIfChanged: onlyIfChanged) {}
     }
@@ -24209,9 +25186,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         completion: @escaping () -> Void
     ) {
         guard allowArchive else { completion(); return }
-        webView.evaluateJavaScript(
-            "window.__savedPageStorageSnapshot ? window.__savedPageStorageSnapshot(\(onlyIfChanged)) : null"
-        ) { [weak self] result, _ in
+        func finish(_ result: Any?) {
             if let result {
                 // Part of the records could not be held
                 // (too large); say so instead of letting
@@ -24220,14 +25195,52 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 // the page captures again and tells.
                 let captureResult =
                     SavedPageStorageBridge.handleCapture(result)
+                SavedPageStorageBridge.acknowledge(
+                    captureResult, in: webView)
                 if !onlyIfChanged,
                    let captureResult,
                    !captureResult.rejectedKinds.isEmpty {
-                    self?.showTransientMessage(
+                    showTransientMessage(
                         "記録が大きすぎて預かれませんでした")
                 }
             }
             completion()
+        }
+        func snapshotFallback() {
+            webView.evaluateJavaScript(
+                SavedPageStorageBridge.snapshotScript
+            ) { result, _ in
+                finish(result)
+            }
+        }
+        func flush() {
+            webView.callAsyncJavaScript(
+                SavedPageStorageBridge.flushScript,
+                arguments: nil, in: nil, in: .page
+            ) { outcome in
+                switch outcome {
+                case .success(let result):
+                    finish(result)
+                case .failure:
+                    snapshotFallback()
+                }
+            }
+        }
+        if onlyIfChanged {
+            // The preview snapshot only asks whether
+            // anything changed; it does not mark parts
+            // as posted, so the flush still carries them.
+            webView.evaluateJavaScript(
+                "window.__savedPageStorageSnapshot ? window.__savedPageStorageSnapshot(true) : null"
+            ) { result, _ in
+                if result == nil {
+                    completion()
+                } else {
+                    flush()
+                }
+            }
+        } else {
+            flush()
         }
     }
 
@@ -24261,6 +25274,45 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         }
     }
 
+    func showExtractionFailureMessage() {
+        extractionFailureMessage =
+            "テキスト抽出に失敗しました"
+        let token = UUID()
+        extractionFailureMessageToken = token
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard let self,
+                  self.extractionFailureMessageToken
+                      == token
+            else { return }
+            self.extractionFailureMessage = nil
+        }
+    }
+
+    private func beginDisplayStageIfNeeded() {
+        guard novelGateHost != nil,
+              displayStage == nil
+        else { return }
+        displayStage = NovelDisplayStageDiagnostic(
+            operationStartedAt: Date())
+        if isDisplayCovered, coverStartedAt == nil {
+            coverStartedAt = Date()
+        }
+    }
+
+    private func finishDisplayStage(
+        result: String
+    ) {
+        guard var stage = displayStage else { return }
+        if let coverStartedAt {
+            stage.coverSeconds +=
+                Date().timeIntervalSince(coverStartedAt)
+            self.coverStartedAt = nil
+        }
+        displayStage = nil
+        stage.record(result: result)
+    }
+
     private func clearSavedPageMessage() {
         savedPageFallbackMessageToken = UUID()
         savedPageMessageIsPersistent = false
@@ -24268,6 +25320,10 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     }
 
     private func savedPageOwnerID(for pageURL: URL) -> UUID? {
+        // An unregistered preview never shows a held
+        // saved page, even one a same-URL
+        // registration holds.
+        guard allowArchive else { return nil }
         // Saved pages are shared between same-URL
         // registrations, so the store answers for the
         // whole group when the registered URL is given.
@@ -24279,7 +25335,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     private func groupSavedPage(
         expectedURL: URL
     ) -> (data: Data, pageURL: URL)? {
-        PageArchiveStore.load(
+        guard allowArchive else { return nil }
+        return PageArchiveStore.load(
             itemID: itemID, registeredURL: url,
             expectedURL: expectedURL)
     }
@@ -24287,7 +25344,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     private func groupSavedNovelText(
         expectedURL: URL
     ) -> (record: NovelExtractedPage, pageURL: URL)? {
-        PageArchiveStore.loadNovelText(
+        guard allowArchive else { return nil }
+        return PageArchiveStore.loadNovelText(
             itemID: itemID, registeredURL: url,
             pageURL: expectedURL).map {
                 ($0, expectedURL)
@@ -24395,6 +25453,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
               !offlineArchiveMode, !loadedFromArchive,
               let pageURL = webView.url,
               pageURL.scheme == "http" || pageURL.scheme == "https",
+              shownPageMayBeSaved(pageURL: pageURL),
               let finished = lastFinishedURL,
               PageArchiveStore.normalizedPageKey(finished)
                 == PageArchiveStore.normalizedPageKey(pageURL)
@@ -24408,17 +25467,23 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             guard let data = await createArchiveData(),
                   !data.isEmpty, webView.url == pageURL
             else { continue }
-            let extraction = await NovelBodyExtractionService
-                .prepare(
+            // Page data first, extraction in its
+            // queue: leaving never waits for
+            // extraction. A login screen reached by
+            // hand is shown for signing in but is
+            // not saved here either, so it cannot
+            // overwrite the held saved page or body
+            // text; the same token the load began
+            // with keeps a clear-all from being
+            // undone by this re-save.
+            let result = await PageSaver
+                .saveArchiveData(
                     itemID: itemID, registeredURL: url,
-                    pageURL: pageURL, archiveData: data)
-            if PageArchiveStore.save(
-                itemID: itemID, registeredURL: url,
-                pageURL: pageURL, data: data,
-                novelExtraction: extraction.record,
-                novelLinkRecord: extraction.linkRecord,
-                discardPageData: extraction.discardPageData,
-                origin: .leave) {
+                    pageURL: pageURL, data: data,
+                    statusCode: lastFinishedStatusCode,
+                    token: shownPageSaveToken,
+                    origin: .leave)
+            if result.saved {
                 SavedPagePendingStore.remove(
                     siteID: itemID, url: pageURL)
                 return
@@ -24624,10 +25689,47 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 || navigationAction.navigationType == .formResubmitted {
                 self.pageOrigin = .manual
             }
-            if !self.manualGateBypass,
-               let host = self.novelGateHost,
-               targetURL.host?.lowercased() == host.lowercased(),
-               navigationAction.navigationType != .backForward {
+            // A user move (link, back / forward,
+            // form) always takes its own domain
+            // slot with manual priority, even
+            // while another load is in flight;
+            // only the issued load's own
+            // redirects and script navigations
+            // (.other) ride its slot. A page
+            // under a registered domain gates on
+            // its own host.
+            let userNavigation =
+                navigationAction.navigationType
+                    == .linkActivated
+                || navigationAction.navigationType
+                    == .backForward
+                || navigationAction.navigationType
+                    == .formSubmitted
+                || navigationAction.navigationType
+                    == .formResubmitted
+            // A navigation that begins now captures
+            // the clear generation now. Redirects and
+            // script moves belonging to a load already
+            // in flight keep that load's token, so a
+            // clear-all during the load is not undone
+            // by its own redirect. The gated path
+            // captures again in `loadManualGated`,
+            // at the same operation start.
+            if userNavigation
+                || navigationAction.navigationType
+                    == .reload
+                || (navigationAction.navigationType
+                        == .other
+                    && !self.isLoading
+                    && self.activeNavigation == nil) {
+                self.shownPageSaveToken =
+                    PageArchiveStore.saveToken()
+            }
+            if self.novelGateHost != nil,
+               NovelStore.shared.registeredDomain(
+                   forHost: targetURL.host) != nil,
+               userNavigation
+                   || !self.manualGateBypass {
                 decisionHandler(.cancel)
                 self.loadManualGated(request)
                 return
@@ -24690,6 +25792,12 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         awaitingNavigationStart = false
         let coverGeneration = displayCoverGeneration
         let loadGeneration = displayLoadGeneration
+        if let communicationStartedAt {
+            displayStage?.communicationSeconds +=
+                Date().timeIntervalSince(
+                    communicationStartedAt)
+            self.communicationStartedAt = nil
+        }
         endManualGate()
         endNetworkActivity()
         isLoading = false
@@ -24808,10 +25916,14 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                         }
                     }
                 } else {
+                    let saveStartedAt = Date()
                     outcome = await saveArchiveIfNeeded(
                         pageURL: targetURL,
                         statusCode: statusCode,
                         origin: origin)
+                    self.displayStage?.saveSeconds +=
+                        Date().timeIntervalSince(
+                            saveStartedAt)
                 }
             }
             // Processing includes the save and the
@@ -24862,9 +25974,39 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                     // the exception, as in the
                     // saved-page extraction: it
                     // shows for signing in.
+                    // The fetched episode's
+                    // extraction decides the
+                    // display, at the front of
+                    // its queue; the gate stays
+                    // up so the page itself never
+                    // flashes while it runs.
+                    // Page display never waits
+                    // here: extraction continues
+                    // behind the shown page.
+                    let extractionResult =
+                        await NovelExtractionQueue
+                            .shared.extractForDisplay(
+                                item: item,
+                                pageURL: targetURL)
+                    self.displayStage?
+                        .extractionQueueWaitSeconds +=
+                        extractionResult
+                            .queueWaitSeconds
+                    self.displayStage?
+                        .extractionSeconds +=
+                        extractionResult
+                            .extractionSeconds
+                    if extractionResult.outcome
+                        == .failed {
+                        self
+                            .showExtractionFailureMessage()
+                    }
                     var text = self.groupSavedNovelText(
                         expectedURL: targetURL)
-                    if outcome == .saveFailed,
+                    if extractionResult.outcome
+                        == .login {
+                        text = nil
+                    } else if outcome == .saveFailed,
                        text != nil,
                        let html = await self.currentHTML(),
                        LoginPageDetector.assess(
@@ -24876,6 +26018,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                         // The text load takes the
                         // gate over and lifts it
                         // when it finishes.
+                        self.finishDisplayStage(
+                            result: "表示完了")
                         self.showNovelText(
                             text.record,
                             pageURL: text.pageURL,
@@ -24885,6 +26029,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                     } else if outcome == .saveFailed,
                               self.beginDisplayExtraction(
                                   pageURL: targetURL) {
+                        // beginDisplayExtraction
+                        // finishes the stage.
                         // No text is held, but a
                         // held saved page may still
                         // extract: that extraction
@@ -24892,18 +26038,27 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                         // decides under the gate it
                         // just took over.
                     } else {
+                        self.finishDisplayStage(
+                            result: "表示完了")
                         self.endDisplayCover(
                             generation: coverGeneration)
                     }
                 } else {
+                    self.finishDisplayStage(
+                        result: errorDisplayHandled
+                            ? "失敗（取得）"
+                            : "表示完了")
                     self.endDisplayCover(
                         generation: coverGeneration)
                 }
             } else if !self.displayExtractionPending {
+                self.finishDisplayStage(
+                    result: "表示完了")
                 self.endDisplayCover(
                     generation: coverGeneration)
             }
             if !wasArchive, outcome == .kept,
+               !self.isUnregisteredPreview,
                self.novelGateHost != nil {
                 // The display acquisition fetched,
                 // saved and extracted this page:
@@ -24945,6 +26100,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                                 statusCode: statusCode)
                     case .saveFailed:
                         broken = false
+                    case .notPartOfRegistration:
+                        broken = nil
                     }
                     checkLinkBrokenHandler?(
                         itemID, broken)
@@ -24961,13 +26118,43 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         case loginPage
         case errorStatus(Int)
         case saveFailed
+        /// The shown page is not part of the
+        /// registration it was registered from
+        /// the preview screen with: nothing was
+        /// saved, and the response says nothing
+        /// about the registered page.
+        case notPartOfRegistration
+    }
+
+    /// Whether the shown page may be saved
+    /// under the registration now. A page
+    /// detached at registration time starts
+    /// saving as soon as it belongs to the
+    /// registration; the detachment then ends.
+    private func shownPageMayBeSaved(
+        pageURL: URL
+    ) -> Bool {
+        guard shownPageDetachedFromRegistration
+        else { return true }
+        guard let item = NovelStore.shared
+            .registration(for: itemID),
+              NovelStore.shared
+                  .pageBelongsToRegistration(
+                      pageURL, for: item)
+        else { return false }
+        shownPageDetachedFromRegistration = false
+        return true
     }
 
     /// Saves the shown page and reports how keeping
-    /// it ended. An automatic check that fetched a
-    /// login screen keeps the previous body
-    /// instead; a page the user opened themselves
-    /// is saved as before, login screen included.
+    /// it ended. A login screen keeps the previous
+    /// body at every entrance — automatic check and
+    /// a page opened by hand alike — while staying
+    /// on screen for signing in. The judgement is
+    /// `PageSaver.saveArchiveData`'s; this pre-check
+    /// only tells the outcome apart for the check
+    /// result, because `PageSaver.save` reports a
+    /// plain success / failure.
     private func saveArchiveIfNeeded(
         pageURL: URL?, statusCode: Int?, origin: PageOrigin
     ) async -> CheckSaveOutcome {
@@ -24975,18 +26162,24 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         guard let pageURL,
               pageURL.scheme == "http" || pageURL.scheme == "https"
         else { return .saveFailed }
+        guard shownPageMayBeSaved(pageURL: pageURL)
+        else { return .notPartOfRegistration }
         if let statusCode,
            UpdateLinkBrokenJudgement
                .isErrorStatus(statusCode) {
             return .errorStatus(statusCode)
         }
-        if origin == .autoCheck {
+        do {
             let html = await currentHTML()
             let assessment = LoginPageDetector.assess(
                 url: pageURL, html: html)
             LoginPageDetector.recordDiagnostic(
                 url: pageURL, assessment: assessment,
-                entrance: PageArchiveStore.SaveOrigin.autoUpdate.rawValue)
+                entrance: (origin == .autoCheck
+                    ? PageArchiveStore.SaveOrigin
+                        .autoUpdate
+                    : PageArchiveStore.SaveOrigin
+                        .manual).rawValue)
             if assessment.isLikelyLoginPage {
                 return .loginPage
             }
@@ -24999,7 +26192,9 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         let saverSucceeded = await PageSaver.save(
             webView: webView, itemID: itemID,
             registeredURL: url, pageURL: pageURL,
-            statusCode: statusCode, origin: saveOrigin)
+            statusCode: statusCode,
+            token: shownPageSaveToken,
+            origin: saveOrigin)
         guard saverSucceeded else { return .saveFailed }
         let saved = SavedPageSaveVerifier.didSave(
             itemID: itemID, registeredURL: url,
@@ -25012,7 +26207,60 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         return .saveFailed
     }
 
-    private func currentHTML() async -> String? {
+    /// The registration was saved from this
+    /// preview screen: from here the page is the
+    /// registered site's page. It stays in page
+    /// display for this screen; the opening-display
+    /// settings apply from the next opening.
+    func convertToRegistered(
+        _ item: LinkItem,
+        shownBelongsToRegistration: Bool = true
+    ) {
+        isUnregisteredPreview = false
+        shownPageDetachedFromRegistration =
+            !shownBelongsToRegistration
+        keepsShownPageAfterRegistration = true
+        allowArchive = true
+        url = item.url
+        itemTitle = item.title
+        novelTextPriority = false
+        pendingNetworkCheck = false
+        if let pageURL = webView.url,
+           pageURL.scheme == "http"
+               || pageURL.scheme == "https" {
+            installStorageBridge(for: pageURL)
+        }
+    }
+
+    /// Saves the page being read once the
+    /// registration exists, through the same save
+    /// as a finished load. A page still loading is
+    /// saved by its own finish handling instead,
+    /// now that the preview has ended.
+    func saveShownPageAfterRegistration() async {
+        guard !isUnregisteredPreview, !isLoading,
+              !showingNovelText,
+              !showingFailureContent,
+              let pageURL = webView.url,
+              pageURL.scheme == "http"
+                  || pageURL.scheme == "https"
+        else { return }
+        let outcome = await saveArchiveIfNeeded(
+            pageURL: pageURL,
+            statusCode: lastFinishedStatusCode,
+            origin: .manual)
+        if outcome == .kept, novelGateHost != nil {
+            NovelStore.shared.noteDisplayAcquisition(
+                itemID: itemID)
+            onChecked(itemID, Date(), .fresh)
+        }
+    }
+
+    /// The shown page's HTML, for judging the
+    /// first episode from a contents page that is
+    /// already on screen without fetching or
+    /// saving it again.
+    func currentHTML() async -> String? {
         await withCheckedContinuation { continuation in
             webView.evaluateJavaScript(
                 "document.documentElement ? document.documentElement.outerHTML : null"
@@ -25446,7 +26694,12 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         archiveFallbackAttempted = false
         allowNextLocalArchiveNavigation = false
         mainFrameStatusCode = nil
-        pendingNetworkCheck = novelGateHost == nil
+        // An unregistered preview never runs the
+        // update check, reload included: no
+        // validator record is kept under the
+        // preview's identity.
+        pendingNetworkCheck = !isUnregisteredPreview
+            && novelGateHost == nil
         captureCurrentStorage { [weak self] in
             guard let self,
                   self.displayLoadGeneration
@@ -25524,6 +26777,9 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             || isDisplayCovered
             || pendingNetworkCheck
             || activeNavigation != nil
+        if wasProcessing {
+            finishDisplayStage(result: "失敗（中断）")
+        }
         activeNavigation = nil
         awaitingNavigationStart = false
         endManualGate()
@@ -25633,8 +26889,15 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         }
         activeNavigation = nil
         awaitingNavigationStart = false
+        if let communicationStartedAt {
+            displayStage?.communicationSeconds +=
+                Date().timeIntervalSince(
+                    communicationStartedAt)
+            self.communicationStartedAt = nil
+        }
         endManualGate()
         endNetworkActivity()
+        finishDisplayStage(result: "失敗（通信）")
         PageDiagnostic.record(
             (provisional ? "読み込み失敗" : "表示失敗")
                 + " error=" + nsError.domain + " "
@@ -25942,6 +27205,18 @@ struct BrowserView: View {
     var confirmAllSitesUpdate: (Bool) -> Void = {
         _ in
     }
+    /// Set when this screen was opened from
+    /// 「リンクで追加」 before registration. The
+    /// same screen becomes the registered site's
+    /// screen when the registration is saved.
+    var unregisteredPreview: UnregisteredPagePreview? = nil
+    @State private var registeredAfterPreviewItem:
+        LinkItem?
+    /// One line at the bottom of this screen
+    /// (登録済みです / 登録しました), shown for
+    /// five seconds without stopping operation.
+    @State private var bottomMessage: String?
+    @State private var bottomMessageToken = UUID()
     @State private var editingItem: LinkItem?
     @State private var showingReloadAccessPrompt = false
     @State private var showingSiteUpdateAccessPrompt =
@@ -25954,8 +27229,177 @@ struct BrowserView: View {
     @State private var registeringPage:
         RegisteringPage?
 
+    private var isUnregisteredPreview: Bool {
+        unregisteredPreview != nil
+            && registeredAfterPreviewItem == nil
+    }
+
     private var currentItem: LinkItem {
-        items.first(where: { $0.id == session.currentID }) ?? item
+        if let registeredAfterPreviewItem {
+            return items.first(
+                where: {
+                    $0.id == registeredAfterPreviewItem.id
+                }) ?? registeredAfterPreviewItem
+        }
+        if let unregisteredPreview {
+            return unregisteredPreview.item
+        }
+        return items.first(
+            where: { $0.id == session.currentID }) ?? item
+    }
+
+    /// Fetch condition on this screen: an
+    /// unregistered preview always fetches the
+    /// page the user asked to open.
+    private func timing(
+        for item: LinkItem
+    ) -> CheckTiming {
+        isUnregisteredPreview
+            ? .always : effectiveTiming(item)
+    }
+
+    private func shownPage() -> WebPage {
+        if unregisteredPreview != nil {
+            return session.previewPage(
+                for: currentItem,
+                globalPageZoom: globalPageZoom,
+                onChecked: onChecked)
+        }
+        return session.page(
+            for: currentItem,
+            timing: timing(for: currentItem),
+            globalPageZoom: globalPageZoom,
+            onChecked: onChecked)
+    }
+
+    private func showBottomMessage(_ text: String) {
+        bottomMessage = text
+        let token = UUID()
+        bottomMessageToken = token
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(5))
+            if bottomMessageToken == token {
+                bottomMessage = nil
+            }
+        }
+    }
+
+    /// The title popup chose how the shown page
+    /// is registered. A contents page's first
+    /// episode is judged from the HTML already on
+    /// screen, so cancelling the registration
+    /// leaves no saved page behind; when none is
+    /// found the contents page itself goes into
+    /// the base-page field as well, and saving
+    /// that way resolves it at update time.
+    private func beginRegistration(
+        _ registering: RegisteringPage
+    ) {
+        guard registering.kind == .contents else {
+            registeringPage = registering
+            return
+        }
+        let page = shownPage()
+        let previewItem = currentItem
+        Task { @MainActor in
+            let html = await page.currentHTML()
+            var firstEpisode: URL?
+            if let html {
+                var parseItem = previewItem
+                parseItem.setContentsURLStrings(
+                    [registering.url.absoluteString])
+                firstEpisode = NovelStore.shared
+                    .firstEpisodeFromDisplayedContents(
+                        item: parseItem,
+                        contentsURL: registering.url,
+                        pageURL: registering.url,
+                        html: html)
+            }
+            var resolved = registering
+            resolved.initialBaseURL =
+                firstEpisode ?? registering.url
+            resolved.initialBaseEpisode =
+                firstEpisode == nil ? nil : 1
+            registeringPage = resolved
+        }
+    }
+
+    /// The registration from the preview screen
+    /// was saved: stay on this screen as the
+    /// registered site, in page display, and only
+    /// now start saving the page and recording
+    /// the reading position.
+    private func handleRegistrationSave(
+        _ saved: LinkItem,
+        registering: RegisteringPage
+    ) {
+        onUpdateItem(saved)
+        guard unregisteredPreview != nil else {
+            return
+        }
+        registeredAfterPreviewItem = saved
+        // The controller handlers captured the
+        // unregistered state when this screen
+        // appeared; from here they run registered.
+        installNovelControllerHandlers(
+            isPreview: false)
+        // When the base page was changed in the
+        // registration screen to another page,
+        // the page being read may not be part of
+        // what was registered: until it belongs
+        // to the registration — its base page, a
+        // contents page, or a page the recorded
+        // chain reaches — it is neither saved
+        // under it nor recorded as its reading
+        // position, relations or episode number.
+        // The one belonging judgement, shared by
+        // the page save and the novel controller.
+        // The update check below fetches the
+        // registered page.
+        let shownBelongsToRegistration =
+            novelStore.pageBelongsToRegistration(
+                registering.url, for: saved)
+        let contentsUnchanged =
+            registering.kind != .contents
+            || saved.contentsURLs.contains {
+                PageArchiveStore.normalizedURLKey($0)
+                    == PageArchiveStore
+                        .normalizedURLKey(
+                            registering.url)
+            }
+        session.adoptPreviewPage(
+            saved,
+            shownBelongsToRegistration:
+                shownBelongsToRegistration,
+            onChecked: onChecked)
+        let page = shownPage()
+        if novelStore.isNovel(saved) {
+            novelController.didRegister(
+                item: saved, page: page,
+                shownIsContents:
+                    registering.kind == .contents
+                    && contentsUnchanged,
+                shownBelongsToRegistration:
+                    shownBelongsToRegistration)
+        } else {
+            novelController.stop(save: false)
+        }
+        showBottomMessage("登録しました")
+        Task { @MainActor in
+            if shownBelongsToRegistration {
+                await page
+                    .saveShownPageAfterRegistration()
+            }
+            if novelStore.isNovel(saved) {
+                if shownBelongsToRegistration {
+                    novelController
+                        .recordShownPageAfterRegistration()
+                }
+                session.requestDisplayUpdateCheck(
+                    saved,
+                    timing: effectiveTiming(saved))
+            }
+        }
     }
 
     /// Wi-Fi-only setting on mobile data: the
@@ -25967,34 +27411,53 @@ struct BrowserView: View {
     /// as a matter of course.
     private func needsNetworkConfirmation() -> Bool {
         session.refreshWiFiJudgement()
-        return effectiveTiming(currentItem) == .wifiOnly
+        return timing(for: currentItem) == .wifiOnly
             && !session.isWiFi
     }
 
-    private func startNovelControllerIfNeeded() {
-        // One effective-timing / Wi-Fi judgement
-        // for the reload button and unsaved-episode
-        // moves.
+    /// The novel controller's entrances back into
+    /// this screen. An unregistered preview always
+    /// fetches unsaved episodes and never runs the
+    /// unified update check; saving the
+    /// registration reinstalls these as registered.
+    private func installNovelControllerHandlers(
+        isPreview: Bool
+    ) {
         let session = session
         let effectiveTiming = effectiveTiming
         novelController.unsavedMoveContext = {
             item in
             session.refreshWiFiJudgement()
             return NovelUnsavedMoveContext(
-                timing: effectiveTiming(item),
+                timing: isPreview
+                    ? .always : effectiveTiming(item),
                 isOnline: session.isOnline,
                 isWiFi: session.isWiFi)
         }
         novelController.displayCheckRequest = {
             item in
+            guard !isPreview else { return }
             session.requestDisplayUpdateCheck(
                 item, timing: effectiveTiming(item))
         }
+    }
+
+    private func startNovelControllerIfNeeded() {
+        // One effective-timing / Wi-Fi judgement
+        // for the reload button and unsaved-episode
+        // moves.
+        let isPreview = isUnregisteredPreview
+        installNovelControllerHandlers(
+            isPreview: isPreview)
         if novelStore.isNovel(currentItem) {
-            let page = session.page(for: currentItem, timing: effectiveTiming(currentItem), globalPageZoom: globalPageZoom, onChecked: onChecked)
-            novelController.start(item: currentItem, page: page)
+            novelController.start(
+                item: currentItem, page: shownPage(),
+                isUnregisteredPreview: isPreview,
+                forcePageDisplay:
+                    unregisteredPreview != nil)
         } else {
-            novelController.stop()
+            novelController.stop(
+                save: !isUnregisteredPreview)
         }
     }
 
@@ -26057,7 +27520,7 @@ struct BrowserView: View {
     }
 
     var body: some View {
-        let page = session.page(for: currentItem, timing: effectiveTiming(currentItem), globalPageZoom: globalPageZoom, onChecked: onChecked)
+        let page = shownPage()
         let isNovel = novelStore.isNovel(currentItem)
         NavigationStack {
             VStack(spacing: 0) {
@@ -26083,26 +27546,24 @@ struct BrowserView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .overlay(alignment: .bottom) {
                     // One line at the bottom of the
-                    // novel screen, above the novel
-                    // bar, in the same capsule as the
-                    // list's update result. Only the
-                    // novel screen carries it; a plain
-                    // site screen is unchanged.
-                    if isNovel, let updateResultText {
-                        Text(updateResultText)
-                            .font(
-                                .caption
-                                    .weight(.semibold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 9)
-                            .background(
-                                .regularMaterial,
-                                in: Capsule())
-                            .shadow(radius: 6)
-                            .padding(.horizontal, 12)
-                            .padding(.bottom, 8)
+                    // screen, above the novel bar:
+                    // this screen's own notice
+                    // (登録済みです / 登録しました)
+                    // first, otherwise the novel
+                    // screen's update result, in the
+                    // same capsule as the list's.
+                    if let extractionFailureMessage =
+                        page.extractionFailureMessage {
+                        BottomOneLineMessage(
+                            text: extractionFailureMessage)
+                    } else if let bottomMessage {
+                        BottomOneLineMessage(
+                            text: bottomMessage)
+                    } else if isNovel,
+                              !isUnregisteredPreview,
+                              let updateResultText {
+                        BottomOneLineMessage(
+                            text: updateResultText)
                     }
                 }
                 if isNovel && novelStore.settings.barPosition != "top" {
@@ -26112,10 +27573,18 @@ struct BrowserView: View {
             }
             .onAppear {
                 startNovelControllerIfNeeded()
-                if novelStore.isNovel(currentItem) {
+                if isUnregisteredPreview,
+                   let registeredName =
+                       unregisteredPreview?
+                           .registeredName {
+                    showBottomMessage(
+                        "『\(registeredName)』として登録済みです")
+                }
+                if !isUnregisteredPreview,
+                   novelStore.isNovel(currentItem) {
                     session.requestDisplayUpdateCheck(
                         currentItem,
-                        timing: effectiveTiming(currentItem))
+                        timing: timing(for: currentItem))
                 }
             }
             .onChange(of: currentItem.id) { _, _ in
@@ -26132,7 +27601,8 @@ struct BrowserView: View {
             .onChange(of: scenePhase) { _, phase in
                 if phase != .active {
                     novelController.handleInterruption()
-                } else if novelStore.isNovel(currentItem) {
+                } else if !isUnregisteredPreview,
+                          novelStore.isNovel(currentItem) {
                     // Coming back to the app is a
                     // display entrance like any
                     // other: the one unified check,
@@ -26140,15 +27610,54 @@ struct BrowserView: View {
                     // shown page.
                     session.requestDisplayUpdateCheck(
                         currentItem,
-                        timing: effectiveTiming(currentItem))
+                        timing: timing(for: currentItem))
                 }
             }
+            .onReceive(NotificationCenter.default.publisher(for: NovelExtractionQueue.failureNotification)) { notification in
+                // Extraction that finished behind
+                // the page being read (page display,
+                // an update fetch) reports on this
+                // screen only when it is this
+                // episode; another episode's failure
+                // shows in the contents mark alone.
+                guard let siteID = notification
+                        .userInfo?["siteID"] as? UUID,
+                      siteID == currentItem.id,
+                      let pageURLString = notification
+                        .userInfo?["pageURLString"]
+                        as? String,
+                      let failedURL = URL(
+                        string: pageURLString),
+                      let currentURL = novelController
+                        .currentPageURL,
+                      PageArchiveStore.normalizedPageKey(
+                        failedURL)
+                        == PageArchiveStore
+                            .normalizedPageKey(currentURL)
+                else { return }
+                page.showExtractionFailureMessage()
+            }
             .onDisappear {
-                novelController.stop()
-                // Back to the list (button or swipe): leave
-                // the page. Backgrounding does not disappear
-                // this view, so it is not included.
-                session.leaveCurrentPage()
+                novelController.stop(
+                    save: !isUnregisteredPreview)
+                if isUnregisteredPreview,
+                   let unregisteredPreview {
+                    // Closed without registering:
+                    // nothing was saved or recorded.
+                    session.discardPreview(
+                        unregisteredPreview.id)
+                } else {
+                    // Back to the list (button or
+                    // swipe): leave the page.
+                    // Backgrounding does not
+                    // disappear this view, so it is
+                    // not included.
+                    session.leaveCurrentPage()
+                    if let registeredAfterPreviewItem {
+                        session.finishPreviewOriginPage(
+                            registeredAfterPreviewItem)
+                    }
+                }
             }
             .navigationBarTitleDisplayMode(.inline)
             .safeAreaInset(edge: .top) {
@@ -26183,7 +27692,9 @@ struct BrowserView: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
                         onExitSequence()
-                        session.leaveCurrentPage()
+                        if !isUnregisteredPreview {
+                            session.leaveCurrentPage()
+                        }
                         dismiss()
                     } label: {
                         Image(systemName: "chevron.left")
@@ -26198,26 +27709,29 @@ struct BrowserView: View {
                         } label: {
                             Image(systemName: "chevron.left")
                         }
-                        .disabled(session.openedIDs.count < 2 || sequenceRemaining > 0)
+                        .disabled(unregisteredPreview != nil || session.openedIDs.count < 2 || sequenceRemaining > 0)
                         .accessibilityLabel("前のサイト")
                         .fixedSize()
                         .layoutPriority(1)
                         BrowserTitleButton(
                             item: currentItem,
                             isNovel: isNovel,
+                            isUnregisteredPreview:
+                                isUnregisteredPreview,
                             controller: novelController,
+                            page: page,
                             showingSiteTitle:
                                 $showingSiteTitle,
                             onUpdateItem: onUpdateItem,
                             onRegisterPage: {
-                                registeringPage = $0
+                                beginRegistration($0)
                             })
                         Button {
                             session.move(by: 1)
                         } label: {
                             Image(systemName: "chevron.right")
                         }
-                        .disabled(session.openedIDs.count < 2 || sequenceRemaining > 0)
+                        .disabled(unregisteredPreview != nil || session.openedIDs.count < 2 || sequenceRemaining > 0)
                         .accessibilityLabel("次のサイト")
                         .fixedSize()
                         .layoutPriority(1)
@@ -26238,15 +27752,25 @@ struct BrowserView: View {
                     BrowserSiteMenuView(
                         item: currentItem,
                         isNovel: isNovel,
+                        isUnregisteredPreview:
+                            isUnregisteredPreview,
                         controller: novelController,
                         page: page,
                         onUpdateItem: onUpdateItem,
                         globalPageZoom: globalPageZoom,
+                        novelFontScale:
+                            novelStore.settings.fontScale,
                         onZoomChanged: onZoomChanged,
                         onEdit: { editingItem = currentItem },
                         onClose: {
                             onExitSequence()
-                            session.close(currentItem.id)
+                            if isUnregisteredPreview {
+                                session.discardPreview(
+                                    currentItem.id)
+                            } else {
+                                session.close(
+                                    currentItem.id)
+                            }
                             dismiss()
                         },
                         onUpdateThisSite: {
@@ -26324,19 +27848,54 @@ struct BrowserView: View {
                     groupRegistrationIDs: groupInfo.1)
                     .id(item.id)
             }
-            .sheet(item: $registeringPage) { page in
+            .sheet(item: $registeringPage) { registering in
                 LinkEditView(
                     item: nil,
                     categories: editCategories,
-                    initialTitle: page.title,
+                    initialTitle: registering.title,
                     initialURLString:
-                        page.url.absoluteString,
-                    onSave: { onUpdateItem($0) },
+                        registering.initialBaseURL
+                            .absoluteString,
+                    initialSiteID:
+                        unregisteredPreview?.id,
+                    initialContentsURLStrings:
+                        registering.kind == .contents
+                        ? [registering.url.absoluteString]
+                        : [],
+                    initialBaseEpisode:
+                        registering.initialBaseEpisode,
+                    judgesContentsWithoutSaving: true,
+                    onSave: { saved in
+                        handleRegistrationSave(
+                            saved,
+                            registering: registering)
+                    },
                     onCardChanged: onCardChanged)
-                    .id(page.id)
+                    .id(registering.id)
             }
         }
     }
+}
+
+/// A website opened from 「リンクで追加」 before
+/// registration. The item is not in the site list;
+/// its identity carries into the registration when
+/// the user saves one from this screen.
+struct UnregisteredPagePreview: Identifiable {
+    let item: LinkItem
+    /// The registration this URL already matches,
+    /// when it does, for the five-second notice.
+    let registeredName: String?
+    var id: UUID { item.id }
+}
+
+/// How the shown page is being registered, chosen
+/// in the title popup: as the base page, as the
+/// contents page, or (ordinary sites) as the site.
+enum PageRegistrationKind {
+    case base
+    case contents
+    case site
 }
 
 /// The shown page to register as a new site,
@@ -26344,7 +27903,50 @@ struct BrowserView: View {
 struct RegisteringPage: Identifiable {
     let url: URL
     let title: String
-    var id: String { url.absoluteString }
+    var kind: PageRegistrationKind = .site
+    /// What goes into the base-page field: the
+    /// shown page, or the first episode judged
+    /// from a shown contents page.
+    var initialBaseURL: URL
+    var initialBaseEpisode: Int? = nil
+    init(
+        url: URL, title: String,
+        kind: PageRegistrationKind = .site
+    ) {
+        self.url = url
+        self.title = title
+        self.kind = kind
+        self.initialBaseURL = url
+    }
+    var id: String {
+        "\(kind)-\(url.absoluteString)"
+    }
+}
+
+/// One line at the bottom of a browser screen,
+/// in the same capsule as the list's update
+/// result. Long text wraps instead of shrinking
+/// past readability or truncating, so a long
+/// registered name still shows in full at large
+/// text sizes.
+private struct BottomOneLineMessage: View {
+    let text: String
+    var body: some View {
+        Text(text)
+            .font(.caption.weight(.semibold))
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(
+                .regularMaterial,
+                in: RoundedRectangle(
+                    cornerRadius: 18))
+            .shadow(radius: 6)
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
+            .accessibilityLabel(text)
+    }
 }
 
 /// The title in the toolbar. Tapping it always
@@ -26356,8 +27958,10 @@ struct RegisteringPage: Identifiable {
 private struct BrowserTitleButton: View {
     let item: LinkItem
     let isNovel: Bool
+    let isUnregisteredPreview: Bool
     @ObservedObject var controller:
         NovelBrowserController
+    let page: WebPage
     @Binding var showingSiteTitle: Bool
     let onUpdateItem: (LinkItem) -> Void
     let onRegisterPage: (RegisteringPage) -> Void
@@ -26379,7 +27983,10 @@ private struct BrowserTitleButton: View {
             BrowserSiteTitleView(
                 item: item,
                 isNovel: isNovel,
+                isUnregisteredPreview:
+                    isUnregisteredPreview,
                 controller: controller,
+                page: page,
                 isPresented: $showingSiteTitle,
                 onUpdateItem: onUpdateItem,
                 onRegisterPage: onRegisterPage)
@@ -26394,13 +28001,39 @@ private struct BrowserTitleButton: View {
 private struct BrowserSiteTitleView: View {
     let item: LinkItem
     let isNovel: Bool
+    /// Opened from 「リンクで追加」 and not yet
+    /// registered: the two buttons register a new
+    /// site. On a registered site the same two
+    /// buttons, in the same order, update / add to
+    /// that site instead — the wording says which.
+    let isUnregisteredPreview: Bool
     @ObservedObject var controller: NovelBrowserController
+    let page: WebPage
     @Binding var isPresented: Bool
     let onUpdateItem: (LinkItem) -> Void
     let onRegisterPage: (RegisteringPage) -> Void
     @State private var showingBasePageConfirm = false
     @State private var contentsRegistrationMessage: String?
     @State private var showingLinkJudgement = false
+
+    /// A popup button whose long label wraps in
+    /// full at large text sizes instead of
+    /// truncating.
+    private func popupButton(
+        _ title: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(title)
+                .multilineTextAlignment(.leading)
+                .fixedSize(
+                    horizontal: false, vertical: true)
+                .frame(
+                    maxWidth: .infinity,
+                    alignment: .leading)
+                .contentShape(Rectangle())
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -26418,23 +28051,43 @@ private struct BrowserSiteTitleView: View {
             }
             .frame(maxHeight: 180)
             if isNovel, let pageURL = controller.currentPageURL {
-                // Always offered, with no judgement
-                // of whether the page is already
-                // registered or which kind of page
-                // it is: the owner picks it only
-                // when registering this page as a
-                // new site.
-                Button("このページを登録") {
-                    isPresented = false
-                    onRegisterPage(RegisteringPage(
-                        url: pageURL,
-                        title: controller
-                            .currentPageTitle))
+                // The same two buttons in the same
+                // order, registered or not. There is
+                // no generic このページを登録する on
+                // the novel screen: registering the
+                // shown page as another new site from
+                // a registered screen is done by
+                // opening its URL from リンクで追加.
+                popupButton(
+                    isUnregisteredPreview
+                        ? "このページを基準ページとして登録する"
+                        : "このページを基準ページとして更新する"
+                ) {
+                    if isUnregisteredPreview {
+                        isPresented = false
+                        onRegisterPage(RegisteringPage(
+                            url: pageURL,
+                            title: controller
+                                .currentPageTitle,
+                            kind: .base))
+                    } else {
+                        showingBasePageConfirm = true
+                    }
                 }
-                Button("このページを基準ページとする") {
-                    showingBasePageConfirm = true
-                }
-                Button("このページを目次として登録") {
+                popupButton(
+                    isUnregisteredPreview
+                        ? "このページを目次ページとして登録する"
+                        : "このページを目次ページとして追加する"
+                ) {
+                    if isUnregisteredPreview {
+                        isPresented = false
+                        onRegisterPage(RegisteringPage(
+                            url: pageURL,
+                            title: controller
+                                .currentPageTitle,
+                            kind: .contents))
+                        return
+                    }
                     // Appended in the order
                     // registered: that order
                     // is 目次1・2・3ページ目.
@@ -26469,11 +28122,30 @@ private struct BrowserSiteTitleView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                Button("前へ・次へ判定を確認") {
+                popupButton("前へ・次へ判定を確認") {
                     showingLinkJudgement = true
                 }
+            } else if isUnregisteredPreview,
+                      let pageURL = page.webView.url,
+                      ["http", "https"].contains(
+                          pageURL.scheme?
+                              .lowercased() ?? "") {
+                // An ordinary site has no base page
+                // or contents page: this one button
+                // is its registration entrance. A
+                // registered ordinary site's popup
+                // is unchanged (title and 閉じる).
+                popupButton("このページを登録する") {
+                    isPresented = false
+                    onRegisterPage(RegisteringPage(
+                        url: pageURL,
+                        title: (page.webView.title ?? "")
+                            .trimmingCharacters(
+                                in: .whitespacesAndNewlines),
+                        kind: .site))
+                }
             }
-            Button("閉じる") {
+            popupButton("閉じる") {
                 isPresented = false
             }
         }
@@ -26503,7 +28175,7 @@ private struct BrowserSiteTitleView: View {
     }
 }
 
-/// Site menu (文字サイズ・共有・このサイトを閉じる).
+/// Site menu (表示倍率・共有・このサイトを閉じる).
 /// Deliberately observes nothing: the novel controller
 /// publishes while reading, and an open menu must not
 /// be rebuilt by those updates.
@@ -26521,13 +28193,24 @@ private struct BrowserSiteMenuView: View, Equatable {
     ) -> Bool {
         lhs.item == rhs.item
             && lhs.isNovel == rhs.isNovel
+            && lhs.isUnregisteredPreview
+                == rhs.isUnregisteredPreview
             && lhs.controller === rhs.controller
             && lhs.page === rhs.page
             && lhs.globalPageZoom
                 == rhs.globalPageZoom
+            && lhs.novelFontScale
+                == rhs.novelFontScale
     }
     let item: LinkItem
     let isNovel: Bool
+    /// Opened before registration: everything that
+    /// would register, update, save or extract
+    /// this site is left out of the menu. There is
+    /// no registration button here either — that
+    /// entrance is the title popup's two buttons,
+    /// so the two places cannot drift apart.
+    let isUnregisteredPreview: Bool
     /// Held without observing, like the rest of this
     /// menu: labels read the controller's current
     /// state when the menu opens, and its publishes
@@ -26536,6 +28219,10 @@ private struct BrowserSiteMenuView: View, Equatable {
     let page: WebPage
     let onUpdateItem: (LinkItem) -> Void
     let globalPageZoom: Double
+    /// 小説の文字サイズ, passed in (not observed)
+    /// so this equatable menu rebuilds when it
+    /// changes without observing the novel store.
+    let novelFontScale: Double
     let onZoomChanged: (UUID, Double?) -> Void
     let onEdit: () -> Void
     let onClose: () -> Void
@@ -26551,9 +28238,37 @@ private struct BrowserSiteMenuView: View, Equatable {
     @State private var showingNovelTextSample = false
     @State private var showingHTMLDeleteConfirm = false
 
+    /// Novel screen only: the same 小説の文字サイズ
+    /// as the settings screen, named just 文字サイズ
+    /// here. Changing it restyles the shown page
+    /// through the novel controller's settings watch.
+    private var novelFontSizeMenu: some View {
+        Menu {
+            Picker("文字サイズ", selection: Binding<Double>(
+                get: { novelFontScale },
+                set: { value in
+                    NovelStore.shared.updateSettings {
+                        $0.fontScale = value
+                    }
+                }
+            )) {
+                ForEach(
+                    NovelSettings.fontScaleOptions,
+                    id: \.value
+                ) { option in
+                    Text(option.label)
+                        .tag(option.value)
+                }
+            }
+            .tint(.primary)
+        } label: {
+            Label("文字サイズ", systemImage: "textformat.size")
+        }
+    }
+
     private var zoomMenu: some View {
         Menu {
-            Picker("サイトの文字サイズ", selection: Binding<Double>(
+            Picker("サイトの表示倍率", selection: Binding<Double>(
                 get: { item.pageZoom ?? 0 },
                 set: { zoom in
                     let value = zoom == 0 ? globalPageZoom : zoom
@@ -26570,7 +28285,7 @@ private struct BrowserSiteMenuView: View, Equatable {
             }
             .tint(.primary)
         } label: {
-            Label("サイトの文字サイズ", systemImage: "textformat.size")
+            Label("サイトの表示倍率", systemImage: "magnifyingglass")
         }
     }
 
@@ -26623,20 +28338,29 @@ private struct BrowserSiteMenuView: View, Equatable {
     var body: some View {
         if let url = item.url {
             Menu {
-                zoomMenu
                 if isNovel {
+                    novelFontSizeMenu
+                }
+                zoomMenu
+                if isNovel, !isUnregisteredPreview {
                     Divider()
                     displaySwitchMenu
                 }
-                Button {
-                    onEdit()
-                } label: {
-                    Label("編集", systemImage: "pencil")
+                if !isUnregisteredPreview {
+                    Button {
+                        onEdit()
+                    } label: {
+                        Label("編集", systemImage: "pencil")
+                    }
                 }
-                ShareLink(item: url) {
+                ShareLink(
+                    item: isUnregisteredPreview
+                        ? (page.webView.url ?? url)
+                        : url
+                ) {
                     Label("共有", systemImage: "square.and.arrow.up")
                 }
-                if isNovel {
+                if isNovel, !isUnregisteredPreview {
                     Divider()
                     Button {
                         onUpdateThisSite()
@@ -26682,19 +28406,27 @@ private struct BrowserSiteMenuView: View, Equatable {
                         if state.hasArchive {
                             Button {
                                 Task { @MainActor in
-                                    let succeeded = await
-                                        NovelBodyExtractionService
-                                        .reextractSavedPage(
+                                    let result = await
+                                        NovelExtractionQueue
+                                        .shared
+                                        .extractManually(
                                             item: item,
                                             pageURL: pageURL)
-                                    if succeeded {
+                                    if result.outcome
+                                        == .extracted {
                                         controller
                                             .showHeldTextAfterMenuAction()
                                         page.showTransientMessage(
                                             "保存データから本文テキストを抽出しました")
-                                    } else {
-                                        page.showTransientMessage(
-                                            "本文テキストを抽出できませんでした")
+                                    } else if result.outcome
+                                        != .superseded {
+                                        // Superseded means the
+                                        // job was deleted
+                                        // (site / saved page /
+                                        // restore), not that
+                                        // extraction failed.
+                                        page
+                                            .showExtractionFailureMessage()
                                     }
                                 }
                             } label: {
@@ -26729,8 +28461,43 @@ private struct BrowserSiteMenuView: View, Equatable {
                                     case .saved(_):
                                         if controller
                                             .isTextDisplay {
-                                            controller
-                                                .showHeldTextAfterMenuAction()
+                                            // The re-fetched
+                                            // episode's
+                                            // extraction
+                                            // decides, at
+                                            // the front of
+                                            // its queue,
+                                            // before text
+                                            // shows; old
+                                            // text is not
+                                            // shown as the
+                                            // new page.
+                                            let result = await
+                                                NovelExtractionQueue
+                                                .shared
+                                                .extractForDisplay(
+                                                    item: item,
+                                                    pageURL: pageURL)
+                                            if result.outcome
+                                                == .failed {
+                                                page
+                                                    .showExtractionFailureMessage()
+                                            }
+                                            if result.outcome
+                                                != .login,
+                                               PageArchiveStore
+                                                .loadNovelText(
+                                                    itemID: item.id,
+                                                    registeredURL: item.url,
+                                                    pageURL: pageURL)
+                                                != nil {
+                                                controller
+                                                    .showHeldTextAfterMenuAction()
+                                            } else {
+                                                _ = page
+                                                    .showPageDisplay(
+                                                        pageURL: pageURL)
+                                            }
                                         } else {
                                             // An explicit
                                             // re-fetch may
@@ -26773,7 +28540,11 @@ private struct BrowserSiteMenuView: View, Equatable {
                 Button(role: .destructive) {
                     onClose()
                 } label: {
-                    Label("このサイトを閉じる", systemImage: "xmark")
+                    Label(
+                        isUnregisteredPreview
+                            ? "閉じる"
+                            : "このサイトを閉じる",
+                        systemImage: "xmark")
                 }
             } label: {
                 Image(systemName: "ellipsis.circle")
@@ -26862,9 +28633,24 @@ struct DisplayCoverView: View {
 
     var body: some View {
         if page.isDisplayCovered {
+            // The cover matches the novel
+            // background setting, so a dark
+            // reading screen does not flash
+            // white while the spinner shows.
+            let hex = NovelStore.shared.settings
+                .backgroundHex
             ZStack {
-                Color(.systemBackground)
-                ProgressView()
+                if let hex {
+                    Color(hex: hex.background)
+                } else {
+                    Color(.systemBackground)
+                }
+                if let hex {
+                    ProgressView()
+                        .tint(Color(hex: hex.foreground))
+                } else {
+                    ProgressView()
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -26875,7 +28661,9 @@ struct LoadingIndicator: View {
     @ObservedObject var page: WebPage
 
     var body: some View {
-        if page.isLoading {
+        // The display cover carries its own
+        // spinner; two at once is one too many.
+        if page.isLoading, !page.isDisplayCovered {
             ProgressView()
                 .padding(.top, 8)
         }
