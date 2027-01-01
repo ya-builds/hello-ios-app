@@ -102,7 +102,8 @@ jobs:
           ASSETS=(HelloApp.ipa icon/AppIcon-1024.png)
 
           cat > release-notes.md <<'NOTES'
-          - 小説の取得条件と自動更新間隔の判定を共通化しました。見える挙動は変えていません。
+          - 本棚表示を「本棚1段」と「本棚2段」に分け、1段では背表紙を画面いっぱいまで伸ばすようにしました。
+          - 件数が減ったタブへ移ったときに空白が見える問題を直し、一覧表示の計算を軽くしました。
           NOTES
 
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -147,13 +148,13 @@ jobs:
                       "bundleIdentifier": "com.example.helloapp",
                       "developerName": "ya-builds",
                       "subtitle": "毎日ちょっとずつでもやっていこう",
-                      "localizedDescription": "小説の取得条件と自動更新間隔の判定を共通化しました。見える挙動は変えていません。",
+                      "localizedDescription": "本棚表示を「本棚1段」と「本棚2段」に分け、1段では背表紙を画面いっぱいまで伸ばすようにしました。\n件数が減ったタブへ移ったときに空白が見える問題を直し、一覧表示の計算を軽くしました。",
                       "iconURL": icon_url,
                       "tintColor": "14B8A6",
                       "version": version,
                       "buildVersion": build,
                       "versionDate": date,
-                      "versionDescription": "小説の取得条件と自動更新間隔の判定を共通化しました。見える挙動は変えていません。",
+                      "versionDescription": "本棚表示を「本棚1段」と「本棚2段」に分け、1段では背表紙を画面いっぱいまで伸ばすようにしました。\n件数が減ったタブへ移ったときに空白が見える問題を直し、一覧表示の計算を軽くしました。",
                       "downloadURL": download_url,
                       "size": size,
                       "versions": [
@@ -161,7 +162,7 @@ jobs:
                               "version": version,
                               "buildVersion": build,
                               "date": date,
-                              "localizedDescription": "小説の取得条件と自動更新間隔の判定を共通化しました。見える挙動は変えていません。",
+                              "localizedDescription": "本棚表示を「本棚1段」と「本棚2段」に分け、1段では背表紙を画面いっぱいまで伸ばすようにしました。\n件数が減ったタブへ移ったときに空白が見える問題を直し、一覧表示の計算を軽くしました。",
                               "downloadURL": download_url,
                               "size": size,
                             "sha256": sha256,
