@@ -20169,6 +20169,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.137", ["小説を開くときの保存済み表示の決め方を、話移動などと同じ処理に共通化しました。見える挙動は変えていません。"]),
         ("7.136", ["本棚表示を「本棚1段」と「本棚2段」に分け、1段では背表紙を画面いっぱいまで伸ばすようにしました。", "件数が減ったタブへ移ったときに空白が見える問題を直し、一覧表示の計算を軽くしました。"]),
         ("7.135", ["小説の取得条件と自動更新間隔の判定を共通化しました。見える挙動は変えていません。"]),
         ("7.134", ["サイトの全更新で、実行中のサイトだけぐるぐるを表示し、順番待ちのサイトは時計の印で表示するようにしました。"]),
@@ -26570,47 +26571,34 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 registerSavedPagePending(url: unsavedResumeURL)
                 unsavedResumeMessagePending = true
             }
-            if let saved = savedPage {
-                pageOrigin = .archive
-                loadedFromArchive = true
-                offlineArchiveMode = true
-                if openingIsText, novelGateHost != nil {
-                    beginDisplayExtraction(
-                        pageURL: saved.pageURL)
-                }
-                // Shown without fetching under a
-                // condition that may fetch: the
-                // online session returns once the
-                // saved page is shown (see
-                // didFinish), as with a display
-                // switch back from body text.
-                restoreOnlineAfterArchiveDisplay =
-                    mayFetchOnOpen
-                archiveFallback = saved
-                archivePageURL = saved.pageURL
-                allowNextLocalArchiveNavigation = true
-                pendingNetworkCheck = false
-                installStorageBridge(for: saved.pageURL)
-                issueLoad(webView.load(saved.data, mimeType: "application/x-webarchive", characterEncodingName: "utf-8", baseURL: saved.pageURL))
-            } else if let novelText = savedNovelText {
-                // Text-only saved page: the extracted
-                // body is the page.
-                pageOrigin = .archive
-                loadedFromArchive = true
-                offlineArchiveMode = true
-                restoreOnlineAfterArchiveDisplay =
-                    mayFetchOnOpen
-                archivePageURL = novelText.pageURL
-                allowNextLocalArchiveNavigation = true
-                pendingNetworkCheck = false
-                showingNovelText = true
-                installStorageBridge(for: novelText.pageURL)
-                issueLoad(webView.loadHTMLString(
-                    novelText.record.displayHTML(
-                        showImages: NovelStore.shared
+            if savedPage != nil
+                || savedNovelText != nil {
+                // The held saved page / body text
+                // shows through the same display
+                // decision as a move to a saved
+                // episode. What opening decided
+                // above stays here: whether saved
+                // display applies at all, the
+                // unsaved-resume TOP substitution,
+                // and the online session returning
+                // once the saved page is shown
+                // under a condition that may fetch.
+                // The held copies found above are
+                // handed over as they are, so
+                // nothing is read from storage
+                // twice.
+                _ = displaySavedPage(
+                    url: effectiveLoadURL,
+                    saved: savedPage,
+                    novelText: savedNovelText?.record,
+                    preferNovelText: openingIsText,
+                    restoreOnlineAfterDisplay:
+                        mayFetchOnOpen,
+                    isOpeningDisplay: true,
+                    novelTextShowImages:
+                        NovelStore.shared
                             .openingTextShowsImages(
-                                for: item)),
-                    baseURL: novelText.pageURL))
+                                for: item))
             } else {
                 installStorageBridge(for: effectiveLoadURL)
                 lastNetworkURL = effectiveLoadURL
@@ -28482,34 +28470,91 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         // text from the start instead of showing
         // the saved page first and switching
         // after judgement. No record: the page
-        // shows below, setting untouched.
+        // shows below, setting untouched. The
+        // lookup order stays as it was: a held
+        // text record under text display is
+        // decided without reading the page data,
+        // and the text record is only read when
+        // no page data is held otherwise.
         if preferNovelText,
            let record = PageArchiveStore.loadNovelText(
                itemID: ownerID ?? itemID,
                registeredURL: self.url, pageURL: url) {
-            return showSavedNovelText(
-                record, url: url,
+            return displaySavedPage(
+                url: url, saved: nil,
+                novelText: record,
+                preferNovelText: preferNovelText,
                 restoreOnlineAfterDisplay:
                     restoreOnlineAfterDisplay)
         }
-        guard let saved = PageArchiveStore.load(
+        let saved = PageArchiveStore.load(
             itemID: ownerID ?? itemID, registeredURL: self.url,
             expectedURL: url)
-        else {
-            // Text-only page: show the extracted body.
-            guard let record = PageArchiveStore.loadNovelText(
+        // Text-only page: the extracted body is
+        // what can be shown.
+        let record = saved == nil
+            ? PageArchiveStore.loadNovelText(
                 itemID: ownerID ?? itemID,
                 registeredURL: self.url, pageURL: url)
-            else { return false }
+            : nil
+        return displaySavedPage(
+            url: url, saved: saved,
+            novelText: record,
+            preferNovelText: preferNovelText,
+            restoreOnlineAfterDisplay:
+                restoreOnlineAfterDisplay)
+    }
+
+    /// The one decision for showing what is held
+    /// of a page: body text when text display is
+    /// chosen and a record is held, the saved
+    /// page otherwise (with extraction under
+    /// the gate deciding when text display is
+    /// chosen but no record is held yet), and a
+    /// text-only page's record when no page data
+    /// is held. Every entrance that shows a
+    /// held page comes through here — a move to
+    /// a saved episode, a link, back / forward,
+    /// a new window, and opening, which hands
+    /// over the copies its own decision already
+    /// found. Opening has no page on screen
+    /// whose records could be captured first,
+    /// so its display load is issued at once,
+    /// as opening always did; every other
+    /// entrance captures the shown page's
+    /// records before the load replaces it.
+    @discardableResult
+    private func displaySavedPage(
+        url: URL,
+        saved: (data: Data, pageURL: URL)?,
+        novelText: NovelExtractedPage?,
+        preferNovelText: Bool,
+        restoreOnlineAfterDisplay: Bool,
+        isOpeningDisplay: Bool = false,
+        novelTextShowImages: Bool? = nil
+    ) -> Bool {
+        if preferNovelText, let novelText {
             return showSavedNovelText(
-                record, url: url,
+                novelText, url: url,
                 restoreOnlineAfterDisplay:
-                    restoreOnlineAfterDisplay)
+                    restoreOnlineAfterDisplay,
+                isOpeningDisplay: isOpeningDisplay,
+                openingShowImages: novelTextShowImages)
+        }
+        guard let saved else {
+            guard let novelText else { return false }
+            return showSavedNovelText(
+                novelText, url: url,
+                restoreOnlineAfterDisplay:
+                    restoreOnlineAfterDisplay,
+                isOpeningDisplay: isOpeningDisplay,
+                openingShowImages: novelTextShowImages)
         }
         let shown = showSavedArchive(
             saved,
             restoreOnlineAfterDisplay:
-                restoreOnlineAfterDisplay)
+                restoreOnlineAfterDisplay,
+            isOpeningDisplay: isOpeningDisplay)
         if shown, preferNovelText {
             // No text record is held: extraction
             // from the saved data decides, under
@@ -28526,7 +28571,9 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// in body-text display.
     private func showSavedNovelText(
         _ record: NovelExtractedPage, url: URL,
-        restoreOnlineAfterDisplay: Bool
+        restoreOnlineAfterDisplay: Bool,
+        isOpeningDisplay: Bool = false,
+        openingShowImages: Bool? = nil
     ) -> Bool {
         clearPendingExtractionFailureMessage(
             unlessShowing: url)
@@ -28549,12 +28596,17 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         isLoading = true
         showingFailureContent = false
         showingNovelText = true
-        let showImages = NovelStore.shared
-            .registration(for: itemID).map {
-                NovelStore.shared
-                    .openingTextShowsImages(for: $0)
-            } ?? true
-        captureCurrentStorage { [weak self] in
+        // Opening decides the images from the
+        // item being opened, as it always did;
+        // every other entrance reads the
+        // registration, as it always did.
+        let showImages = openingShowImages
+            ?? NovelStore.shared
+                .registration(for: itemID).map {
+                    NovelStore.shared
+                        .openingTextShowsImages(for: $0)
+                } ?? true
+        let issueDisplayLoad = { [weak self] in
             guard let self,
                   self.displayLoadGeneration
                     == generation else { return }
@@ -28563,6 +28615,13 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 record.displayHTML(
                     showImages: showImages),
                 baseURL: url))
+        }
+        if isOpeningDisplay {
+            issueDisplayLoad()
+        } else {
+            captureCurrentStorage {
+                issueDisplayLoad()
+            }
         }
         return true
     }
@@ -28578,7 +28637,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     @discardableResult
     private func showSavedArchive(
         _ saved: (data: Data, pageURL: URL),
-        restoreOnlineAfterDisplay: Bool = false
+        restoreOnlineAfterDisplay: Bool = false,
+        isOpeningDisplay: Bool = false
     ) -> Bool {
         clearPendingExtractionFailureMessage(
             unlessShowing: saved.pageURL)
@@ -28602,13 +28662,22 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         needsAccessPrompt = false
         loadFailed = false
         isLoading = true
-        PageDiagnostic.record("保存ページ移動 host=" + (saved.pageURL.host ?? "-"))
-        captureCurrentStorage { [weak self] in
+        if !isOpeningDisplay {
+            PageDiagnostic.record("保存ページ移動 host=" + (saved.pageURL.host ?? "-"))
+        }
+        let issueDisplayLoad = { [weak self] in
             guard let self,
                   self.displayLoadGeneration
                     == generation else { return }
             self.installStorageBridge(for: saved.pageURL)
             self.issueLoad(self.webView.load(saved.data, mimeType: "application/x-webarchive", characterEncodingName: "utf-8", baseURL: saved.pageURL))
+        }
+        if isOpeningDisplay {
+            issueDisplayLoad()
+        } else {
+            captureCurrentStorage {
+                issueDisplayLoad()
+            }
         }
         return true
     }
