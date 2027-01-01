@@ -104,6 +104,7 @@ jobs:
           cat > release-notes.md <<'NOTES'
           - 続き位置のURLが未確定の小説を辿る取得も、先取り件数の中で数えるようにしました。
           - コンテンツ取得失敗の画面で更新中のとき、ぐるぐると『現在、コンテンツを更新しています。』を表示するようにしました。
+          - 一括タグ付けで、選んだタグが付いているサイトを非表示にできるようにしました。
           NOTES
 
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -148,13 +149,13 @@ jobs:
                       "bundleIdentifier": "com.example.helloapp",
                       "developerName": "ya-builds",
                       "subtitle": "毎日ちょっとずつでもやっていこう",
-                      "localizedDescription": "続き位置のURLが未確定の小説を辿る取得も、先取り件数の中で数えるようにしました。\nコンテンツ取得失敗の画面で更新中のとき、ぐるぐると『現在、コンテンツを更新しています。』を表示するようにしました。",
+                      "localizedDescription": "続き位置のURLが未確定の小説を辿る取得も、先取り件数の中で数えるようにしました。\nコンテンツ取得失敗の画面で更新中のとき、ぐるぐると『現在、コンテンツを更新しています。』を表示するようにしました。\n一括タグ付けで、選んだタグが付いているサイトを非表示にできるようにしました。",
                       "iconURL": icon_url,
                       "tintColor": "14B8A6",
                       "version": version,
                       "buildVersion": build,
                       "versionDate": date,
-                      "versionDescription": "続き位置のURLが未確定の小説を辿る取得も、先取り件数の中で数えるようにしました。\nコンテンツ取得失敗の画面で更新中のとき、ぐるぐると『現在、コンテンツを更新しています。』を表示するようにしました。",
+                      "versionDescription": "続き位置のURLが未確定の小説を辿る取得も、先取り件数の中で数えるようにしました。\nコンテンツ取得失敗の画面で更新中のとき、ぐるぐると『現在、コンテンツを更新しています。』を表示するようにしました。\n一括タグ付けで、選んだタグが付いているサイトを非表示にできるようにしました。",
                       "downloadURL": download_url,
                       "size": size,
                       "versions": [
@@ -162,7 +163,7 @@ jobs:
                               "version": version,
                               "buildVersion": build,
                               "date": date,
-                              "localizedDescription": "続き位置のURLが未確定の小説を辿る取得も、先取り件数の中で数えるようにしました。\nコンテンツ取得失敗の画面で更新中のとき、ぐるぐると『現在、コンテンツを更新しています。』を表示するようにしました。",
+                              "localizedDescription": "続き位置のURLが未確定の小説を辿る取得も、先取り件数の中で数えるようにしました。\nコンテンツ取得失敗の画面で更新中のとき、ぐるぐると『現在、コンテンツを更新しています。』を表示するようにしました。\n一括タグ付けで、選んだタグが付いているサイトを非表示にできるようにしました。",
                               "downloadURL": download_url,
                               "size": size,
                             "sha256": sha256,
