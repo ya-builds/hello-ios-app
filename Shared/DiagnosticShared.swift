@@ -7,6 +7,13 @@ import Foundation
 /// extension cannot see the app's own defaults. A missing
 /// copy means the initial value, on, matching an install
 /// that has never touched the switch.
+/// The one diagnostic-log line cap, shared by the
+/// site / saved-page log and the background log so
+/// the two never drift apart again.
+enum DiagnosticLogLimit {
+    static let maxLines = 200
+}
+
 enum DiagnosticRecordingStore {
     static var isEnabled: Bool {
         if Bundle.main.bundleURL.pathExtension != "appex" {

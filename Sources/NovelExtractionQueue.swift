@@ -983,6 +983,36 @@ enum NovelExtractionQueueStore {
             maximum: maximumPendingCount)
     }
 
+    /// Extracting and waiting counted apart, for
+    /// the thermal diagnostic: the serial queue
+    /// extracts at most one job, the claimed one
+    /// whose claim has not expired; the rest of
+    /// the pending count is waiting. The existing
+    /// `pendingCounts.current` stays the sum, as
+    /// the bulk-end diagnostic has always read it.
+    struct ActivityCounts: Equatable {
+        var running: Int
+        var waiting: Int
+    }
+
+    static var activityCounts: ActivityCounts {
+        lock.lock()
+        defer { lock.unlock() }
+        let meta = prepareLocked()
+        let current = index?.currentCount ?? 0
+        var running = 0
+        if let claimJobID = meta.claimJobID,
+           let expires = meta.claimExpiresAt,
+           expires > Date(),
+           index?.namesByJobID[
+               claimJobID.uuidString] != nil {
+            running = 1
+        }
+        return ActivityCounts(
+            running: running,
+            waiting: max(0, current - running))
+    }
+
     /// Starts a fresh peak measurement: the
     /// maximum becomes the current count.
     static func resetMaximumPendingJobCount() {

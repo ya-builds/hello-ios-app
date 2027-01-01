@@ -34,6 +34,16 @@ final class NetworkActivityCenter: ObservableObject,
         return !activeIDs.isEmpty
     }
 
+    /// How many entrances are communicating right
+    /// now, for the thermal diagnostic. Every
+    /// network entrance counts here, weather and
+    /// page loads included, not updates alone.
+    var activeCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeIDs.count
+    }
+
     func begin() -> UUID {
         let id = UUID()
         lock.lock()

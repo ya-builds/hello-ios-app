@@ -94,7 +94,8 @@ enum BackgroundDiagnostic {
         (UserDefaults.standard.string(forKey: key) ?? "")
             .split(separator: "\n").map(String.init)
     }
-    private static let maxLines = 200
+    private static let maxLines =
+        DiagnosticLogLimit.maxLines
     private static let lock = NSLock()
 
     static var text: String {

@@ -183,6 +183,29 @@ enum SiteUpdateWorkStage: Equatable {
     case running
 }
 
+/// What one running update unit is doing right
+/// now, for the thermal diagnostic. Written only
+/// from the shared processes every entrance
+/// passes through (the novel update check, the
+/// walk, prefetch, the ordinary site check), so
+/// no entrance keeps its own record of it.
+enum SiteUpdateActivity: Equatable {
+    case updateCheck
+    case contentsResolution
+    case readingPositionWalk
+    case prefetch
+
+    var label: String {
+        switch self {
+        case .updateCheck: return "更新確認"
+        case .contentsResolution: return "目次解決"
+        case .readingPositionWalk:
+            return "続き位置を辿る"
+        case .prefetch: return "先取り"
+        }
+    }
+}
+
 struct SiteUpdateWork: Equatable {
     var id: UUID
     var siteID: UUID
@@ -217,6 +240,56 @@ final class SiteUpdateActivityCenter:
         [UUID: SiteUpdateWork] = [:]
     private var cancelHandlers:
         [UUID: () -> Void] = [:]
+    /// The current activity of each work and when
+    /// it began, held apart from the published
+    /// works so noting an activity never redraws
+    /// the list. Read only by the thermal
+    /// diagnostic.
+    private var activities:
+        [UUID: (activity: SiteUpdateActivity,
+                startedAt: Date)] = [:]
+
+    /// Notes what the running work for this site
+    /// is doing now. The same site never has two
+    /// moving works at once (every entrance
+    /// judges that before starting), so the site
+    /// names the work. A repeated note of the
+    /// same activity keeps its first start, so
+    /// the seconds are the activity's own.
+    func noteActivity(
+        siteID: UUID,
+        activity: SiteUpdateActivity
+    ) {
+        guard let work = movingWork(for: siteID)
+        else { return }
+        if activities[work.id]?.activity
+            != activity {
+            activities[work.id] =
+                (activity, Date())
+        }
+    }
+
+    /// One work's activity label and the seconds
+    /// since that activity began, for the thermal
+    /// diagnostic. A work whose shared process
+    /// has not noted anything yet (a display
+    /// check still preparing, an ordinary check
+    /// before its fetch) reads 不明, counted from
+    /// the work's registration.
+    func activitySnapshot(
+        for work: SiteUpdateWork, now: Date
+    ) -> (label: String, seconds: Int) {
+        if let noted = activities[work.id] {
+            return (
+                noted.activity.label,
+                max(0, Int(now.timeIntervalSince(
+                    noted.startedAt))))
+        }
+        return (
+            "不明",
+            max(0, Int(now.timeIntervalSince(
+                work.startedAt))))
+    }
 
     private init() {}
 
@@ -280,6 +353,7 @@ final class SiteUpdateActivityCenter:
         guard works.removeValue(forKey: id) != nil
         else { return }
         cancelHandlers[id] = nil
+        activities[id] = nil
         SiteUpdateEpisodeProgressCenter.shared
             .clear(workID: id)
     }
@@ -290,6 +364,7 @@ final class SiteUpdateActivityCenter:
         for id in ids {
             next[id] = nil
             cancelHandlers[id] = nil
+            activities[id] = nil
             SiteUpdateEpisodeProgressCenter.shared
                 .clear(workID: id)
         }
@@ -416,6 +491,146 @@ final class SiteUpdateActivityCenter:
     }
 }
 
+/// Records one diagnostic line when the device's
+/// thermal state changes while an update or
+/// extraction is moving: the state before and
+/// after, how much is running and queued, and
+/// each running work's domain, entrance, current
+/// activity and the seconds since that activity
+/// began. One change is one record (one line,
+/// the works joined into it), kept by
+/// `PageDiagnostic`'s newest-of-a-kind rule so
+/// the per-site lines around it cannot push it
+/// out.
+///
+/// This only records. It never lowers the
+/// parallelism or stops work when the device
+/// gets hot; whether to do that is decided from
+/// these records first. Parallelism stays the
+/// per-entrance cap it has always been, so the
+/// running count here can pass that cap when
+/// entrances overlap — that alone is not a
+/// fault, and the entrance on each work is what
+/// tells the overlap apart.
+///
+/// Recording follows the overall
+/// 「診断を記録する」 switch through
+/// `PageDiagnostic.record`, the same as every
+/// other site / saved-page line. No site name
+/// or URL is recorded; the domain is, because
+/// the per-domain serialisation is part of what
+/// the record is for.
+@MainActor
+final class ThermalDiagnosticMonitor {
+    static let shared = ThermalDiagnosticMonitor()
+
+    private var observer: NSObjectProtocol?
+    private var lastState =
+        ProcessInfo.processInfo.thermalState
+
+    private init() {}
+
+    /// Idempotent: the app delegate starts it at
+    /// launch, and a background entrance starts
+    /// it again in case its process never went
+    /// through the delegate.
+    func start() {
+        guard observer == nil else { return }
+        lastState = ProcessInfo.processInfo.thermalState
+        observer = NotificationCenter.default
+            .addObserver(
+                forName: ProcessInfo
+                    .thermalStateDidChangeNotification,
+                object: nil, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.stateDidChange()
+                }
+            }
+    }
+
+    private func stateDidChange() {
+        let newState =
+            ProcessInfo.processInfo.thermalState
+        let oldState = lastState
+        // The previous state moves even when this
+        // change is not recorded (nothing moving,
+        // or recording off), so the next recorded
+        // change never names a stale 変化前.
+        lastState = newState
+        guard newState != oldState else { return }
+
+        let center = SiteUpdateActivityCenter.shared
+        let works = Array(center.works.values)
+        let extraction =
+            NovelExtractionQueueStore.activityCounts
+        // Only a change while an update or an
+        // extraction is moving is recorded.
+        guard !works.isEmpty
+            || extraction.running
+                + extraction.waiting > 0
+        else { return }
+
+        // A display check still preparing counts
+        // as running, the same judgement as
+        // `movingWork`; queued bulk targets and
+        // the novel screen's priority wait are
+        // the waiting side.
+        let running = works.filter {
+            $0.stage == .running
+                || $0.stage == .preparing
+        }
+        let queued = works.filter {
+            $0.stage == .queued
+                || $0.stage == .priorityQueued
+        }
+        let now = Date()
+        var line = "熱状態 \(label(oldState))"
+            + "→\(label(newState))"
+            + " 実行中=\(running.count)"
+            + " 順番待ち=\(queued.count)"
+            + " 通信中="
+            + "\(NetworkActivityCenter.shared.activeCount)"
+            + " 抽出中=\(extraction.running)"
+            + " 抽出待ち=\(extraction.waiting)"
+        for work in running.sorted(by: {
+            $0.startedAt < $1.startedAt
+        }) {
+            let activity = center.activitySnapshot(
+                for: work, now: now)
+            line += " / \(work.hostKey)"
+                + " 入口=\(entranceLabel(work.kind))"
+                + " 内容=\(activity.label)"
+                + " 内容開始から=\(activity.seconds)秒"
+        }
+        PageDiagnostic.record(line)
+    }
+
+    private func label(
+        _ state: ProcessInfo.ThermalState
+    ) -> String {
+        switch state {
+        case .nominal: return "通常(nominal)"
+        case .fair: return "やや熱い(fair)"
+        case .serious: return "熱い(serious)"
+        case .critical: return "かなり熱い(critical)"
+        @unknown default: return "不明"
+        }
+    }
+
+    private func entranceLabel(
+        _ kind: SiteUpdateWorkKind
+    ) -> String {
+        switch kind {
+        case .bulk: return "一括"
+        case .automaticBulk: return "自動一括"
+        case .individual: return "個別"
+        case .display: return "表示"
+        case .background: return "裏"
+        }
+    }
+}
+
 /// The last episode whose acquisition completed
 /// in the update now moving for a site, for the
 /// failure screen's one updating line: episodes
@@ -528,6 +743,11 @@ enum BackgroundSiteChecker {
         // background: they join when the app opens.
         await MainActor.run {
             NovelExtractionQueue.shared.start()
+            // A background entrance may run in a
+            // process the app delegate never
+            // launched; the thermal diagnostic
+            // starts here too (idempotent).
+            ThermalDiagnosticMonitor.shared.start()
         }
         let now = runStartedAt
         diagnostic.stageStart("準備-対象選定")
@@ -1154,6 +1374,12 @@ enum BackgroundSiteChecker {
             configured: perSiteTimeout,
             deadline: deadline)
         else { return .failed(.timeLimit) }
+        await MainActor.run {
+            SiteUpdateActivityCenter.shared
+                .noteActivity(
+                    siteID: item.id,
+                    activity: .updateCheck)
+        }
         var request = URLRequest(url: url, timeoutInterval: headTimeout)
         request.httpMethod = "HEAD"
         request.cachePolicy = .reloadIgnoringLocalCacheData

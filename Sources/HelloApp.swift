@@ -8,6 +8,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         RemainingNotificationSettings.prepareExistingUserFlag()
         WatchSyncManager.shared.activate()
         NetworkActivityOverlay.installIfNeeded()
+        ThermalDiagnosticMonitor.shared.start()
         RemainingNotificationActionHandler.registerCategories()
         DiagnosticRecordingStore.mirrorCurrentValue()
         UNUserNotificationCenter.current().delegate = self

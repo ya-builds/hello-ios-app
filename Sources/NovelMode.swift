@@ -7407,6 +7407,10 @@ final class NovelStore: ObservableObject {
             // contents fetch follows the same fetch
             // condition; one that may not fetch
             // walks known pages only, below.
+            SiteUpdateActivityCenter.shared
+                .noteActivity(
+                    siteID: item.id,
+                    activity: .contentsResolution)
             let resolution =
                 await resolveContentsOnlyRegistration(
                     item, mode: mode,
@@ -7463,6 +7467,10 @@ final class NovelStore: ObservableObject {
                             .overallSeconds))
             let snapshot = snapshotReadingPosition(
                 itemID: item.id)
+            SiteUpdateActivityCenter.shared
+                .noteActivity(
+                    siteID: item.id,
+                    activity: .readingPositionWalk)
             let walk = await NovelPrefetchCoordinator
                 .shared.resolveUndeterminedReadingURL(
                     item, episode: episode,
@@ -7641,6 +7649,10 @@ final class NovelStore: ObservableObject {
             updateCheckTasks[key] = nil
         }
         beginActivity()
+        SiteUpdateActivityCenter.shared
+            .noteActivity(
+                siteID: item.id,
+                activity: .updateCheck)
         let generation =
             (updateCheckGenerations[key] ?? 0) + 1
         updateCheckGenerations[key] = generation
@@ -10350,6 +10362,25 @@ final class NovelBrowserController: ObservableObject {
 
     var currentItem: LinkItem? { item }
 
+    /// The one judgement for entrances that act
+    /// on the shown page: while the reading
+    /// episode is known but its page URL is not
+    /// decided, the screen shows the fixed
+    /// failure content whose address is the
+    /// base page, so no entrance may treat
+    /// that address as the page being read —
+    /// doing so overwrote the reading position
+    /// with the base episode. Every such
+    /// entrance (title popup, site menu,
+    /// 本文 return) reads this instead of
+    /// judging again on its own.
+    var isReadingURLUndetermined: Bool {
+        guard !isUnregisteredPreview,
+              let item else { return false }
+        return NovelStore.shared
+            .readingURLUndetermined(for: item)
+    }
+
     /// The display decision for this screen now,
     /// for entrances outside the controller (the
     /// site menu's explicit actions) so they read
@@ -11730,6 +11761,17 @@ final class NovelBrowserController: ObservableObject {
     /// an episode whose saved copy was deleted is
     /// fetched and saved again on the way back.
     func goBackFromTop() {
+        // While the reading page URL is
+        // undetermined there is no body page
+        // to return to: the recorded URL and
+        // the base page fallback below both
+        // name the base page, and moving
+        // there would record it as the
+        // reading position. Stay on the
+        // contents until the update check
+        // decides the page.
+        guard !isReadingURLUndetermined
+        else { return }
         let store = NovelStore.shared
         let progress = item.flatMap {
             store.progress(for: $0)
@@ -11921,6 +11963,8 @@ final class NovelBrowserController: ObservableObject {
         guard let page, let currentURL, let item,
               !page.isDisplayCovered,
               !isBrowsingContents,
+              !isReadingURLUndetermined,
+              !page.showingFailureContent,
               !shownPageDetachedFromRegistration,
               !NovelStore.shared.isContentsURL(
                   currentURL, for: item)
@@ -12755,7 +12799,7 @@ struct NovelBarView: View {
                 controller.goPrevious()
             }
             if controller.isBrowsingContents {
-                barButton(title: "本文", systemImage: "book", enabled: true) {
+                barButton(title: "本文", systemImage: "book", enabled: !controller.isReadingURLUndetermined) {
                     controller.goBackFromTop()
                 }
             } else {
@@ -14047,6 +14091,10 @@ final class NovelPrefetchCoordinator: ObservableObject {
                     .prefetchCount(for: context))
         let count = budget.limit
         guard count > 0, item.url?.host != nil else { return }
+        SiteUpdateActivityCenter.shared
+            .noteActivity(
+                siteID: item.id,
+                activity: .prefetch)
         runningCounts[item.id, default: 0] += 1
         setProgress(
             NovelPrefetchProgress(

@@ -6313,6 +6313,50 @@ struct ContentView: View {
         return selectedTags.isSubset(of: Set(tags))
     }
 
+    private var searchQuery: String {
+        searchText.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+    }
+
+    /// The one site search judgement for every
+    /// display form, the schedule list included:
+    /// name, memo, URL and tags.
+    private func matchesSiteSearch(
+        _ item: LinkItem, tags: [String],
+        query: String
+    ) -> Bool {
+        query.isEmpty
+            || item.title
+                .localizedCaseInsensitiveContains(query)
+            || (item.memo?
+                .localizedCaseInsensitiveContains(query)
+                ?? false)
+            || item.urlString
+                .localizedCaseInsensitiveContains(query)
+            || tags.contains {
+                $0.localizedCaseInsensitiveContains(query)
+            }
+    }
+
+    /// The task counterpart of `matchesSiteSearch`:
+    /// name, memo (including this occurrence's own
+    /// memo) and tag.
+    private func matchesTaskSearch(
+        _ card: TaskCardData,
+        effective: EffectiveTaskValues,
+        query: String
+    ) -> Bool {
+        query.isEmpty
+            || effective.text
+                .localizedCaseInsensitiveContains(query)
+            || effective.memo
+                .localizedCaseInsensitiveContains(query)
+            || card.occurrence.extraMemo
+                .localizedCaseInsensitiveContains(query)
+            || effective.tag
+                .localizedCaseInsensitiveContains(query)
+    }
+
     /// Holds the sort keys of a site (and its
     /// same-URL registrations) at the values they
     /// have when its update starts. Holding a site
@@ -6473,7 +6517,7 @@ struct ContentView: View {
         todayTargetIDs: @autoclosure () -> Set<UUID>,
         applyDoneDisplay: Bool = true
     ) -> [LinkItem] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = searchQuery
         let filtered = store.sortedItems.filter { item in
             // `tagNames` trims and de-duplicates on every
             // read; read it once for both judgements.
@@ -6481,10 +6525,8 @@ struct ContentView: View {
             return item.isArchived != true &&
             matchesTagFilter(
                 tags: tags, allowsUntagged: true) &&
-            (query.isEmpty ||
-             item.title.localizedCaseInsensitiveContains(query) || (item.memo?.localizedCaseInsensitiveContains(query) ?? false) ||
-             item.urlString.localizedCaseInsensitiveContains(query) ||
-             tags.contains { $0.localizedCaseInsensitiveContains(query) })
+            matchesSiteSearch(
+                item, tags: tags, query: query)
         }
         let sorted = sortedSitesForDisplay(
             filtered, mode: sortModeRaw)
@@ -6518,7 +6560,7 @@ struct ContentView: View {
         allCards: [TaskCardData],
         todayTargetIDs: @autoclosure () -> Set<UUID>
     ) -> [TaskCardData] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = searchQuery
         let targetIDs = showingTodayRemainingOnly ? todayTargetIDs() : nil
         return allCards.filter { card in
             // `effective` rebuilds the override-applied
@@ -6529,11 +6571,9 @@ struct ContentView: View {
             matchesTagFilter(
                 tags: [effective.tag],
                 allowsUntagged: false) &&
-            (query.isEmpty ||
-             effective.text.localizedCaseInsensitiveContains(query) ||
-             effective.memo.localizedCaseInsensitiveContains(query) ||
-             card.occurrence.extraMemo.localizedCaseInsensitiveContains(query) ||
-             effective.tag.localizedCaseInsensitiveContains(query))
+            matchesTaskSearch(
+                card, effective: effective,
+                query: query)
         }
     }
 
@@ -6926,8 +6966,9 @@ struct ContentView: View {
     }
 
     /// The schedule list's entries: today's tasks and
-    /// sites under the tag bar's filter, with no
-    /// search and no 今日の残りだけ carried over, in
+    /// sites under the tag bar's filter and the same
+    /// search as the other display forms, with no
+    /// 今日の残りだけ carried over, in
     /// 直近順. Entries with a start time or an
     /// estimate gather above the entries with neither,
     /// and 済み・やらないの表示 then applies over that
@@ -6944,11 +6985,16 @@ struct ContentView: View {
     ) -> (entries: [VisibleEntry],
           summaryInputs: [ScheduleTimingInput],
           timingInputsByID: [EntryID: ScheduleTimingInput]) {
+        let query = searchQuery
         let scheduleSites = store.sortedItems.filter {
-            $0.isArchived != true
+            item in
+            let tags = item.tagNames
+            return item.isArchived != true
                 && matchesTagFilter(
-                    tags: $0.tagNames,
+                    tags: tags,
                     allowsUntagged: true)
+                && matchesSiteSearch(
+                    item, tags: tags, query: query)
         }
         let orderedResult = makeVisibleEntriesWithTimingInputs(
             // The schedule list keeps the near mixing
@@ -6960,10 +7006,14 @@ struct ContentView: View {
                 ? sortedSitesForDisplay(
                     scheduleSites, mode: sortModeRaw)
                 : scheduleSites,
-            taskCards: allCards.filter {
-                matchesTagFilter(
-                    tags: [$0.effective.tag],
-                    allowsUntagged: false)
+            taskCards: allCards.filter { card in
+                let effective = card.effective
+                return matchesTagFilter(
+                        tags: [effective.tag],
+                        allowsUntagged: false)
+                    && matchesTaskSearch(
+                        card, effective: effective,
+                        query: query)
             },
             forceNear: true,
             applyDoneDisplay: false)
@@ -8047,12 +8097,52 @@ struct ContentView: View {
                 refreshNotifications(firstLaunch: true, origin: .immediate)
             if !didRestoreStartup {
                 didRestoreStartup = true
+                // Why 最後のサイト did or did not
+                // open, in the diagnostic record:
+                // the setting, how many opened
+                // sites are held, whether the last
+                // site's record exists, whether a
+                // registration was found for it,
+                // and whether the site screen was
+                // set to open. No site name or URL.
+                // The line after the pending
+                // entrances below tells whether
+                // something closed it again, so a
+                // record that never bound to a
+                // registration, a pending entrance
+                // closing it, and the cover simply
+                // not presenting can be told apart.
+                let startupLastItem =
+                    browserSession.currentID.flatMap {
+                        id in
+                        store.items.first {
+                            $0.id == id
+                        }
+                    }
                 if startupModeRaw == "list" {
                     browserSession.clearOpened()
-                } else if startupModeRaw == "last", let id = browserSession.currentID, let item = store.items.first(where: { $0.id == id }) {
+                } else if startupModeRaw == "last",
+                          let item = startupLastItem {
                     browserSession.refreshWiFiJudgement()
                     browsingItem = item
                 }
+                PageDiagnostic.record(
+                    "起動時判定 設定=" + startupModeRaw
+                        + " 開いた件数="
+                        + String(browserSession
+                            .openedIDs.count)
+                        + " 最後の記録="
+                        + (browserSession.currentID != nil
+                            ? "あり" : "なし")
+                        + " 登録="
+                        + (startupLastItem != nil
+                            ? "あり" : "なし")
+                        + " サイト画面="
+                        + (browsingItem != nil
+                            ? "開く" : "開かない")
+                        + " ロック="
+                        + (appLockGate.isLocked
+                            ? "中" : "なし"))
             }
             if !appLockGate.isLocked { restoreSettingsAfterShortcutIfNeeded() }
                 if !didApplyInitialCategory {
@@ -8073,6 +8163,19 @@ struct ContentView: View {
                     applyPendingWatchActions()
                     applyPendingWidgetActions()
                     importShareSiteInbox()
+                    // The other half of the startup
+                    // judgement line above: whether
+                    // the site it opened is still
+                    // open after every pending
+                    // entrance has run.
+                    if startupModeRaw == "last" {
+                        PageDiagnostic.record(
+                            "起動時判定 入口処理後"
+                                + " サイト画面="
+                                + (browsingItem != nil
+                                    ? "開いている"
+                                    : "閉じている"))
+                    }
                 }
                 reconcilePoints()
                 checkHealthSteps()
@@ -10639,6 +10742,18 @@ struct ContentView: View {
         if let url = pendingLockedURL {
             pendingLockedURL = nil
             openWidgetURL(url)
+        }
+        // The startup judgement ran under the
+        // lock and its pending entrances waited
+        // until here; whether the site it opened
+        // is still open is recorded the same way
+        // as the unlocked launch.
+        if startupModeRaw == "last" {
+            PageDiagnostic.record(
+                "起動時判定 入口処理後"
+                    + " サイト画面="
+                    + (browsingItem != nil
+                        ? "開いている" : "閉じている"))
         }
     }
 
@@ -20014,6 +20129,8 @@ struct ContentView: View {
             return true
         }
         let ordinaryCheckStartedAt = Date()
+        center.noteActivity(
+            siteID: item.id, activity: .updateCheck)
         let generation = browserSession.check(
             item,
             timing: store.effectiveTiming(
@@ -21840,9 +21957,43 @@ struct BulkTagView: View {
                             .foregroundStyle(.secondary)
                     }
                     ForEach(visibleItems) { item in
+                        // The held episode numbers, read
+                        // as they stand: never recounted
+                        // and no saved page is read here.
+                        let progressText = NovelStore.shared
+                            .episodeProgressText(item)
                         Button { if selectedIDs.contains(item.id) { selectedIDs.remove(item.id) } else { selectedIDs.insert(item.id) } } label: {
-                            HStack { Image(systemName: selectedIDs.contains(item.id) ? "checkmark.circle.fill" : "circle"); Text(item.title).foregroundStyle(.primary); Spacer() }
+                            HStack(spacing: 8) {
+                                Image(systemName: selectedIDs.contains(item.id) ? "checkmark.circle.fill" : "circle")
+                                // A long name is cut so the
+                                // episode numbers at the
+                                // right end always show in
+                                // full.
+                                Text(item.title)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                    .frame(
+                                        maxWidth: .infinity,
+                                        alignment: .leading)
+                                if let progressText {
+                                    Text(progressText)
+                                        .font(.caption
+                                            .monospacedDigit())
+                                        .foregroundStyle(
+                                            .secondary)
+                                        .lineLimit(1)
+                                        .fixedSize(
+                                            horizontal: true,
+                                            vertical: false)
+                                        .layoutPriority(1)
+                                }
+                            }
                         }
+                        .accessibilityLabel(
+                            progressText.map {
+                                "\(item.title) ページ数 \($0)"
+                            } ?? item.title)
                     }
                 } header: {
                     HStack {
@@ -21874,9 +22025,22 @@ struct BulkTagView: View {
             .navigationTitle("一括タグ付け")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("キャンセル") { dismiss() } }
+                // Applied tags are already saved, so
+                // leaving is 閉じる, not キャンセル.
+                ToolbarItem(placement: .cancellationAction) { Button("閉じる") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("適用") { onApply(selectedIDs, selectedTags); dismiss() }
+                    // Applying keeps this screen open so
+                    // the same tags can go onto the next
+                    // sites: only the site selection is
+                    // cleared, the tag selection stays.
+                    // Clearing every site also means a
+                    // site hidden by 処理済みを非表示
+                    // after applying can never be
+                    // re-applied while invisible.
+                    Button("適用") {
+                        onApply(selectedIDs, selectedTags)
+                        selectedIDs = []
+                    }
                         .disabled(selectedIDs.isEmpty || selectedTags.isEmpty)
                 }
             }
@@ -21894,6 +22058,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.144", ["小説画面右上の再読み込みボタンで続き位置が1話目へ戻らないよう、登録済み小説では「このサイトを更新」と同じ処理を行うようにしました。", "更新や本文テキスト抽出の途中で端末の熱状態が変わったとき、診断記録に実行中・順番待ち・通信中・抽出中・抽出待ちと作業内容を残すようにしました。", "起動時に「最後のサイト」が開かない原因を調べられるよう、起動時判定と入口処理後の状態を診断記録に残すようにしました。", "予定一覧でも検索でサイトとタスクを絞り込み、積み上げ・空き時間・合計などを表示されている分だけで計算するようにしました。", "一括タグ付けで「適用」を押しても画面を閉じず、サイトの選択だけを外して続けてタグ付けできるようにしました。", "一括タグ付け画面の小説サイトに、現在の話数と総数、必要なときは保存済みの先も表示するようにしました。"]),
         ("7.143", ["予定一覧では、開始中のものを一番上に実際の開始時刻順で表示するようにしました。", "予定一覧で時間帯が重なっているものは、右端の縦線を赤く表示するようにしました。"]),
         ("7.142", ["小説の登録直後や画面を開き直したときも、選んだ表示方法で表示するようにしました。", "診断記録に、先取りで新しく保存できたページ数を出すようにしました。", "診断記録に、更新に失敗した理由の内訳を出すようにしました。"]),
         ("7.141", ["『サイトを全更新する（裏）』を再開し、制限時間の中で進められる分だけ確認と先取りを行うようにしました。", "設定のデータ画面で、お掃除確認の計算中もスクロールできるようにしました。", "更新中のサイトを一覧で確認して止められるようにし、コンテンツ取得失敗の画面に取得した話数を表示するようにしました。"]),
@@ -27304,7 +27469,7 @@ enum PageDiagnostic {
         var lines = (UserDefaults.standard.string(forKey: key) ?? "")
             .split(separator: "\n").map(String.init)
         lines.append("\(formatter.string(from: Date())) \(line)")
-        if lines.count > 20 {
+        if lines.count > DiagnosticLogLimit.maxLines {
             // The bulk start/end lines carry the
             // counts a slow update is judged by; a
             // large run writes enough per-site
@@ -27314,15 +27479,24 @@ enum PageDiagnostic {
             // The newest of each bulk line: start,
             // end, and the breakdown / writes /
             // access lines that follow the end.
+            // The newest thermal-change and
+            // startup-judgement lines are kept the
+            // same way, so one change stays one
+            // record and is not pushed out by the
+            // per-site lines around it.
             let keep = [
                 "一括開始", "一括終了", "一括内訳",
-                "一括書き込み", "一括アクセス"
+                "一括書き込み", "一括アクセス",
+                "熱状態", "起動時判定"
             ].compactMap { marker in
                 lines.last { $0.contains(marker) }
             }
             let rest = lines.filter { !keep.contains($0) }
             lines = keep + Array(
-                rest.suffix(max(0, 20 - keep.count)))
+                rest.suffix(max(
+                    0,
+                    DiagnosticLogLimit.maxLines
+                        - keep.count)))
         }
         UserDefaults.standard.set(lines.joined(separator: "\n"), forKey: key)
     }
@@ -32091,7 +32265,27 @@ struct BrowserView: View {
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
-                        if needsNetworkConfirmation() {
+                        if isNovel
+                            && !isUnregisteredPreview {
+                            // A registered novel: this
+                            // button is the shortcut for
+                            // the menu's このサイトを更新,
+                            // the same entrance, so the
+                            // reading position never
+                            // moves. Reloading the shown
+                            // address instead fetched
+                            // the base page out of the
+                            // undetermined-position fixed
+                            // display and overwrote the
+                            // position with episode 1.
+                            if requestSiteUpdate(
+                                latestItem(currentItem.id)
+                                    ?? currentItem)
+                                == .needsAccessConfirmation {
+                                showingSiteUpdateAccessPrompt =
+                                    true
+                            }
+                        } else if needsNetworkConfirmation() {
                             showingReloadAccessPrompt = true
                         } else {
                             page.loadFromNetwork()
@@ -32106,6 +32300,9 @@ struct BrowserView: View {
                         isNovel: isNovel,
                         isUnregisteredPreview:
                             isUnregisteredPreview,
+                        isReadingURLUndetermined:
+                            novelController
+                                .isReadingURLUndetermined,
                         controller: novelController,
                         page: page,
                         onUpdateItem: onUpdateItem,
@@ -32148,7 +32345,26 @@ struct BrowserView: View {
                 set: { if !$0 { page.needsAccessPrompt = false } }
             )) {
                 Button("やめる", role: .cancel) { page.needsAccessPrompt = false }
-                Button("アクセスする") { page.loadFromNetwork() }
+                Button("アクセスする") {
+                    if isNovel
+                        && !isUnregisteredPreview {
+                        // Same entrance as the
+                        // reload button: reloading
+                        // the shown address could
+                        // fetch the fixed display's
+                        // base page and overwrite
+                        // the reading position.
+                        if requestSiteUpdate(
+                            latestItem(currentItem.id)
+                                ?? currentItem)
+                            == .needsAccessConfirmation {
+                            showingSiteUpdateAccessPrompt =
+                                true
+                        }
+                    } else {
+                        page.loadFromNetwork()
+                    }
+                }
             } message: {
                 Text("キャッシュに表示できる内容がありません。サーバーへアクセスしますか？")
             }
@@ -32465,9 +32681,18 @@ private struct BrowserSiteTitleView: View {
                                vertical: true)
             }
             .frame(maxHeight: 180)
-            if isNovel, let pageURL = controller.currentPageURL {
+            if isNovel,
+               !controller.isReadingURLUndetermined,
+               let pageURL = controller.currentPageURL {
                 // The same two buttons in the same
-                // order, registered or not. There is
+                // order, registered or not. While
+                // the reading page URL is
+                // undetermined the shown address
+                // is the fixed display's base
+                // page, not a page being read, so
+                // neither button (nor the link
+                // judgement of that fixed page)
+                // is offered. There is
                 // no generic このページを登録する on
                 // the novel screen: registering the
                 // shown page as another new site from
@@ -32636,6 +32861,8 @@ private struct BrowserSiteMenuView: View, Equatable {
                 == rhs.globalPageZoom
             && lhs.novelFontScale
                 == rhs.novelFontScale
+            && lhs.isReadingURLUndetermined
+                == rhs.isReadingURLUndetermined
     }
     let item: LinkItem
     let isNovel: Bool
@@ -32646,6 +32873,17 @@ private struct BrowserSiteMenuView: View, Equatable {
     /// entrance is the title popup's two buttons,
     /// so the two places cannot drift apart.
     let isUnregisteredPreview: Bool
+    /// While the reading page URL is
+    /// undetermined, the shown address is the
+    /// fixed display's base page: the items
+    /// that act on the shown page (表示切替,
+    /// 本文テキストをコピー / サンプル,
+    /// テキスト抽出, HTML再取得, HTML削除)
+    /// are not offered, so none of them can
+    /// target the base page. Passed in and
+    /// compared above, so the menu rebuilds
+    /// when the page is decided.
+    let isReadingURLUndetermined: Bool
     /// Held without observing, like the rest of this
     /// menu: labels read the controller's current
     /// state when the menu opens, and its publishes
@@ -32715,6 +32953,7 @@ private struct BrowserSiteMenuView: View, Equatable {
         -> OpenedSavedState?
     {
         guard isNovel, !isUnregisteredPreview,
+              !isReadingURLUndetermined,
               let pageURL = controller.currentPageURL
         else { return nil }
         let site = freshItem
@@ -32751,6 +32990,7 @@ private struct BrowserSiteMenuView: View, Equatable {
     /// shows the current items.
     private var menuSavedState: OpenedSavedState? {
         guard isNovel, !isUnregisteredPreview,
+              !isReadingURLUndetermined,
               let pageURL = controller.currentPageURL
         else { return nil }
         if let openedSavedState,
@@ -32871,7 +33111,8 @@ private struct BrowserSiteMenuView: View, Equatable {
                     novelFontSizeMenu
                 }
                 zoomMenu
-                if isNovel, !isUnregisteredPreview {
+                if isNovel, !isUnregisteredPreview,
+                   !isReadingURLUndetermined {
                     Divider()
                     displaySwitchMenu
                 }
@@ -32924,12 +33165,14 @@ private struct BrowserSiteMenuView: View, Equatable {
                                 systemImage: "doc.on.doc")
                         }
                     }
-                    Button {
-                        showingNovelTextSample = true
-                    } label: {
-                        Label(
-                            "本文テキストのサンプル",
-                            systemImage: "text.magnifyingglass")
+                    if !isReadingURLUndetermined {
+                        Button {
+                            showingNovelTextSample = true
+                        } label: {
+                            Label(
+                                "本文テキストのサンプル",
+                                systemImage: "text.magnifyingglass")
+                        }
                     }
                     if let state = savedState {
                         let pageURL = state.pageURL
@@ -33107,7 +33350,8 @@ private struct BrowserSiteMenuView: View, Equatable {
                     captureOpenedSavedState()
                 })
             .sheet(isPresented: $showingNovelTextSample) {
-                if let pageURL = openedSavedState?
+                if !isReadingURLUndetermined,
+                   let pageURL = openedSavedState?
                     .pageURL
                     ?? controller.currentPageURL {
                     NovelTextSampleView(
@@ -33121,7 +33365,8 @@ private struct BrowserSiteMenuView: View, Equatable {
             ) {
                 Button("キャンセル", role: .cancel) {}
                 Button("削除する", role: .destructive) {
-                    guard let pageURL = openedSavedState?
+                    guard !isReadingURLUndetermined,
+                          let pageURL = openedSavedState?
                         .pageURL
                         ?? controller.currentPageURL
                     else { return }
