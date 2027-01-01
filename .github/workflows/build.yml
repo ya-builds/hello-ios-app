@@ -102,7 +102,8 @@ jobs:
           ASSETS=(HelloApp.ipa icon/AppIcon-1024.png)
 
           cat > release-notes.md <<'NOTES'
-          - 更新を途中で止めた場合でも、保存できたページがあれば行の最終確認日時に反映するようにしました。
+          - 続き位置のURLが未確定の小説を辿る取得も、先取り件数の中で数えるようにしました。
+          - コンテンツ取得失敗の画面で更新中のとき、ぐるぐると『現在、コンテンツを更新しています。』を表示するようにしました。
           NOTES
 
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -147,13 +148,13 @@ jobs:
                       "bundleIdentifier": "com.example.helloapp",
                       "developerName": "ya-builds",
                       "subtitle": "毎日ちょっとずつでもやっていこう",
-                      "localizedDescription": "更新を途中で止めた場合でも、保存できたページがあれば行の最終確認日時に反映するようにしました。",
+                      "localizedDescription": "続き位置のURLが未確定の小説を辿る取得も、先取り件数の中で数えるようにしました。\nコンテンツ取得失敗の画面で更新中のとき、ぐるぐると『現在、コンテンツを更新しています。』を表示するようにしました。",
                       "iconURL": icon_url,
                       "tintColor": "14B8A6",
                       "version": version,
                       "buildVersion": build,
                       "versionDate": date,
-                      "versionDescription": "更新を途中で止めた場合でも、保存できたページがあれば行の最終確認日時に反映するようにしました。",
+                      "versionDescription": "続き位置のURLが未確定の小説を辿る取得も、先取り件数の中で数えるようにしました。\nコンテンツ取得失敗の画面で更新中のとき、ぐるぐると『現在、コンテンツを更新しています。』を表示するようにしました。",
                       "downloadURL": download_url,
                       "size": size,
                       "versions": [
@@ -161,7 +162,7 @@ jobs:
                               "version": version,
                               "buildVersion": build,
                               "date": date,
-                              "localizedDescription": "更新を途中で止めた場合でも、保存できたページがあれば行の最終確認日時に反映するようにしました。",
+                              "localizedDescription": "続き位置のURLが未確定の小説を辿る取得も、先取り件数の中で数えるようにしました。\nコンテンツ取得失敗の画面で更新中のとき、ぐるぐると『現在、コンテンツを更新しています。』を表示するようにしました。",
                               "downloadURL": download_url,
                               "size": size,
                             "sha256": sha256,
