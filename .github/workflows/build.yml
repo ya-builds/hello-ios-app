@@ -102,9 +102,8 @@ jobs:
           ASSETS=(HelloApp.ipa icon/AppIcon-1024.png)
 
           cat > release-notes.md <<'NOTES'
-          - 小説の登録直後や画面を開き直したときも、選んだ表示方法で表示するようにしました。
-          - 診断記録に、先取りで新しく保存できたページ数を出すようにしました。
-          - 診断記録に、更新に失敗した理由の内訳を出すようにしました。
+          - 予定一覧では、開始中のものを一番上に実際の開始時刻順で表示するようにしました。
+          - 予定一覧で時間帯が重なっているものは、右端の縦線を赤く表示するようにしました。
           NOTES
 
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -149,13 +148,13 @@ jobs:
                       "bundleIdentifier": "com.example.helloapp",
                       "developerName": "ya-builds",
                       "subtitle": "毎日ちょっとずつでもやっていこう",
-                      "localizedDescription": "小説の登録直後や画面を開き直したときも、選んだ表示方法で表示するようにしました。\n診断記録に、先取りで新しく保存できたページ数を出すようにしました。\n診断記録に、更新に失敗した理由の内訳を出すようにしました。",
+                      "localizedDescription": "予定一覧では、開始中のものを一番上に実際の開始時刻順で表示するようにしました。\n予定一覧で時間帯が重なっているものは、右端の縦線を赤く表示するようにしました。",
                       "iconURL": icon_url,
                       "tintColor": "14B8A6",
                       "version": version,
                       "buildVersion": build,
                       "versionDate": date,
-                      "versionDescription": "小説の登録直後や画面を開き直したときも、選んだ表示方法で表示するようにしました。\n診断記録に、先取りで新しく保存できたページ数を出すようにしました。\n診断記録に、更新に失敗した理由の内訳を出すようにしました。",
+                      "versionDescription": "予定一覧では、開始中のものを一番上に実際の開始時刻順で表示するようにしました。\n予定一覧で時間帯が重なっているものは、右端の縦線を赤く表示するようにしました。",
                       "downloadURL": download_url,
                       "size": size,
                       "versions": [
@@ -163,7 +162,7 @@ jobs:
                               "version": version,
                               "buildVersion": build,
                               "date": date,
-                              "localizedDescription": "小説の登録直後や画面を開き直したときも、選んだ表示方法で表示するようにしました。\n診断記録に、先取りで新しく保存できたページ数を出すようにしました。\n診断記録に、更新に失敗した理由の内訳を出すようにしました。",
+                              "localizedDescription": "予定一覧では、開始中のものを一番上に実際の開始時刻順で表示するようにしました。\n予定一覧で時間帯が重なっているものは、右端の縦線を赤く表示するようにしました。",
                               "downloadURL": download_url,
                               "size": size,
                             "sha256": sha256,
