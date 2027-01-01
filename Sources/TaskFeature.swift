@@ -3191,6 +3191,55 @@ final class TaskStore: ObservableObject {
                 usesFrozenDefinition: usesFrozenDefinition(
                     occurrence))
         }
+
+        /// Lookup dictionaries for building many cards
+        /// at once, so each occurrence does not scan
+        /// the definitions and frozen versions again.
+        /// Definitions keep `definition(id:)`'s order:
+        /// active first, then deleted, first match
+        /// winning in each.
+        func cardLookups() -> (
+            definitionsByID: [UUID: TaskDefinition],
+            versionsByID: [UUID: TaskDefinitionVersion]
+        ) {
+            (
+                definitionsByID: Dictionary(
+                    allDefinitions.map { ($0.id, $0) },
+                    uniquingKeysWith: { first, _ in first }),
+                versionsByID: Dictionary(
+                    versions.map { ($0.id, $0) },
+                    uniquingKeysWith: { first, _ in first }))
+        }
+
+        /// `card(for:)` through `cardLookups()`: the
+        /// same display definition (frozen version
+        /// first, photo override applied) and the
+        /// same frozen judgement, by dictionary.
+        func card(
+            for occurrence: TaskOccurrence,
+            definitionsByID: [UUID: TaskDefinition],
+            versionsByID: [UUID: TaskDefinitionVersion]
+        ) -> TaskCardData? {
+            var definition: TaskDefinition?
+            var usesFrozen = false
+            if let versionID = occurrence.frozenVersionID,
+               let version = versionsByID[versionID] {
+                definition = version.definition
+                usesFrozen = true
+            } else {
+                definition = definitionsByID[
+                    occurrence.definitionID]
+            }
+            if occurrence.overridePhotoSet == true {
+                definition?.photoFileName =
+                    occurrence.overridePhotoFileName
+            }
+            guard let definition else { return nil }
+            return TaskCardData(
+                occurrence: occurrence,
+                definition: definition,
+                usesFrozenDefinition: usesFrozen)
+        }
     }
 
     /// `generateOnInit: false` is for the background day-rollover
@@ -5660,12 +5709,16 @@ final class TaskStore: ObservableObject {
     func futureOccurrenceCards(now: Date = Date()) -> [TaskCardData] {
         let logicalToday = dayBoundary.logicalDate(for: now)
         let state = currentState
+        let lookups = state.cardLookups()
         return occurrences.compactMap { occurrence in
             // A future occurrence left behind by a deleted
             // definition stays in this list, frozen.
             guard occurrence.status == .pending,
                   occurrence.effectiveDay > logicalToday,
-                  let card = state.card(for: occurrence),
+                  let card = state.card(
+                    for: occurrence,
+                    definitionsByID: lookups.definitionsByID,
+                    versionsByID: lookups.versionsByID),
                   card.effective.hasScheduledDate
             else { return nil }
             return card
@@ -5685,11 +5738,15 @@ final class TaskStore: ObservableObject {
     func pastOccurrenceCards(now: Date = Date()) -> [TaskCardData] {
         let logicalToday = dayBoundary.logicalDate(for: now)
         let state = currentState
+        let lookups = state.cardLookups()
         return occurrences.compactMap { occurrence in
             guard let finishedDay = occurrence.finishedDay,
                   finishedDay < logicalToday
             else { return nil }
-            return state.card(for: occurrence)
+            return state.card(
+                for: occurrence,
+                definitionsByID: lookups.definitionsByID,
+                versionsByID: lookups.versionsByID)
         }.sorted {
             let lhsDay = $0.occurrence.finishedDay ?? .distantPast
             let rhsDay = $1.occurrence.finishedDay ?? .distantPast
@@ -5851,8 +5908,16 @@ final class TaskStore: ObservableObject {
         let boundary = dayBoundary
         let logicalToday = boundary.logicalDate(for: now)
         let state = currentState
+        // One dictionary build for every card below,
+        // instead of scanning the definitions and
+        // frozen versions once per occurrence.
+        let lookups = state.cardLookups()
         let result = occurrences.compactMap { occurrence -> TaskCardData? in
-            guard let card = state.card(for: occurrence) else {
+            guard let card = state.card(
+                for: occurrence,
+                definitionsByID: lookups.definitionsByID,
+                versionsByID: lookups.versionsByID)
+            else {
                 return nil
             }
             let scheduledDay = occurrence.effectiveDay
@@ -5883,48 +5948,59 @@ final class TaskStore: ObservableObject {
             // having been deleted since.
             return card
         }
-        return result.sorted { lhs, rhs in
-            // Dated tasks first, then dateless tasks (the
-            // caller puts sites after both). Dateless tasks
-            // keep creation order.
-            let lhsDateless = !lhs.effective.hasScheduledDate
-            let rhsDateless = !rhs.effective.hasScheduledDate
-            if lhsDateless != rhsDateless { return rhsDateless }
-            if lhsDateless {
-                if lhs.definition.createdAt != rhs.definition.createdAt {
-                    return lhs.definition.createdAt
-                        < rhs.definition.createdAt
-                }
-                if lhs.occurrence.scheduledDay
-                    != rhs.occurrence.scheduledDay {
-                    return lhs.occurrence.scheduledDay
-                        < rhs.occurrence.scheduledDay
-                }
-                return lhs.id.uuidString < rhs.id.uuidString
-            }
-            let lhsDay = lhs.occurrence.effectiveDay
-            let rhsDay = rhs.occurrence.effectiveDay
-            if lhsDay != rhsDay { return lhsDay < rhsDay }
-            // Tasks without a start time sort at the day's start.
-            // The start time is each occurrence's effective one.
-            let lhsEffective = lhs.effective
-            let rhsEffective = rhs.effective
-            let lhsStart = lhsEffective.hasStartTime
-                ? boundary.notificationStart(scheduledDay: lhsDay,
-                                             hour: lhsEffective.hour,
-                                             minute: lhsEffective.minute)
-                : boundary.actualStart(ofLogicalDay: lhsDay)
-            let rhsStart = rhsEffective.hasStartTime
-                ? boundary.notificationStart(scheduledDay: rhsDay,
-                                             hour: rhsEffective.hour,
-                                             minute: rhsEffective.minute)
-                : boundary.actualStart(ofLogicalDay: rhsDay)
-            if lhsStart != rhsStart { return lhsStart < rhsStart }
-            if lhs.definition.createdAt != rhs.definition.createdAt {
-                return lhs.definition.createdAt < rhs.definition.createdAt
-            }
-            return lhs.id.uuidString < rhs.id.uuidString
+        // Sort keys built once per card: the comparator
+        // used to rebuild each card's effective values
+        // and start moment on every comparison. The
+        // order itself is unchanged. Dated tasks first,
+        // then dateless tasks (the caller puts sites
+        // after both); dateless tasks keep creation
+        // order. Tasks without a start time sort at
+        // the day's start; the start time is each
+        // occurrence's effective one.
+        let keyed = result.map { card in
+            let effective = card.effective
+            let day = card.occurrence.effectiveDay
+            let start = effective.hasStartTime
+                ? boundary.notificationStart(
+                    scheduledDay: day,
+                    hour: effective.hour,
+                    minute: effective.minute)
+                : boundary.actualStart(ofLogicalDay: day)
+            return (card: card,
+                    dateless: !effective.hasScheduledDate,
+                    day: day,
+                    start: start)
         }
+        return keyed.sorted { lhs, rhs in
+            if lhs.dateless != rhs.dateless {
+                return rhs.dateless
+            }
+            if lhs.dateless {
+                if lhs.card.definition.createdAt
+                    != rhs.card.definition.createdAt {
+                    return lhs.card.definition.createdAt
+                        < rhs.card.definition.createdAt
+                }
+                if lhs.card.occurrence.scheduledDay
+                    != rhs.card.occurrence.scheduledDay {
+                    return lhs.card.occurrence.scheduledDay
+                        < rhs.card.occurrence.scheduledDay
+                }
+                return lhs.card.id.uuidString
+                    < rhs.card.id.uuidString
+            }
+            if lhs.day != rhs.day { return lhs.day < rhs.day }
+            if lhs.start != rhs.start {
+                return lhs.start < rhs.start
+            }
+            if lhs.card.definition.createdAt
+                != rhs.card.definition.createdAt {
+                return lhs.card.definition.createdAt
+                    < rhs.card.definition.createdAt
+            }
+            return lhs.card.id.uuidString
+                < rhs.card.id.uuidString
+        }.map(\.card)
     }
 
     // MARK: Occurrence actions

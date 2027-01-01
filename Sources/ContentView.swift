@@ -3120,7 +3120,21 @@ enum DisplayMode: String, CaseIterable {
     case card
     case simple
     case schedule
+    /// The one-row bookshelf. The stored value
+    /// stays "bookshelf", so people who chose
+    /// 本棚 before the split keep this form and
+    /// older backups restore as 本棚1段.
     case bookshelf
+    case bookshelf2
+
+    var isBookshelf: Bool {
+        self == .bookshelf || self == .bookshelf2
+    }
+
+    /// Shelf rows for the bookshelf forms.
+    var bookshelfRows: Int {
+        self == .bookshelf2 ? 2 : 1
+    }
 
     var label: String {
         // Choice names and order live in AppSettings (表示形式).
@@ -3133,7 +3147,8 @@ enum DisplayMode: String, CaseIterable {
         case .card: return "square.grid.2x2"
         case .simple: return "list.bullet.rectangle"
         case .schedule: return "clock"
-        case .bookshelf: return "books.vertical"
+        case .bookshelf, .bookshelf2:
+            return "books.vertical"
         }
     }
     var next: DisplayMode {
@@ -3142,7 +3157,8 @@ enum DisplayMode: String, CaseIterable {
         case .card: return .simple
         case .simple: return .schedule
         case .schedule: return .bookshelf
-        case .bookshelf: return .list
+        case .bookshelf: return .bookshelf2
+        case .bookshelf2: return .list
         }
     }
 }
@@ -5183,6 +5199,48 @@ final class CardFrameStore {
     var frames: [CGRect] = []
 }
 
+/// The list/card area's frame and its last entry's
+/// frame, for the blank-area judgement below.
+struct ListContainerFramePreferenceKey: PreferenceKey {
+    static var defaultValue: CGRect? = nil
+    static func reduce(
+        value: inout CGRect?, nextValue: () -> CGRect?
+    ) {
+        value = nextValue() ?? value
+    }
+}
+
+struct LastEntryFrame: Equatable {
+    var id: String
+    var frame: CGRect
+}
+
+struct LastEntryFramePreferenceKey: PreferenceKey {
+    static var defaultValue: LastEntryFrame? = nil
+    static func reduce(
+        value: inout LastEntryFrame?,
+        nextValue: () -> LastEntryFrame?
+    ) {
+        value = nextValue() ?? value
+    }
+}
+
+/// Scroll position of the list/card area, held in a
+/// plain reference-type box like `CardFrameStore`:
+/// rows report appearing / disappearing and the
+/// last entry reports its frame here, and writing
+/// must not redraw the list while scrolling.
+/// Nothing renders from this box; the one reader
+/// is the entries-count change judgement, which
+/// decides whether the position was left below
+/// the rows when the displayed count shrank.
+final class ListScrollBox {
+    /// Index of each instantiated entry, by entry ID.
+    var visibleIndexByID: [String: Int] = [:]
+    var containerFrame: CGRect?
+    var lastEntryFrame: LastEntryFrame?
+}
+
 /// Character tap area that lets taps through to a list/card row
 /// underneath: it only receives the tap where no card is present,
 /// so card operations always win over the character speech bubble.
@@ -5697,6 +5755,9 @@ struct ContentView: View {
     /// counting, done only when its inputs
     /// change, never per fetched page.
     @State private var listSnapshotBox = ListSnapshotBox()
+    /// List/card scroll position for the blank-area
+    /// judgement, in the same non-redrawing box kind.
+    @State private var listScrollBox = ListScrollBox()
     /// Snapshot rebuilds counted when the
     /// running batch began, for its diagnostic.
     @State private var checkBatchListRebuildsAtStart = 0
@@ -5865,12 +5926,19 @@ struct ContentView: View {
     private func matchesTagFilter(
         tags: [String], allowsUntagged: Bool
     ) -> Bool {
-        let selectedMatches = showUntaggedOnly
-            ? (allowsUntagged && tags.isEmpty)
-            : selectedTags.isSubset(of: Set(tags))
-        return selectedMatches
-            && (!selectedTags.isEmpty || showUntaggedOnly
-                || store.isShownInAll(tags: tags))
+        // The same judgement as before, split so the
+        // common 「すべて」 case builds no set per entry:
+        // with nothing selected every entry matches the
+        // selection, and only the すべて exclusion
+        // decides. A selection (or なし) decides alone,
+        // with no exclusion on top.
+        if showUntaggedOnly {
+            return allowsUntagged && tags.isEmpty
+        }
+        if selectedTags.isEmpty {
+            return store.isShownInAll(tags: tags)
+        }
+        return selectedTags.isSubset(of: Set(tags))
     }
 
     /// Holds the sort keys of a site (and its
@@ -6032,13 +6100,16 @@ struct ContentView: View {
     ) -> [LinkItem] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let filtered = store.sortedItems.filter { item in
-            item.isArchived != true &&
+            // `tagNames` trims and de-duplicates on every
+            // read; read it once for both judgements.
+            let tags = item.tagNames
+            return item.isArchived != true &&
             matchesTagFilter(
-                tags: item.tagNames, allowsUntagged: true) &&
+                tags: tags, allowsUntagged: true) &&
             (query.isEmpty ||
              item.title.localizedCaseInsensitiveContains(query) || (item.memo?.localizedCaseInsensitiveContains(query) ?? false) ||
              item.urlString.localizedCaseInsensitiveContains(query) ||
-             item.tagNames.contains { $0.localizedCaseInsensitiveContains(query) })
+             tags.contains { $0.localizedCaseInsensitiveContains(query) })
         }
         let sorted = sortedSitesForDisplay(
             filtered, mode: sortModeRaw)
@@ -6075,16 +6146,19 @@ struct ContentView: View {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let targetIDs = showingTodayRemainingOnly ? todayTargetIDs() : nil
         return allCards.filter { card in
-            (targetIDs?.contains(card.id) ?? true) &&
+            // `effective` rebuilds the override-applied
+            // values on every read; read it once.
+            let effective = card.effective
+            return (targetIDs?.contains(card.id) ?? true) &&
             (!showingTodayRemainingOnly || card.isRemainingToday) &&
             matchesTagFilter(
-                tags: [card.effective.tag],
+                tags: [effective.tag],
                 allowsUntagged: false) &&
             (query.isEmpty ||
-             card.effective.text.localizedCaseInsensitiveContains(query) ||
-             card.effective.memo.localizedCaseInsensitiveContains(query) ||
+             effective.text.localizedCaseInsensitiveContains(query) ||
+             effective.memo.localizedCaseInsensitiveContains(query) ||
              card.occurrence.extraMemo.localizedCaseInsensitiveContains(query) ||
-             card.effective.tag.localizedCaseInsensitiveContains(query))
+             effective.tag.localizedCaseInsensitiveContains(query))
         }
     }
 
@@ -6232,9 +6306,28 @@ struct ContentView: View {
         forceNear: Bool = false,
         applyDoneDisplay: Bool = true
     ) -> [VisibleEntry] {
+        makeVisibleEntriesWithTimingInputs(
+            items: items, taskCards: taskCards,
+            forceNear: forceNear,
+            applyDoneDisplay: applyDoneDisplay).entries
+    }
+
+    /// The same ordering, also handing back each
+    /// entry's timing input as built for the 直近順
+    /// judgement, so the schedule list's summary and
+    /// timelines read the same inputs instead of
+    /// building every entry's again. Empty when the
+    /// ordering built none (not 直近順).
+    private func makeVisibleEntriesWithTimingInputs(
+        items: [LinkItem], taskCards: [TaskCardData],
+        forceNear: Bool = false,
+        applyDoneDisplay: Bool = true
+    ) -> (entries: [VisibleEntry],
+          timingInputsByID: [String: ScheduleTimingInput]) {
         var entries = taskCards.map(VisibleEntry.task) + items.map(VisibleEntry.site)
         let nearOrdering = forceNear || sortModeRaw == "near"
             || sortModeRaw == "nearUpdated"
+        var timingInputsByID: [String: ScheduleTimingInput] = [:]
         if nearOrdering {
             // 直近順 mixes tasks and sites, using the same
             // range/priority rule as the Live Activity and the
@@ -6258,6 +6351,7 @@ struct ContentView: View {
                 uniqueKeysWithValues: entries.map {
                     ($0.id, scheduleTimingInput(for: $0))
                 })
+            timingInputsByID = inputsByID
             func input(of entry: VisibleEntry)
                 -> ScheduleTimingInput {
                 // Every entry is in the dictionary,
@@ -6322,11 +6416,14 @@ struct ContentView: View {
                 },
                 deadlineAt: deadlineAt)
         }
-        return applyDoneDisplay
+        let ordered = applyDoneDisplay
             ? applyingDoneDisplay(
                 to: entries,
-                sortFinishedByPosition: nearOrdering)
+                sortFinishedByPosition: nearOrdering,
+                timingInputsByID: timingInputsByID)
             : entries
+        return (entries: ordered,
+                timingInputsByID: timingInputsByID)
     }
 
     /// 済み・やらないの表示, shared by every display
@@ -6342,7 +6439,8 @@ struct ContentView: View {
     /// forms do everywhere.
     private func applyingDoneDisplay(
         to entries: [VisibleEntry],
-        sortFinishedByPosition: Bool
+        sortFinishedByPosition: Bool,
+        timingInputsByID: [String: ScheduleTimingInput] = [:]
     ) -> [VisibleEntry] {
         switch doneDisplayState {
         case .hidden:
@@ -6359,7 +6457,8 @@ struct ContentView: View {
             if sortFinishedByPosition {
                 let positions = finished.map {
                     positionTime(
-                        of: scheduleTimingInput(for: $0),
+                        of: timingInputsByID[$0.id]
+                            ?? scheduleTimingInput(for: $0),
                         gatheredBelow: true)
                 }
                 finished = finished.enumerated().sorted {
@@ -6447,14 +6546,15 @@ struct ContentView: View {
     private func makeScheduleEntries(
         allCards: [TaskCardData]
     ) -> (entries: [VisibleEntry],
-          summaryInputs: [ScheduleTimingInput]) {
+          summaryInputs: [ScheduleTimingInput],
+          timingInputsByID: [String: ScheduleTimingInput]) {
         let scheduleSites = store.sortedItems.filter {
             $0.isArchived != true
                 && matchesTagFilter(
                     tags: $0.tagNames,
                     allowsUntagged: true)
         }
-        let ordered = makeVisibleEntries(
+        let orderedResult = makeVisibleEntriesWithTimingInputs(
             // The schedule list keeps the near mixing
             // whatever the sort setting says; with
             // 直近順（更新日時） chosen, its sites enter
@@ -6471,8 +6571,15 @@ struct ContentView: View {
             },
             forceNear: true,
             applyDoneDisplay: false)
+        let ordered = orderedResult.entries
+        // The inputs the ordering already built, read
+        // back per entry instead of built again here,
+        // in the 済み・やらないの表示 below, and again
+        // for the snapshot's timelines.
+        let timingInputsByID = orderedResult.timingInputsByID
         let inputs = ordered.map {
-            scheduleTimingInput(for: $0)
+            timingInputsByID[$0.id]
+                ?? scheduleTimingInput(for: $0)
         }
         let pairs = Array(zip(ordered, inputs))
         let upperPairs = pairs.filter { $0.1.isUpper }
@@ -6481,9 +6588,11 @@ struct ContentView: View {
             entries: applyingDoneDisplay(
                 to: upperPairs.map { $0.0 }
                     + lowerPairs.map { $0.0 },
-                sortFinishedByPosition: true),
+                sortFinishedByPosition: true,
+                timingInputsByID: timingInputsByID),
             summaryInputs: upperPairs.map { $0.1 }
-                + lowerPairs.map { $0.1 })
+                + lowerPairs.map { $0.1 },
+            timingInputsByID: timingInputsByID)
     }
 
     /// Everything one list render needs, gathered once.
@@ -6627,14 +6736,24 @@ struct ContentView: View {
         // same set.
         let allCards = taskStore.visibleCards()
         let badgeTags = todayBadgeTags
-        let targets = makeBadgeTargetItems(tags: badgeTags)
+        // Targets, optional sites and their counts in
+        // one pass, instead of a scan per set and
+        // another per count below.
+        let targetSets = makeBadgeAndOptionalTargetItems(
+            tags: badgeTags, counts: true)
+        let targets = targetSets.targets
         let taskTargets = makeBadgeTargetTaskCards(
             allCards: allCards, tags: badgeTags)
-        let optionalItems = makeOptionalTargetItems(
-            tags: badgeTags)
-        let items = filteredVisibleItems(
-            todayTargetIDs: Set(targets.map(\.id)),
-            applyDoneDisplay: false)
+        // The schedule list builds its entries from
+        // the registrations itself and shows no
+        // fetch-condition label, so the filtered
+        // items and their labels are not built there
+        // at all. The bookshelf shows no label either.
+        let items = displayMode == .schedule
+            ? []
+            : filteredVisibleItems(
+                todayTargetIDs: Set(targets.map(\.id)),
+                applyDoneDisplay: false)
         let taskCards = filteredVisibleTaskCards(
             allCards: allCards,
             todayTargetIDs: Set(taskTargets.map(\.id)))
@@ -6645,19 +6764,43 @@ struct ContentView: View {
             ?? makeVisibleEntries(
                 items: items, taskCards: taskCards)
         let counts = makeTagCounts(allCards: allCards)
-        let timings = store.effectiveTimings(
-            for: items, global: globalCheckTiming)
         var timingLabels: [UUID: String] = [:]
-        for item in items {
-            timingLabels[item.id] = item.isUpdateExcludedSite
-                ? "更新対象外"
-                : (timings[item.id] ?? globalCheckTiming).label
+        if displayMode != .schedule,
+           !displayMode.isBookshelf {
+            let timings = store.effectiveTimings(
+                for: items, global: globalCheckTiming)
+            for item in items {
+                timingLabels[item.id] = item.isUpdateExcludedSite
+                    ? "更新対象外"
+                    : (timings[item.id] ?? globalCheckTiming).label
+            }
         }
-        let doneCount = targets.filter(\.isDoneToday).count
-            + taskTargets.filter(\.isCompleted).count
+        let taskDoneCount = taskTargets
+            .filter(\.isCompleted).count
+        let doneCount = targetSets.targetDoneCount
+            + taskDoneCount
         let targetCount = targets.count + taskTargets.count
-        let badgeAllDone = isAllBadgeTargetsDone(
-            targets: targets, taskTargets: taskTargets)
+        // `isAllBadgeTargetsDone`'s judgement, with
+        // the site side read from the counts above
+        // instead of judged again per target.
+        let badgeAllDone =
+            (!targets.isEmpty || !taskTargets.isEmpty)
+            && targetSets.targetFinishedCount
+                == targets.count
+            && taskTargets.allSatisfy {
+                ($0.isCompleted
+                 && $0.occurrence.pausedCompletion != true)
+                    || $0.isSkipped || $0.isExpired
+            }
+        var sequenceSiteCount = 0
+        var sequenceTaskCount = 0
+        for entry in entries where entry.isSequenceTarget {
+            if entry.siteID != nil {
+                sequenceSiteCount += 1
+            } else {
+                sequenceTaskCount += 1
+            }
+        }
         // The schedule list's timelines, stacked once
         // for this render in display order. Stacking
         // follows the upper gathering even when
@@ -6665,7 +6808,10 @@ struct ContentView: View {
         // below: they never shift the next entry, so
         // the unfinished stacking is the same either way.
         let scheduleInputs = schedule == nil
-            ? [] : entries.map { scheduleTimingInput(for: $0) }
+            ? [] : entries.map {
+                schedule!.timingInputsByID[$0.id]
+                    ?? scheduleTimingInput(for: $0)
+            }
         let scheduleResult = ScheduleTimelineCalculator
             .timelines(
                 for: scheduleInputs, now: listNow,
@@ -6689,25 +6835,25 @@ struct ContentView: View {
             },
             tagBarOrder: makeTagBarOrder(counts: counts),
             tagCounts: counts,
-            hiddenTodayCount: hiddenTodayItems.count
+            hiddenTodayCount: targetSets.hiddenSiteCount
                 + allCards.filter {
                     $0.isCompleted || $0.isSkipped || $0.isExpired
                 }.count,
             timingLabels: timingLabels,
             targetCount: targetCount,
             doneCount: doneCount,
-            bonusDoneCount: optionalItems
-                .filter(\.isDoneToday).count,
-            decorationCount: targets.filter(\.isDoneToday).count
-                + optionalItems.filter(\.isDoneToday).count
-                + taskTargets.filter(\.isCompleted).count,
+            bonusDoneCount: targetSets.optionalDoneCount,
+            decorationCount: targetSets.targetDoneCount
+                + targetSets.optionalDoneCount
+                + taskDoneCount,
             todayDoneState: targetCount == 0 ? 0
                 : (doneCount == targetCount ? 2
                     : (doneCount > 0 ? 1 : 0)),
             badgeAllDone: badgeAllDone,
             characterSleeping: badgeAllDone
                 || ((!targets.isEmpty || !taskTargets.isEmpty)
-                    && targets.allSatisfy(\.isSkippedToday)
+                    && targetSets.targetSkippedCount
+                        == targets.count
                     && taskTargets.allSatisfy(\.isSkipped)),
             // Counted from the displayed entries
             // themselves, through the one target
@@ -6717,12 +6863,8 @@ struct ContentView: View {
             // included, in the schedule list too,
             // where search and 今日の残りだけ do
             // not narrow the display.
-            sequenceSiteCount: entries.filter {
-                $0.siteID != nil && $0.isSequenceTarget
-            }.count,
-            sequenceTaskCount: entries.filter {
-                $0.siteID == nil && $0.isSequenceTarget
-            }.count,
+            sequenceSiteCount: sequenceSiteCount,
+            sequenceTaskCount: sequenceTaskCount,
             roomProgress: headerRoomProgress,
             scheduleInputByID: Dictionary(
                 uniqueKeysWithValues: zip(
@@ -7107,7 +7249,7 @@ struct ContentView: View {
                 } else if displayMode == .list || displayMode == .simple
                     || displayMode == .schedule {
                     listView(snapshot)
-                } else if displayMode == .bookshelf {
+                } else if displayMode.isBookshelf {
                     bookshelfView(snapshot)
                 } else {
                     cardView(snapshot)
@@ -8639,21 +8781,25 @@ struct ContentView: View {
     ) -> [String: Int] {
         var counts: [String: Int] = [:]
         for item in store.items where item.isArchived != true {
-            if store.isShownInAll(tags: item.tagNames) {
+            // Read once: `tagNames` trims and
+            // de-duplicates on every read.
+            let tags = item.tagNames
+            if store.isShownInAll(tags: tags) {
                 counts["すべて", default: 0] += 1
             }
-            if item.tagNames.isEmpty {
+            if tags.isEmpty {
                 counts["なし", default: 0] += 1
             }
-            for tag in item.tagNames {
+            for tag in tags {
                 counts[tag, default: 0] += 1
             }
         }
         for card in allCards {
-            if store.isShownInAll(tags: [card.effective.tag]) {
+            let tag = card.effective.tag
+            if store.isShownInAll(tags: [tag]) {
                 counts["すべて", default: 0] += 1
             }
-            counts[card.effective.tag, default: 0] += 1
+            counts[tag, default: 0] += 1
         }
         return counts
     }
@@ -13513,6 +13659,87 @@ struct ContentView: View {
             updateState: .idle)
     }
 
+    /// Reports an entry's appearance to the scroll
+    /// box and, for the last entry, its frame. The
+    /// frame reporter is attached only to the last
+    /// entry, so scrolling reports nothing for the
+    /// other rows.
+    @ViewBuilder
+    private func scrollPositionReporter(
+        entry: VisibleEntry, index: Int,
+        isLast: Bool
+    ) -> some View {
+        if isLast {
+            GeometryReader { proxy in
+                Color.clear.preference(
+                    key: LastEntryFramePreferenceKey.self,
+                    value: LastEntryFrame(
+                        id: entry.id,
+                        frame: proxy.frame(in: .global)))
+            }
+        } else {
+            Color.clear
+        }
+    }
+
+    /// The blank-area judgement, run when the
+    /// displayed count changes: switching tabs (or
+    /// any narrowing) from deep in a long list to a
+    /// short one used to leave the scroll position
+    /// in the clear area below the short list's
+    /// rows, showing nothing. Only when the position
+    /// was left below the rows does it move, to the
+    /// last row; a position inside the new list is
+    /// kept as it is, and switching never returns
+    /// to the top by itself. Two readings of the
+    /// position, both from the scroll box: the
+    /// first instantiated entry's old index (deep
+    /// in the old list, past the new count), and
+    /// after layout the last entry's frame sitting
+    /// wholly above the list area (the position
+    /// just past the last row). Scrolling into the
+    /// clear area by hand triggers neither: this
+    /// runs only on a count change.
+    private func handleEntriesCountChange(
+        oldCount: Int, newCount: Int,
+        entries: [VisibleEntry],
+        proxy: ScrollViewProxy
+    ) {
+        let firstVisibleIndex = listScrollBox
+            .visibleIndexByID.values.min()
+        // Keep the box's indices meaning the current
+        // entries' positions: retained entries take
+        // their new index, gone entries leave. This
+        // runs on a count change only, never while
+        // scrolling.
+        var remapped: [String: Int] = [:]
+        for (index, entry) in entries.enumerated()
+        where listScrollBox.visibleIndexByID[entry.id]
+            != nil {
+            remapped[entry.id] = index
+        }
+        listScrollBox.visibleIndexByID = remapped
+        guard newCount > 0, newCount < oldCount,
+              let last = entries.last else { return }
+        if let firstVisibleIndex,
+           firstVisibleIndex >= newCount {
+            proxy.scrollTo(last.id, anchor: .bottom)
+            return
+        }
+        // The last entry's frame as of the new
+        // layout: read after this update settles,
+        // when its reporter has written the frame
+        // for the new last entry.
+        DispatchQueue.main.async {
+            guard let reported = listScrollBox.lastEntryFrame,
+                  reported.id == last.id,
+                  let container = listScrollBox.containerFrame,
+                  reported.frame.maxY <= container.minY
+            else { return }
+            proxy.scrollTo(last.id, anchor: .bottom)
+        }
+    }
+
     private func listView(
         _ snapshot: ListRenderSnapshot
     ) -> some View {
@@ -13525,8 +13752,12 @@ struct ContentView: View {
         // each site's values from its latest
         // registration.
         let entries = liveEntries(snapshot)
-        return List {
-            ForEach(entries) { entry in
+        return ScrollViewReader { proxy in
+        List {
+            ForEach(
+                Array(entries.enumerated()),
+                id: \.element.id
+            ) { index, entry in
                 if displayMode == .schedule,
                    let freeTime =
                     scheduleFreeTimeByID[entry.id] ?? nil {
@@ -13609,7 +13840,21 @@ struct ContentView: View {
                     case .task(let card): taskSwipeButton(card, rightward: false)
                     }
                 }
-                .background(cardFrameReporter)
+                .background {
+                    cardFrameReporter
+                    scrollPositionReporter(
+                        entry: entry, index: index,
+                        isLast: index == entries.count - 1)
+                }
+                .id(entry.id)
+                .onAppear {
+                    listScrollBox.visibleIndexByID[entry.id]
+                        = index
+                }
+                .onDisappear {
+                    listScrollBox.visibleIndexByID
+                        .removeValue(forKey: entry.id)
+                }
                 .listRowBackground(
                     RoundedRectangle(cornerRadius: 14)
                         .fill(themePalette.card.opacity(0.96))
@@ -13691,16 +13936,43 @@ struct ContentView: View {
         .scrollContentBackground(.hidden)
         .contentMargins(.top, 0, for: .scrollContent)
         .refreshable { await pullToRefresh() }
+        .background {
+            GeometryReader { geometry in
+                Color.clear.preference(
+                    key: ListContainerFramePreferenceKey.self,
+                    value: geometry.frame(in: .global))
+            }
+        }
+        .onPreferenceChange(
+            ListContainerFramePreferenceKey.self
+        ) { frame in
+            listScrollBox.containerFrame = frame
+        }
+        .onPreferenceChange(
+            LastEntryFramePreferenceKey.self
+        ) { reported in
+            listScrollBox.lastEntryFrame = reported
+        }
+        .onChange(of: entries.count) { oldCount, newCount in
+            handleEntriesCountChange(
+                oldCount: oldCount, newCount: newCount,
+                entries: entries, proxy: proxy)
+        }
+        }
     }
 
     private func cardView(
         _ snapshot: ListRenderSnapshot
     ) -> some View {
         let entries = liveEntries(snapshot)
-        return ScrollView {
+        return ScrollViewReader { proxy in
+        ScrollView {
             VStack(spacing: 0) {
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
-                ForEach(entries) { entry in
+                ForEach(
+                    Array(entries.enumerated()),
+                    id: \.element.id
+                ) { index, entry in
                     Group {
                         switch entry {
                         case .site(let item):
@@ -13762,7 +14034,22 @@ struct ContentView: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .background(cardFrameReporter)
+                    .background {
+                        cardFrameReporter
+                        scrollPositionReporter(
+                            entry: entry, index: index,
+                            isLast: index
+                                == entries.count - 1)
+                    }
+                    .id(entry.id)
+                    .onAppear {
+                        listScrollBox.visibleIndexByID[entry.id]
+                            = index
+                    }
+                    .onDisappear {
+                        listScrollBox.visibleIndexByID
+                            .removeValue(forKey: entry.id)
+                    }
                 }
             }
             .padding(.horizontal)
@@ -13776,93 +14063,181 @@ struct ContentView: View {
             }
         }
         .refreshable { await pullToRefresh() }
+        .background {
+            GeometryReader { geometry in
+                Color.clear.preference(
+                    key: ListContainerFramePreferenceKey.self,
+                    value: geometry.frame(in: .global))
+            }
+        }
+        .onPreferenceChange(
+            ListContainerFramePreferenceKey.self
+        ) { frame in
+            listScrollBox.containerFrame = frame
+        }
+        .onPreferenceChange(
+            LastEntryFramePreferenceKey.self
+        ) { reported in
+            listScrollBox.lastEntryFrame = reported
+        }
+        .onChange(of: entries.count) { oldCount, newCount in
+            handleEntriesCountChange(
+                oldCount: oldCount, newCount: newCount,
+                entries: entries, proxy: proxy)
+        }
+        }
     }
 
-    /// The bookshelf form: one shelf row of spines,
-    /// left to right in the displayed order, scrolling
-    /// sideways. The entries are the snapshot's, so
-    /// the sort, tag filter, search, 今日の残りだけ
-    /// and 済み・やらないの表示 are the other forms'
-    /// own, and the sequence targets are the displayed
-    /// entries exactly as in the list and card forms.
-    /// A tap opens the site / edits the task and a
-    /// long press shows the same menu as the rows,
-    /// where 開始・完了・今日はやらない live; there
-    /// is no swipe action and no hand reordering here.
+    /// The bookshelf forms: spines in the displayed
+    /// order, scrolling sideways. 本棚1段 is one row
+    /// stretched over the height visible when the
+    /// form opens, so no empty area is left under
+    /// the shelf; 本棚2段 splits that same height
+    /// into two rows, read top, bottom, then the
+    /// next column's top and bottom. The entries
+    /// are the snapshot's, so the sort, tag filter,
+    /// search, 今日の残りだけ and 済み・やらないの
+    /// 表示 are the other forms' own, and the
+    /// sequence targets are the displayed entries
+    /// exactly as in the list and card forms. A tap
+    /// opens the site / edits the task and a long
+    /// press shows the same menu as the rows, where
+    /// 開始・完了・今日はやらない live; there is no
+    /// swipe action and no hand reordering here.
+    /// Vertical scrolling stays: below the shelf is
+    /// the same clear tag-swipe area as the other
+    /// forms, and pull-to-refresh is unchanged.
     private func bookshelfView(
         _ snapshot: ListRenderSnapshot
     ) -> some View {
         let entries = liveEntries(snapshot)
-        return ScrollView {
-            VStack(spacing: 0) {
-                ScrollView(.horizontal,
-                           showsIndicators: false) {
-                    LazyHStack(alignment: .bottom,
-                               spacing: 6) {
-                        ForEach(entries) { entry in
-                            Group {
-                                switch entry {
-                                case .site(let item):
-                                    Button {
-                                        open(item)
-                                    } label: {
-                                        LiveNovelSiteRow(
-                                            item: item
-                                        ) {
-                                            heldNumbers,
-                                            prefetchProgressText,
-                                            _ in
-                                            siteSpine(
-                                                item,
-                                                heldNumbers:
-                                                    heldNumbers,
-                                                prefetchProgressText:
-                                                    prefetchProgressText)
-                                        }
-                                    }
-                                    .contextMenu {
-                                        itemMenu(item)
-                                    }
-                                case .task(let card):
-                                    Button {
-                                        openTaskOccurrence(
-                                            card,
-                                            navigationItems:
-                                                snapshot
-                                                .taskNavigationItems)
-                                    } label: {
-                                        taskSpine(card)
-                                    }
-                                    .contextMenu {
-                                        taskMenu(
-                                            card,
-                                            navigationItems:
-                                                snapshot
-                                                .taskNavigationItems)
+        let rows = displayMode.bookshelfRows
+        return GeometryReader { proxy in
+            // The height on screen when the form
+            // opens: the shelf fills it exactly,
+            // less the top padding and one shelf
+            // board per row (the board under the
+            // upper row plus the gap to the lower
+            // row is the grid's row spacing).
+            let boardHeight: CGFloat = 8
+            let rowSpacing: CGFloat = 16
+            let available = max(proxy.size.height - 4, 0)
+            let spineHeight = max(
+                (available
+                 - boardHeight * CGFloat(rows)
+                 - rowSpacing * CGFloat(rows - 1))
+                / CGFloat(rows),
+                0)
+            ScrollView {
+                VStack(spacing: 0) {
+                    ScrollView(.horizontal,
+                               showsIndicators: false) {
+                        LazyHGrid(
+                            rows: Array(
+                                repeating: GridItem(
+                                    .fixed(spineHeight),
+                                    spacing: rowSpacing),
+                                count: rows),
+                            spacing: 6
+                        ) {
+                            ForEach(entries) { entry in
+                                bookshelfEntry(
+                                    entry,
+                                    snapshot: snapshot,
+                                    spineHeight: spineHeight)
+                            }
+                        }
+                        .padding(.bottom, boardHeight)
+                        .background(alignment: .topLeading) {
+                            // One shelf board under
+                            // each row, spanning the
+                            // whole scrolled width.
+                            VStack(spacing: 0) {
+                                ForEach(0..<rows,
+                                        id: \.self) { row in
+                                    Color.clear
+                                        .frame(
+                                            height: spineHeight)
+                                    RoundedRectangle(
+                                        cornerRadius: 4)
+                                        .fill(Color.brown
+                                            .opacity(0.35))
+                                        .frame(
+                                            height: boardHeight)
+                                    if row < rows - 1 {
+                                        Color.clear
+                                            .frame(
+                                                height:
+                                                    rowSpacing
+                                                    - boardHeight)
                                     }
                                 }
                             }
-                            .buttonStyle(.plain)
-                            .background(cardFrameReporter)
                         }
+                        .padding(.horizontal, 12)
+                        .padding(.top, 4)
                     }
-                    .padding(.bottom, 8)
-                    .background(alignment: .bottom) {
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(Color.brown.opacity(0.35))
-                            .frame(height: 8)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.top, 4)
+                    Color.clear
+                        .frame(height: 420)
+                        .contentShape(Rectangle())
+                        .highPriorityGesture(tagSwipeGesture)
+                        .accessibilityHidden(true)
                 }
-                Color.clear
-                    .frame(height: 420)
-                    .contentShape(Rectangle())
-                    .highPriorityGesture(tagSwipeGesture)
-                    .accessibilityHidden(true)
+            }
+            .refreshable { await pullToRefresh() }
+        }
+    }
+
+    /// One entry on the shelf, shared by 本棚1段
+    /// and 本棚2段 so the tap, long-press menu and
+    /// spine are one path for both.
+    @ViewBuilder
+    private func bookshelfEntry(
+        _ entry: VisibleEntry,
+        snapshot: ListRenderSnapshot,
+        spineHeight: CGFloat
+    ) -> some View {
+        Group {
+            switch entry {
+            case .site(let item):
+                Button {
+                    open(item)
+                } label: {
+                    LiveNovelSiteRow(item: item) {
+                        heldNumbers,
+                        prefetchProgressText,
+                        _ in
+                        siteSpine(
+                            item,
+                            heldNumbers: heldNumbers,
+                            prefetchProgressText:
+                                prefetchProgressText,
+                            spineHeight: spineHeight)
+                    }
+                }
+                .contextMenu {
+                    itemMenu(item)
+                }
+            case .task(let card):
+                Button {
+                    openTaskOccurrence(
+                        card,
+                        navigationItems:
+                            snapshot.taskNavigationItems)
+                } label: {
+                    taskSpine(card,
+                              spineHeight: spineHeight)
+                }
+                .contextMenu {
+                    taskMenu(
+                        card,
+                        navigationItems:
+                            snapshot.taskNavigationItems)
+                }
             }
         }
-        .refreshable { await pullToRefresh() }
+        .buttonStyle(.plain)
+        .background(cardFrameReporter)
     }
 
     /// One site's spine. The numbers are the held
@@ -13879,7 +14254,8 @@ struct ContentView: View {
     private func siteSpine(
         _ item: LinkItem,
         heldNumbers: NovelEpisodeNumbersRecord?,
-        prefetchProgressText: String?
+        prefetchProgressText: String?,
+        spineHeight: CGFloat
     ) -> BookshelfSpine {
         let difference = heldNumbers?.difference ?? 0
         let numberLines: [String]
@@ -13940,14 +14316,16 @@ struct ContentView: View {
                 || item.isSkippedToday,
             updateState: siteUpdateDisplayState(for: item),
             prefetchProgressText: prefetchProgressText,
-            onStopChecking: { stopCheckItem = item })
+            onStopChecking: { stopCheckItem = item },
+            spineHeight: spineHeight)
     }
 
     /// One task's spine: the scheduled start time and
     /// the estimate, the values the row's schedule and
     /// timing lines carry.
     private func taskSpine(
-        _ card: TaskCardData
+        _ card: TaskCardData,
+        spineHeight: CGFloat
     ) -> BookshelfSpine {
         let effective = card.effective
         var numberLines: [String] = []
@@ -13985,7 +14363,8 @@ struct ContentView: View {
             isDimmed: !(card.isPending && !card.isSkipped),
             updateState: .idle,
             prefetchProgressText: nil,
-            onStopChecking: nil)
+            onStopChecking: nil,
+            spineHeight: spineHeight)
     }
 
     private var listOverdueColor: RemainingOverdueColor {
@@ -18501,10 +18880,65 @@ struct ContentView: View {
     private func makeBadgeTargetItems(
         tags: BadgeTargetScope
     ) -> [LinkItem] {
-        store.items.filter { item in
-            item.isArchived != true && !item.isOptionalSite
-                && isInTodayBadgeScope(item, tags: tags)
+        makeBadgeAndOptionalTargetItems(
+            tags: tags, counts: false).targets
+    }
+
+    /// Today's badge targets and optional sites in
+    /// one pass over the registrations, with the
+    /// counts the list snapshot reads from them
+    /// (done / finished / skipped targets, done
+    /// optional sites, and today's hidden sites)
+    /// gathered in the same pass. The snapshot used
+    /// to scan every site once per set and then
+    /// again per count, re-reading `tagNames` and
+    /// the done / skipped judgements each time.
+    /// `counts: false` is the single-set entrances
+    /// above and below, which need no counts.
+    private func makeBadgeAndOptionalTargetItems(
+        tags: BadgeTargetScope, counts: Bool
+    ) -> (targets: [LinkItem],
+          optionalItems: [LinkItem],
+          targetDoneCount: Int,
+          targetFinishedCount: Int,
+          targetSkippedCount: Int,
+          optionalDoneCount: Int,
+          hiddenSiteCount: Int) {
+        var targets: [LinkItem] = []
+        var optionalItems: [LinkItem] = []
+        var targetDoneCount = 0
+        var targetFinishedCount = 0
+        var targetSkippedCount = 0
+        var optionalDoneCount = 0
+        var hiddenSiteCount = 0
+        for item in store.items
+        where item.isArchived != true {
+            let done = counts && item.isDoneToday
+            let skipped = counts && item.isSkippedToday
+            if done || skipped {
+                hiddenSiteCount += 1
+            }
+            guard tags.includes(tags: item.tagNames)
+            else { continue }
+            if item.isOptionalSite {
+                optionalItems.append(item)
+                if done { optionalDoneCount += 1 }
+            } else {
+                targets.append(item)
+                if done { targetDoneCount += 1 }
+                if done || skipped {
+                    targetFinishedCount += 1
+                }
+                if skipped { targetSkippedCount += 1 }
+            }
         }
+        return (targets: targets,
+                optionalItems: optionalItems,
+                targetDoneCount: targetDoneCount,
+                targetFinishedCount: targetFinishedCount,
+                targetSkippedCount: targetSkippedCount,
+                optionalDoneCount: optionalDoneCount,
+                hiddenSiteCount: hiddenSiteCount)
     }
 
     /// Optional sites in today's target scope: excluded from badge/completion/record
@@ -18530,10 +18964,8 @@ struct ContentView: View {
     private func makeOptionalTargetItems(
         tags: BadgeTargetScope
     ) -> [LinkItem] {
-        store.items.filter { item in
-            item.isArchived != true && item.isOptionalSite
-                && isInTodayBadgeScope(item, tags: tags)
-        }
+        makeBadgeAndOptionalTargetItems(
+            tags: tags, counts: false).optionalItems
     }
 
     /// All of today's targets finished, judged by state
@@ -19737,6 +20169,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.136", ["本棚表示を「本棚1段」と「本棚2段」に分け、1段では背表紙を画面いっぱいまで伸ばすようにしました。", "件数が減ったタブへ移ったときに空白が見える問題を直し、一覧表示の計算を軽くしました。"]),
         ("7.135", ["小説の取得条件と自動更新間隔の判定を共通化しました。見える挙動は変えていません。"]),
         ("7.134", ["サイトの全更新で、実行中のサイトだけぐるぐるを表示し、順番待ちのサイトは時計の印で表示するようにしました。"]),
         ("7.133", ["予定一覧と一覧で、済み・やらないの並び順と時刻表示を見直し、実績あり完了のサイトの名前にも取消線を付けるようにしました。"]),
@@ -22212,19 +22645,19 @@ enum BookshelfSpineMark {
 /// no ellipsis), and the numbers at the bottom.
 /// The width is fixed and the colour is the pale
 /// form of the name-derived colour the list icon
-/// uses. Every size is a scaled metric, so larger
-/// iPhone text makes the spine thicker and taller
-/// and the numbers larger with it, never smaller:
-/// at the standard size the spine is 60 wide (two
-/// body-size title columns plus padding) and 350
-/// tall (mark, eleven body-size characters a
-/// column, and two number lines).
+/// uses. The height comes from the shelf: 本棚1段
+/// stretches it over the visible height and 本棚2段
+/// gives it half, so the title column holds as
+/// many characters as that height leaves room for
+/// after the mark and the numbers. Width, title
+/// cells, mark and numbers are scaled metrics, so
+/// larger iPhone text makes the spine thicker and
+/// the numbers larger with it, never smaller; the
+/// column then holds fewer, larger characters.
 struct BookshelfSpine: View {
     @Environment(\.themePalette) private var palette
     @ScaledMetric(relativeTo: .body)
     private var spineWidth: CGFloat = 60
-    @ScaledMetric(relativeTo: .body)
-    private var spineHeight: CGFloat = 350
     @ScaledMetric(relativeTo: .body)
     private var titleCellHeight: CGFloat = 22
     @ScaledMetric(relativeTo: .body)
@@ -22233,10 +22666,25 @@ struct BookshelfSpine: View {
     private var markHeight: CGFloat = 24
     @ScaledMetric(relativeTo: .caption2)
     private var numberHeight: CGFloat = 30
-    /// Characters in one title column; two columns
-    /// at most, so a name shows its first 22
-    /// characters and the rest is cut off.
-    private let charactersPerColumn = 11
+    /// Characters in one title column: what the
+    /// spine height leaves between the mark (and
+    /// the 任意 badge when shown) and the number
+    /// lines, at the current text size. Two columns
+    /// at most, and the rest of the name is cut off.
+    private var charactersPerColumn: Int {
+        // Vertical padding 10 top and bottom, the
+        // mark, the number lines, and the 6-point
+        // gaps around the title column.
+        var reserved = 20 + markHeight + numberHeight + 12
+        if isOptional {
+            // The 任意 badge and its gap.
+            reserved += optionalBadgeHeight + 6
+        }
+        let room = spineHeight - reserved
+        return max(1, Int(room / titleCellHeight))
+    }
+    @ScaledMetric(relativeTo: .caption2)
+    private var optionalBadgeHeight: CGFloat = 20
 
     let name: String
     let mark: BookshelfSpineMark
@@ -22249,6 +22697,10 @@ struct BookshelfSpine: View {
     var updateState: SiteUpdateDisplayState = .idle
     var prefetchProgressText: String? = nil
     var onStopChecking: (() -> Void)? = nil
+    /// Height the shelf gives this spine: the whole
+    /// visible height in 本棚1段, half of it (less
+    /// the boards) in 本棚2段.
+    let spineHeight: CGFloat
 
     /// Title columns in display order, left to
     /// right: the name's second column first, then
