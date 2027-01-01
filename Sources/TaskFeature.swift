@@ -6948,7 +6948,7 @@ final class TaskStore: ObservableObject {
 
 // MARK: - Row / card views
 
-private func taskScheduleText(for card: TaskCardData) -> String {
+func taskScheduleText(for card: TaskCardData) -> String {
     // No date, no date label: the row shows nothing here.
     guard card.effective.hasScheduledDate else { return "" }
     let calendar = Calendar.current
@@ -7000,18 +7000,18 @@ func taskTimingLine(for card: TaskCardData) -> TimingLineValues {
 /// one character per line and makes the row taller
 /// (「やらない」 taller than 「完了」).
 private struct TaskStatusMark: View {
-    let card: TaskCardData
+    let values: TaskRowDisplayValues
 
     var body: some View {
-        if card.isCompleted {
+        if values.isCompleted {
             Image(systemName: "checkmark.circle.fill")
                 .foregroundStyle(.green)
                 .accessibilityLabel("完了")
-        } else if card.isSkipped {
+        } else if values.isSkipped {
             Image(systemName: "moon.fill")
                 .foregroundStyle(.indigo)
                 .accessibilityLabel("やらない")
-        } else if card.isExpired {
+        } else if values.isExpired {
             Image(systemName: "clock.badge.xmark")
                 .foregroundStyle(.red)
                 .accessibilityLabel("期限切れ")
@@ -7019,9 +7019,9 @@ private struct TaskStatusMark: View {
     }
 }
 
-struct TaskRow: View {
+struct TaskRow: View, Equatable {
     @Environment(\.themePalette) private var palette
-    let card: TaskCardData
+    let values: TaskRowDisplayValues
     var isSimple: Bool = false
     var tagColors: [String: String] = [:]
     /// Play/pause icon colour while overdue; nil keeps the
@@ -7030,11 +7030,24 @@ struct TaskRow: View {
     var onStart: (() -> Void)? = nil
     var onComplete: (() -> Void)? = nil
     var onPause: (() -> Void)? = nil
+    var counters: ListMeasurementCounters? = nil
+
+    static func == (lhs: TaskRow, rhs: TaskRow) -> Bool {
+        lhs.values == rhs.values
+            && lhs.isSimple == rhs.isSimple
+            && lhs.tagColors == rhs.tagColors
+            && lhs.overdueIconColor == rhs.overdueIconColor
+            && (lhs.onStart == nil) == (rhs.onStart == nil)
+            && (lhs.onComplete == nil)
+                == (rhs.onComplete == nil)
+            && (lhs.onPause == nil) == (rhs.onPause == nil)
+    }
 
     var body: some View {
-        HStack(spacing: 12) {
-            if card.definition.photoFileName != nil {
-                TaskPhotoView(fileName: card.definition.photoFileName,
+        counters?.taskRowBodyCount += 1
+        return HStack(spacing: 12) {
+            if values.photoFileName != nil {
+                TaskPhotoView(fileName: values.photoFileName,
                               width: isSimple ? 32 : 42,
                               height: isSimple ? 32 : 42,
                               cornerRadius: 10)
@@ -7047,45 +7060,46 @@ struct TaskRow: View {
             }
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
-                    Text(card.effective.text)
+                    Text(values.text)
                         .font(.body.weight(.semibold))
                         .foregroundStyle(palette.text)
-                        .completedNameStrikethrough(card.isCompleted)
+                        .completedNameStrikethrough(values.isCompleted)
                         .lineLimit(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    TaskStatusMark(card: card)
+                    TaskStatusMark(values: values)
                         .font(.caption)
                         .fixedSize()
                 }
                 HStack(spacing: 6) {
-                    TagNamesText(tags: card.effective.tag.isEmpty ? [] : [card.effective.tag], tagColors: tagColors)
-                    if card.effective.hasScheduledDate {
-                        Text(taskScheduleText(for: card))
+                    TagNamesText(tags: values.tag.isEmpty ? [] : [values.tag], tagColors: tagColors)
+                    if let scheduleText = values.scheduleText {
+                        Text(scheduleText)
                             .font(.caption)
                             .foregroundStyle(palette.secondary)
                             .lineLimit(1)
                     }
                 }
-                if !isSimple, !card.displayMemo.isEmpty {
-                    Text(card.displayMemo)
+                if !isSimple, !values.displayMemo.isEmpty {
+                    Text(values.displayMemo)
                         .font(.caption)
                         .foregroundStyle(palette.secondary)
                         .lineLimit(3)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                TimingLineView(values: taskTimingLine(for: card),
-                               secondary: palette.secondary)
+                TimingLineView(
+                    segments: values.timingSegments,
+                    secondary: palette.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if card.isPending, card.occurrence.startedAt == nil, let onStart {
+            if values.isPending, !values.isStarted, let onStart {
                 Button { onStart() } label: {
                     Image(systemName: "play.circle.fill")
                         .font(.title3)
                         .foregroundStyle(overdueIconColor ?? .teal)
                 }
                 .buttonStyle(.borderless)
-                .accessibilityLabel("\(card.effective.text)を開始")
-            } else if card.isPending, card.occurrence.startedAt != nil {
+                .accessibilityLabel("\(values.text)を開始")
+            } else if values.isPending, values.isStarted {
                 if let onPause {
                     Button { onPause() } label: {
                         Image(systemName: "pause.circle.fill")
@@ -7093,7 +7107,7 @@ struct TaskRow: View {
                             .foregroundStyle(overdueIconColor ?? .orange)
                     }
                     .buttonStyle(.borderless)
-                    .accessibilityLabel("\(card.effective.text)を一時停止")
+                    .accessibilityLabel("\(values.text)を一時停止")
                 }
                 if let onComplete {
                     Button { onComplete() } label: {
@@ -7102,7 +7116,7 @@ struct TaskRow: View {
                             .foregroundStyle(.green)
                     }
                     .buttonStyle(.borderless)
-                    .accessibilityLabel("\(card.effective.text)を完了")
+                    .accessibilityLabel("\(values.text)を完了")
                 }
             }
             Image(systemName: "chevron.right")
@@ -7111,11 +7125,11 @@ struct TaskRow: View {
         }
         .contentShape(Rectangle())
         .padding(.vertical, isSimple ? 1 : 3)
-        .opacity(card.isPending && !card.isSkipped ? 1 : 0.5)
+        .opacity(values.isPending && !values.isSkipped ? 1 : 0.5)
     }
 }
 
-struct TaskCard: View {
+struct TaskCard: View, Equatable {
     @Environment(\.themePalette) private var palette
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     /// Card minimum height, growing with the text size so
@@ -7127,7 +7141,7 @@ struct TaskCard: View {
     private var isLargerText: Bool {
         dynamicTypeSize.isLargerThanStandard
     }
-    let card: TaskCardData
+    let values: TaskRowDisplayValues
     var tagColors: [String: String] = [:]
     /// Play/pause icon colour while overdue; nil keeps the
     /// usual teal/orange.
@@ -7135,29 +7149,41 @@ struct TaskCard: View {
     var onStart: (() -> Void)? = nil
     var onComplete: (() -> Void)? = nil
     var onPause: (() -> Void)? = nil
+    var counters: ListMeasurementCounters? = nil
+
+    static func == (lhs: TaskCard, rhs: TaskCard) -> Bool {
+        lhs.values == rhs.values
+            && lhs.tagColors == rhs.tagColors
+            && lhs.overdueIconColor == rhs.overdueIconColor
+            && (lhs.onStart == nil) == (rhs.onStart == nil)
+            && (lhs.onComplete == nil)
+                == (rhs.onComplete == nil)
+            && (lhs.onPause == nil) == (rhs.onPause == nil)
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        counters?.taskRowBodyCount += 1
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Image(systemName: "checklist")
                     .font(.title3)
                     .foregroundStyle(.teal)
                 Spacer()
-                if card.isPending, card.occurrence.startedAt == nil, let onStart {
+                if values.isPending, !values.isStarted, let onStart {
                     Button { onStart() } label: {
                         Image(systemName: "play.circle.fill")
                             .foregroundStyle(overdueIconColor ?? .teal)
                     }
                     .buttonStyle(.borderless)
-                    .accessibilityLabel("\(card.effective.text)を開始")
-                } else if card.isPending, card.occurrence.startedAt != nil {
+                    .accessibilityLabel("\(values.text)を開始")
+                } else if values.isPending, values.isStarted {
                     if let onPause {
                         Button { onPause() } label: {
                             Image(systemName: "pause.circle.fill")
                                 .foregroundStyle(overdueIconColor ?? .orange)
                         }
                         .buttonStyle(.borderless)
-                        .accessibilityLabel("\(card.effective.text)を一時停止")
+                        .accessibilityLabel("\(values.text)を一時停止")
                     }
                     if let onComplete {
                         Button { onComplete() } label: {
@@ -7165,42 +7191,43 @@ struct TaskCard: View {
                                 .foregroundStyle(.green)
                         }
                         .buttonStyle(.borderless)
-                        .accessibilityLabel("\(card.effective.text)を完了")
+                        .accessibilityLabel("\(values.text)を完了")
                     }
                 }
-                TaskStatusMark(card: card)
+                TaskStatusMark(values: values)
                     .font(.caption)
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(palette.secondary)
             }
-            if card.definition.photoFileName != nil {
-                TaskPhotoView(fileName: card.definition.photoFileName,
+            if values.photoFileName != nil {
+                TaskPhotoView(fileName: values.photoFileName,
                               width: nil, height: 84, cornerRadius: 12)
             }
-            Text(card.effective.text)
+            Text(values.text)
                 .font(.headline)
                 .foregroundStyle(palette.text)
-                .completedNameStrikethrough(card.isCompleted)
+                .completedNameStrikethrough(values.isCompleted)
                 .multilineTextAlignment(.leading)
                 .lineLimit(isLargerText ? nil : 3)
             Spacer(minLength: 0)
-            TagNamesText(tags: card.effective.tag.isEmpty ? [] : [card.effective.tag], tagColors: tagColors)
-            if !card.displayMemo.isEmpty {
-                Text(card.displayMemo)
+            TagNamesText(tags: values.tag.isEmpty ? [] : [values.tag], tagColors: tagColors)
+            if !values.displayMemo.isEmpty {
+                Text(values.displayMemo)
                     .font(.caption)
                     .foregroundStyle(palette.secondary)
                     .lineLimit(isLargerText ? nil : 3)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if card.effective.hasScheduledDate {
-                Text(taskScheduleText(for: card))
+            if let scheduleText = values.scheduleText {
+                Text(scheduleText)
                     .font(.caption)
                     .foregroundStyle(palette.secondary)
                     .lineLimit(1)
             }
-            TimingLineView(values: taskTimingLine(for: card),
-                           secondary: palette.secondary)
+            TimingLineView(
+                segments: values.timingSegments,
+                secondary: palette.secondary)
         }
         .frame(maxWidth: .infinity, minHeight: cardMinHeight,
                alignment: .leading)
@@ -7208,7 +7235,7 @@ struct TaskCard: View {
         .background(palette.card.opacity(0.96),
                     in: RoundedRectangle(cornerRadius: 18))
         .shadow(color: Color.brown.opacity(0.15), radius: 4, y: 2)
-        .opacity(card.isPending && !card.isSkipped ? 1 : 0.5)
+        .opacity(values.isPending && !values.isSkipped ? 1 : 0.5)
     }
 }
 

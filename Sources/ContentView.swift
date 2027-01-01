@@ -746,7 +746,7 @@ func actualDurationText(_ seconds: Int) -> String {
 /// Values for the one timing line shared by site and task
 /// rows, cards and the simple list, so both kinds show
 /// the same form and the same late judgement.
-struct TimingLineValues {
+struct TimingLineValues: Equatable {
     /// Scheduled start as text, shown only while
     /// unfinished (sites; a task's schedule line already
     /// carries its start time).
@@ -797,6 +797,59 @@ struct TimingLineValues {
         return completedAt > actualStartedAt
             .addingTimeInterval(TimeInterval(estimateMinutes * 60))
     }
+
+    /// The line as display segments, built once
+    /// when a row's display values are made for
+    /// the snapshot, so drawing a row formats no
+    /// dates. The one segment-building judgement,
+    /// shared by every row and card form.
+    var displaySegments: [TimingLineSegment] {
+        if let actualStartedAt, let completedAt {
+            var result: [TimingLineSegment] = [
+                TimingLineSegment(
+                    text: timingTimeText(actualStartedAt),
+                    isLate: actualStartIsLate),
+                TimingLineSegment(text: "-", isLate: false),
+                TimingLineSegment(
+                    text: timingTimeText(completedAt),
+                    isLate: completedEndIsLate),
+            ]
+            if let estimate = estimateMinutes {
+                result.append(TimingLineSegment(
+                    text: "・目安\(estimate)分", isLate: false))
+            }
+            if let actual = displayActualSeconds {
+                result.append(TimingLineSegment(
+                    text: "・実績\(actualDurationText(actual))",
+                    isLate: false))
+            }
+            return result
+        }
+        var parts: [String] = []
+        if let scheduled = scheduledStartText {
+            parts.append(scheduled)
+        }
+        if let estimate = estimateMinutes {
+            parts.append("目安\(estimate)分")
+        }
+        if let lastActual = lastActualSeconds {
+            parts.append("前回\(actualDurationText(lastActual))")
+        }
+        if let running = runningStartedAt {
+            parts.append("開始中 " + timingTimeText(running))
+        }
+        return parts.isEmpty
+            ? [] : [TimingLineSegment(
+                text: parts.joined(separator: "・"),
+                isLate: false)]
+    }
+}
+
+/// One segment of the timing line: its text and
+/// whether it takes the late colour.
+struct TimingLineSegment: Equatable {
+    var text: String
+    var isLate: Bool
 }
 
 extension Text {
@@ -828,43 +881,17 @@ func timingTimeText(_ date: Date) -> String {
 /// completion with no recorded actual start keeps that
 /// older form too; no start is guessed for it.
 struct TimingLineView: View {
-    let values: TimingLineValues
+    let segments: [TimingLineSegment]
     let secondary: Color
 
-    private var segments: [(text: String, isLate: Bool)] {
-        if let actualStartedAt = values.actualStartedAt,
-           let completedAt = values.completedAt {
-            var result: [(String, Bool)] = [
-                (timingTimeText(actualStartedAt),
-                 values.actualStartIsLate),
-                ("-", false),
-                (timingTimeText(completedAt),
-                 values.completedEndIsLate),
-            ]
-            if let estimate = values.estimateMinutes {
-                result.append(("・目安\(estimate)分", false))
-            }
-            if let actual = values.displayActualSeconds {
-                result.append(
-                    ("・実績\(actualDurationText(actual))", false))
-            }
-            return result
-        }
-        var parts: [String] = []
-        if let scheduled = values.scheduledStartText {
-            parts.append(scheduled)
-        }
-        if let estimate = values.estimateMinutes {
-            parts.append("目安\(estimate)分")
-        }
-        if let lastActual = values.lastActualSeconds {
-            parts.append("前回\(actualDurationText(lastActual))")
-        }
-        if let running = values.runningStartedAt {
-            parts.append("開始中 " + timingTimeText(running))
-        }
-        return parts.isEmpty
-            ? [] : [(parts.joined(separator: "・"), false)]
+    init(values: TimingLineValues, secondary: Color) {
+        self.segments = values.displaySegments
+        self.secondary = secondary
+    }
+
+    init(segments: [TimingLineSegment], secondary: Color) {
+        self.segments = segments
+        self.secondary = secondary
     }
 
     var body: some View {
@@ -881,6 +908,101 @@ struct TimingLineView: View {
                 lineSegments.map(\.text).joined())
         }
     }
+}
+
+/// Everything one site row, card, schedule row or
+/// spine shows, calculated once when the list
+/// snapshot is built (and again only for a site
+/// whose registration changed since), so drawing
+/// a row while scrolling formats no dates, judges
+/// no logical days, trims no tags and parses no
+/// URLs. The values that still move on their own
+/// stay out: the held episode numbers and the
+/// prefetch progress arrive live through
+/// `LiveNovelSiteRow`, the spinner state from the
+/// list screen, and the overdue colour is judged
+/// from `overdueStartAt` against the current
+/// minute at draw time (a plain date comparison).
+/// A novel-settings change rebuilds the snapshot
+/// (its version is a fingerprint input), so
+/// `isNovel` here never goes stale.
+struct SiteRowDisplayValues: Equatable {
+    /// The registration these values were made
+    /// from, compared as part of the row: a row
+    /// whose display values happen to be equal
+    /// after an edit (a URL-only change, say)
+    /// still redraws, so the action closures
+    /// the row holds never act on a stale
+    /// registration.
+    var item: LinkItem
+    var id: UUID
+    var title: String
+    var displayTitle: String
+    var isDoneToday: Bool
+    var isSkippedToday: Bool
+    var isStartedToday: Bool
+    var isPinned: Bool
+    var isOptional: Bool
+    var isLinkBroken: Bool
+    var tagNames: [String]
+    var memo: String?
+    var timingSegments: [TimingLineSegment]
+    var lastOpenedText: String
+    var lastCheckedText: String
+    var isStale: Bool
+    var initials: String
+    var isNovel: Bool
+    var canStart: Bool
+    var canComplete: Bool
+    /// Today's scheduled start, for the overdue
+    /// colour judgement at draw time. Nil when the
+    /// site cannot start or has no start time.
+    var overdueStartAt: Date?
+    var spineMark: BookshelfSpineMark
+    /// The spine's number lines when no held
+    /// episode numbers are shown: the last check
+    /// date and time, or 未確認.
+    var spineCheckedLines: [String]
+    var spineCheckedLabel: String
+}
+
+/// The task counterpart of `SiteRowDisplayValues`:
+/// everything one task row, card, schedule row or
+/// spine shows, calculated once for the snapshot.
+/// The overdue colour is judged from the two
+/// moments against the current minute at draw
+/// time, as the site row does.
+struct TaskRowDisplayValues: Equatable {
+    /// The card these values were made from,
+    /// compared as part of the row for the same
+    /// reason as the site row's registration.
+    var card: TaskCardData
+    var id: UUID
+    var text: String
+    var isCompleted: Bool
+    var isSkipped: Bool
+    var isExpired: Bool
+    var isPending: Bool
+    var isStarted: Bool
+    var tag: String
+    var scheduleText: String?
+    var displayMemo: String
+    var timingSegments: [TimingLineSegment]
+    var photoFileName: String?
+    var overdueStartAt: Date?
+    var overdueDeadlineAt: Date?
+    var spineMark: BookshelfSpineMark
+    var spineNumberLines: [String]
+    var spineAccessibilityLabel: String
+}
+
+/// One displayed entry's row display values, held
+/// in the list snapshot beside the entries
+/// themselves (the same place the fetch-condition
+/// labels already live).
+enum EntryRowDisplayValues: Equatable {
+    case site(SiteRowDisplayValues)
+    case task(TaskRowDisplayValues)
 }
 
 /// The one minute-precision form for times shown and
@@ -1190,11 +1312,36 @@ struct ScheduleTimingInput {
 /// (start time only, running without an estimate, or
 /// an old completion with no recorded actual start,
 /// whose start is never guessed).
-struct ScheduleTimeline {
+struct ScheduleTimeline: Equatable {
     var start: Date?
     var end: Date?
     var startIsLate: Bool = false
     var endIsLate: Bool = false
+    /// The start / end clock texts and the spoken
+    /// form, formatted once when the timeline is
+    /// stacked, so drawing a row formats no dates.
+    var startText: String?
+    var endText: String?
+    var accessibilityText: String
+
+    init(start: Date?, end: Date?,
+         startIsLate: Bool = false,
+         endIsLate: Bool = false) {
+        self.start = start
+        self.end = end
+        self.startIsLate = startIsLate
+        self.endIsLate = endIsLate
+        self.startText = start.map(timingTimeText)
+        self.endText = end.map(timingTimeText)
+        var parts: [String] = []
+        if let startText {
+            parts.append("開始 \(startText)")
+        }
+        if let endText {
+            parts.append("終了 \(endText)")
+        }
+        self.accessibilityText = parts.joined(separator: "、")
+    }
 }
 
 /// A schedule-list duration in minutes: 60分未満は
@@ -1227,14 +1374,25 @@ func scheduleClockText(minutes: Int) -> String {
 /// configured minutes. Never red: a gap is not a
 /// delay, and it shrinks as the previous entry's
 /// forecast end moves later.
-struct ScheduleFreeTime {
+struct ScheduleFreeTime: Equatable {
     var start: Date
     var end: Date
+    /// Clock and duration texts, formatted once
+    /// when the free time is stacked.
+    var startText: String
+    var endText: String
+    var durationText: String
     var minutes: Int {
         Int(end.timeIntervalSince(start) / 60)
     }
-    var durationText: String {
-        scheduleMinutesText(minutes: minutes)
+
+    init(start: Date, end: Date) {
+        self.start = start
+        self.end = end
+        self.startText = timingTimeText(start)
+        self.endText = timingTimeText(end)
+        self.durationText = scheduleMinutesText(
+            minutes: Int(end.timeIntervalSince(start) / 60))
     }
 }
 
@@ -2317,6 +2475,17 @@ final class LinkStore: ObservableObject {
     ) -> String {
         SameURLSiteGroup.effectiveDeleteScope(
             for: item, in: allRegistrations)
+    }
+
+    /// Batch form for the list snapshot: the
+    /// same-URL groups are built once for all
+    /// displayed sites instead of scanning every
+    /// registration per row menu.
+    func effectiveSavedPageDeleteScopes(
+        for items: [LinkItem]
+    ) -> [UUID: String] {
+        SameURLSiteGroup.effectiveDeleteScopes(
+            for: items, in: allRegistrations)
     }
 
     // MARK: Tags
@@ -5210,8 +5379,18 @@ struct ListContainerFramePreferenceKey: PreferenceKey {
     }
 }
 
+/// One displayed entry's identity: its kind and
+/// registration / occurrence ID, compared as
+/// values. The old string form generated a fresh
+/// string for every entry on every redraw's
+/// difference judgement.
+struct EntryID: Hashable {
+    var isSite: Bool
+    var uuid: UUID
+}
+
 struct LastEntryFrame: Equatable {
-    var id: String
+    var id: EntryID
     var frame: CGRect
 }
 
@@ -5236,7 +5415,7 @@ struct LastEntryFramePreferenceKey: PreferenceKey {
 /// the rows when the displayed count shrank.
 final class ListScrollBox {
     /// Index of each instantiated entry, by entry ID.
-    var visibleIndexByID: [String: Int] = [:]
+    var visibleIndexByID: [EntryID: Int] = [:]
     var containerFrame: CGRect?
     var lastEntryFrame: LastEntryFrame?
 }
@@ -5279,6 +5458,50 @@ struct CharacterTapArea: UIViewRepresentable {
         view.cardFrameStore = cardFrameStore
         view.onTap = onTap
     }
+}
+
+/// Cumulative counters for the scroll diagnostic,
+/// held by the list snapshot box and handed to
+/// the rows. Plain integer additions only: no
+/// locking, no string building, no saving, and
+/// writing here redraws nothing. The counters
+/// are never reset; the diagnostic copy carries
+/// the cumulative values and the reader takes
+/// the difference between two copies (before
+/// scrolling and after), so this measurement
+/// never interferes with the bulk update's own
+/// start-value diagnostic.
+final class ListMeasurementCounters {
+    var rebuildMinuteOnlyCount = 0
+    var rebuildDataCount = 0
+    var rebuildDisplayCount = 0
+    var rebuildOtherCount = 0
+    var rebuildTotalMilliseconds = 0
+    var rebuildMaxMilliseconds = 0
+    var liveEntriesRemapCount = 0
+    var liveEntriesRemapTotalMilliseconds = 0
+    var liveEntriesChangedRowCount = 0
+    var rowClosureCount = 0
+    var liveNovelRowBodyCount = 0
+    var linkRowBodyCount = 0
+    var scheduleRowBodyCount = 0
+    var taskRowBodyCount = 0
+    var rowAppearCount = 0
+    var rowDisappearCount = 0
+    /// The update-end path, counted apart: the
+    /// snapshot invalidation when an update
+    /// finishes, the rebuild that follows it
+    /// (with its own time), and the all-surface
+    /// re-sync (`cardDidChange`) immediate and
+    /// held counts. A stop as the update
+    /// indicator disappears can then be told
+    /// from a stop during the update.
+    var updateEndInvalidateCount = 0
+    var updateEndRebuildCount = 0
+    var updateEndRebuildTotalMilliseconds = 0
+    var updateEndRebuildMaxMilliseconds = 0
+    var cardDidChangeImmediateCount = 0
+    var cardDidChangeDeferredCount = 0
 }
 
 struct ContentView: View {
@@ -6165,10 +6388,12 @@ struct ContentView: View {
     private enum VisibleEntry: Identifiable {
         case site(LinkItem)
         case task(TaskCardData)
-        var id: String {
+        var id: EntryID {
             switch self {
-            case .site(let item): return "site-\(item.id.uuidString)"
-            case .task(let card): return "task-\(card.id.uuidString)"
+            case .site(let item):
+                return EntryID(isSite: true, uuid: item.id)
+            case .task(let card):
+                return EntryID(isSite: false, uuid: card.id)
             }
         }
         var isDone: Bool {
@@ -6323,11 +6548,11 @@ struct ContentView: View {
         forceNear: Bool = false,
         applyDoneDisplay: Bool = true
     ) -> (entries: [VisibleEntry],
-          timingInputsByID: [String: ScheduleTimingInput]) {
+          timingInputsByID: [EntryID: ScheduleTimingInput]) {
         var entries = taskCards.map(VisibleEntry.task) + items.map(VisibleEntry.site)
         let nearOrdering = forceNear || sortModeRaw == "near"
             || sortModeRaw == "nearUpdated"
-        var timingInputsByID: [String: ScheduleTimingInput] = [:]
+        var timingInputsByID: [EntryID: ScheduleTimingInput] = [:]
         if nearOrdering {
             // 直近順 mixes tasks and sites, using the same
             // range/priority rule as the Live Activity and the
@@ -6440,7 +6665,7 @@ struct ContentView: View {
     private func applyingDoneDisplay(
         to entries: [VisibleEntry],
         sortFinishedByPosition: Bool,
-        timingInputsByID: [String: ScheduleTimingInput] = [:]
+        timingInputsByID: [EntryID: ScheduleTimingInput] = [:]
     ) -> [VisibleEntry] {
         switch doneDisplayState {
         case .hidden:
@@ -6547,7 +6772,7 @@ struct ContentView: View {
         allCards: [TaskCardData]
     ) -> (entries: [VisibleEntry],
           summaryInputs: [ScheduleTimingInput],
-          timingInputsByID: [String: ScheduleTimingInput]) {
+          timingInputsByID: [EntryID: ScheduleTimingInput]) {
         let scheduleSites = store.sortedItems.filter {
             $0.isArchived != true
                 && matchesTagFilter(
@@ -6612,6 +6837,30 @@ struct ContentView: View {
     /// at draw time instead.
     private struct ListRenderSnapshot {
         var entries: [VisibleEntry]
+        /// Each entry's position, so a row closure
+        /// reads its index by dictionary lookup
+        /// instead of the list generating an
+        /// enumerated array of every entry on each
+        /// redraw.
+        var indexByID: [EntryID: Int]
+        /// Each entry's row display values,
+        /// calculated once here (see
+        /// `SiteRowDisplayValues`). A site whose
+        /// registration changes after the snapshot
+        /// has only its own values remade, in
+        /// `liveEntries`.
+        var rowDisplayValuesByID: [EntryID: EntryRowDisplayValues]
+        /// Each displayed site's saved-page
+        /// deletion scope, judged once here for
+        /// every site together, so a row's long
+        /// press menu never scans all registrations.
+        var savedPageDeleteScopes: [UUID: String]
+        /// The display form and counts this
+        /// snapshot was built for, for the scroll
+        /// diagnostic copy.
+        var displayModeRaw: String
+        var displayedSiteCount: Int
+        var displayedTaskCount: Int
         var taskNavigationItems: [TaskEditNavigationItem]
         var tagBarOrder: [String]
         var tagCounts: [String: Int]
@@ -6637,16 +6886,10 @@ struct ContentView: View {
         /// timing input, timeline and free time before
         /// it, plus the summary line at the top. Empty
         /// and nil in the other forms.
-        var scheduleInputByID: [String: ScheduleTimingInput]
-        var scheduleTimelineByID: [String: ScheduleTimeline?]
-        var scheduleFreeTimeByID: [String: ScheduleFreeTime?]
+        var scheduleInputByID: [EntryID: ScheduleTimingInput]
+        var scheduleTimelineByID: [EntryID: ScheduleTimeline?]
+        var scheduleFreeTimeByID: [EntryID: ScheduleFreeTime?]
         var scheduleSummary: ScheduleSummary?
-        /// The summary's own inputs, held so the
-        /// schedule timelines and summary can be
-        /// restacked for a new minute without
-        /// rebuilding the snapshot's filtering
-        /// and sorting.
-        var scheduleSummaryInputs: [ScheduleTimingInput]
     }
 
     /// Every input the snapshot's filtering,
@@ -6657,12 +6900,14 @@ struct ContentView: View {
     /// data version by the one metadata-only
     /// judgement, and episode numbers, progress
     /// and spinner state are read live by the
-    /// rows. The minute is an input only while
-    /// no site update is running (直近順 follows
-    /// the clock then); during an update it is
+    /// rows. The minute is an input only in the
+    /// schedule list and only while no site
+    /// update is running; during an update it is
     /// held at the snapshot's minute, so the
-    /// list rebuilds once when the update ends
-    /// instead of once per minute or per page.
+    /// schedule list rebuilds once when the
+    /// update ends instead of once per minute
+    /// or per page. Every other form fixes the
+    /// minute, so it is not rebuilt every minute.
     private struct ListSnapshotFingerprint: Equatable {
         var siteDataVersion: Int
         var taskDataVersion: Int
@@ -6688,6 +6933,7 @@ struct ContentView: View {
         var nearPriority: String
         var logicalDay: Date
         var minute: Int
+        var novelSettingsVersion: Int
     }
 
     /// The held snapshot and the fingerprint it
@@ -6703,7 +6949,6 @@ struct ContentView: View {
     private final class ListSnapshotBox {
         var snapshot: ListRenderSnapshot?
         var fingerprint: ListSnapshotFingerprint?
-        var scheduleMinute: Int?
         var rebuildCount = 0
         /// Main-view renders, for the bulk update's
         /// diagnostic: how often the screen redrew
@@ -6718,7 +6963,13 @@ struct ContentView: View {
         var liveEntriesFingerprint:
             ListSnapshotFingerprint?
         var liveEntriesItemsRevision = -1
-        var liveEntriesScheduleMinute: Int?
+        /// Cumulative scroll-measurement counters,
+        /// handed to the rows; never reset.
+        let measurements = ListMeasurementCounters()
+        /// Set by the update-end invalidation;
+        /// the next rebuild is counted as the
+        /// update-end rebuild.
+        var pendingUpdateEndRebuild = false
     }
 
     /// Fetched-episode counts for the top
@@ -6727,6 +6978,157 @@ struct ContentView: View {
     private final class EpisodeProgressBox {
         var batch: [UUID: Int] = [:]
         var individual: [UUID: Int] = [:]
+    }
+
+    /// One site's row display values, from its
+    /// registration as it stands now. The one
+    /// place these are calculated, for the
+    /// snapshot build and for a single changed
+    /// site in `liveEntries` alike.
+    private func makeSiteRowDisplayValues(
+        _ item: LinkItem
+    ) -> SiteRowDisplayValues {
+        let isDone = item.isDoneToday
+        let isSkipped = item.isSkippedToday
+        let isStarted = item.isStartedToday
+        let canStart = (item.hasStartTime
+            || item.estimateMinutes != nil)
+            && !isDone && !isSkipped && !isStarted
+        let boundary = DayBoundary(
+            minutes: taskStore.dayBoundaryMinutes)
+        let overdueStartAt: Date?
+        if canStart, let startHour = item.startHour,
+           let startMinute = item.startMinute {
+            overdueStartAt = boundary.notificationStart(
+                scheduledDay: boundary.logicalDate(
+                    for: listNow),
+                hour: startHour, minute: startMinute)
+        } else {
+            overdueStartAt = nil
+        }
+        let spineCheckedLines: [String]
+        if let lastCheckedAt = item.lastCheckedAt {
+            spineCheckedLines = [
+                lastCheckedAt.formatted(
+                    .dateTime.month(.twoDigits)
+                        .day(.twoDigits)),
+                timingTimeText(lastCheckedAt),
+            ]
+        } else {
+            spineCheckedLines = ["未確認"]
+        }
+        return SiteRowDisplayValues(
+            item: item,
+            id: item.id,
+            title: item.title,
+            displayTitle: (item.isLinkBroken == true
+                ? "⚠️ " : "") + item.title,
+            isDoneToday: isDone,
+            isSkippedToday: isSkipped,
+            isStartedToday: isStarted,
+            isPinned: item.isPinned,
+            isOptional: item.isOptionalSite,
+            isLinkBroken: item.isLinkBroken == true,
+            tagNames: item.tagNames,
+            memo: item.memo,
+            timingSegments: item.timingLine.displaySegments,
+            lastOpenedText: lastOpenedText(item.lastOpenedAt),
+            lastCheckedText: lastCheckedText(item.lastCheckedAt),
+            isStale: isStale(item.lastCheckedAt),
+            initials: item.initials,
+            isNovel: novelStore.isNovel(item),
+            canStart: canStart,
+            canComplete: isStarted && !isDone && !isSkipped,
+            overdueStartAt: overdueStartAt,
+            spineMark: isDone ? .done
+                : isSkipped ? .skipped
+                : isStarted ? .started
+                : item.isPinned ? .pinned : .none,
+            spineCheckedLines: spineCheckedLines,
+            spineCheckedLabel: lastCheckedText(
+                item.lastCheckedAt))
+    }
+
+    /// One task's row display values, the task
+    /// counterpart of `makeSiteRowDisplayValues`.
+    private func makeTaskRowDisplayValues(
+        _ card: TaskCardData
+    ) -> TaskRowDisplayValues {
+        let effective = card.effective
+        let boundary = DayBoundary(
+            minutes: taskStore.dayBoundaryMinutes)
+        let overdueStartAt: Date?
+        let overdueDeadlineAt: Date?
+        if card.isRemainingToday,
+           effective.hasScheduledDate {
+            overdueDeadlineAt = effective.deadlineDate(
+                effectiveDay: card.occurrence.effectiveDay,
+                boundary: boundary)
+            overdueStartAt = card.occurrence.startedAt != nil
+                ? nil
+                : effective.scheduledStartDate(
+                    effectiveDay: card.occurrence.effectiveDay,
+                    boundary: boundary)
+        } else {
+            overdueStartAt = nil
+            overdueDeadlineAt = nil
+        }
+        var spineNumberLines: [String] = []
+        var spineNumberLabels: [String] = []
+        if effective.hasStartTime {
+            spineNumberLines.append(effective.timeText)
+            spineNumberLabels.append(
+                "開始時刻\(effective.timeText)")
+        }
+        if let estimate = effective.estimateMinutes {
+            spineNumberLines.append("\(estimate)分")
+            spineNumberLabels.append("目安\(estimate)分")
+        }
+        let spineMark: BookshelfSpineMark =
+            card.isCompleted ? .done
+            : card.isSkipped ? .skipped
+            : card.isExpired ? .expired
+            : (card.isPending
+               && card.occurrence.startedAt != nil)
+                ? .started : .none
+        var spineLabelParts = [effective.text]
+        if let markLabel = spineMark.label {
+            spineLabelParts.append(markLabel)
+        }
+        spineLabelParts += spineNumberLabels
+        return TaskRowDisplayValues(
+            card: card,
+            id: card.id,
+            text: effective.text,
+            isCompleted: card.isCompleted,
+            isSkipped: card.isSkipped,
+            isExpired: card.isExpired,
+            isPending: card.isPending,
+            isStarted: card.occurrence.startedAt != nil,
+            tag: effective.tag,
+            scheduleText: effective.hasScheduledDate
+                ? taskScheduleText(for: card) : nil,
+            displayMemo: card.displayMemo,
+            timingSegments: taskTimingLine(for: card)
+                .displaySegments,
+            photoFileName: card.definition.photoFileName,
+            overdueStartAt: overdueStartAt,
+            overdueDeadlineAt: overdueDeadlineAt,
+            spineMark: spineMark,
+            spineNumberLines: spineNumberLines,
+            spineAccessibilityLabel:
+                spineLabelParts.joined(separator: "、"))
+    }
+
+    private func makeEntryRowDisplayValues(
+        _ entry: VisibleEntry
+    ) -> EntryRowDisplayValues {
+        switch entry {
+        case .site(let item):
+            return .site(makeSiteRowDisplayValues(item))
+        case .task(let card):
+            return .task(makeTaskRowDisplayValues(card))
+        }
     }
 
     private func makeListRenderSnapshot() -> ListRenderSnapshot {
@@ -6825,8 +7227,34 @@ struct ContentView: View {
                 now: listNow,
                 freeTimeMinutes: scheduleFreeTimeMinutes)
         } ?? nil
+        var indexByID: [EntryID: Int] = [:]
+        var rowDisplayValuesByID:
+            [EntryID: EntryRowDisplayValues] = [:]
+        var displayedSiteCount = 0
+        var displayedTaskCount = 0
+        var displayedSites: [LinkItem] = []
+        for (index, entry) in entries.enumerated() {
+            indexByID[entry.id] = index
+            rowDisplayValuesByID[entry.id] =
+                makeEntryRowDisplayValues(entry)
+            switch entry {
+            case .site(let item):
+                displayedSiteCount += 1
+                displayedSites.append(item)
+            case .task:
+                displayedTaskCount += 1
+            }
+        }
         return ListRenderSnapshot(
             entries: entries,
+            indexByID: indexByID,
+            rowDisplayValuesByID: rowDisplayValuesByID,
+            savedPageDeleteScopes: store
+                .effectiveSavedPageDeleteScopes(
+                    for: displayedSites),
+            displayModeRaw: displayModeRaw,
+            displayedSiteCount: displayedSiteCount,
+            displayedTaskCount: displayedTaskCount,
             taskNavigationItems: entries.compactMap { entry in
                 if case .task(let card) = entry {
                     return .card(card)
@@ -6878,9 +7306,25 @@ struct ContentView: View {
                 uniqueKeysWithValues: zip(
                     entries, scheduleResult.freeTimes
                 ).map { ($0.id, $1) }),
-            scheduleSummary: scheduleSummary,
-            scheduleSummaryInputs:
-                schedule?.summaryInputs ?? [])
+            scheduleSummary: scheduleSummary)
+    }
+
+    /// Whether the minute rebuilds the whole
+    /// list: only the schedule list follows the
+    /// clock with a full rebuild every minute,
+    /// as it always has. Every other form,
+    /// 直近順 and 直近順（更新日時） included,
+    /// fixes the minute, so the list is not
+    /// rebuilt every minute. The logical day
+    /// stays an input in every form, so
+    /// 済み・やらない and the relative date
+    /// texts still turn over at the day boundary,
+    /// and a running row's elapsed time and the
+    /// overdue colour follow the minute at draw
+    /// time from the moments held in the row
+    /// display values.
+    private var minuteRebuildsList: Bool {
+        displayMode == .schedule
     }
 
     /// The list snapshot for this render: the
@@ -6889,13 +7333,26 @@ struct ContentView: View {
     /// changes. Page fetches, episode numbers,
     /// progress and spinner changes rebuild
     /// nothing here; the rows read those live.
-    /// The schedule list's timelines and summary
-    /// follow the minute from the held inputs,
-    /// without touching the filtering or order.
+    /// In the schedule list a new minute is a
+    /// fingerprint change like any other, so
+    /// the whole snapshot -- filtering, order,
+    /// timelines and summary -- rebuilds once
+    /// a minute, as it always has. While a site
+    /// update runs the minute is held, so that
+    /// rebuild waits until the update ends.
     private func currentListRenderSnapshot()
         -> ListRenderSnapshot {
         let minute = Int(
             listNow.timeIntervalSince1970 / 60)
+        let fingerprintMinute: Int
+        if !minuteRebuildsList {
+            fingerprintMinute = 0
+        } else if isSiteUpdateRunning {
+            fingerprintMinute =
+                listSnapshotBox.fingerprint?.minute ?? minute
+        } else {
+            fingerprintMinute = minute
+        }
         let fingerprint = ListSnapshotFingerprint(
             siteDataVersion: store.listDataVersion,
             taskDataVersion: taskStore.listDataVersion,
@@ -6928,51 +7385,93 @@ struct ContentView: View {
                 pomodoroSettings.remainingNearPriority),
             logicalDay: DayBoundary.logicalDate(
                 for: listNow),
-            minute: isSiteUpdateRunning
-                ? (listSnapshotBox.fingerprint?.minute
-                    ?? minute)
-                : minute)
-        if var snapshot = listSnapshotBox.snapshot,
+            minute: fingerprintMinute,
+            novelSettingsVersion: novelStore.settingsVersion)
+        if let snapshot = listSnapshotBox.snapshot,
            listSnapshotBox.fingerprint == fingerprint {
-            if displayMode == .schedule,
-               listSnapshotBox.scheduleMinute != minute {
-                let inputs = snapshot.entries.compactMap {
-                    snapshot.scheduleInputByID[$0.id]
-                }
-                let result = ScheduleTimelineCalculator
-                    .timelines(
-                        for: inputs, now: listNow,
-                        freeTimeMinutes:
-                            scheduleFreeTimeMinutes)
-                snapshot.scheduleTimelineByID = Dictionary(
-                    uniqueKeysWithValues: zip(
-                        snapshot.entries, result.timelines
-                    ).map { ($0.id, $1) })
-                snapshot.scheduleFreeTimeByID = Dictionary(
-                    uniqueKeysWithValues: zip(
-                        snapshot.entries, result.freeTimes
-                    ).map { ($0.id, $1) })
-                snapshot.scheduleSummary =
-                    ScheduleTimelineCalculator.summary(
-                        displayedInputs: inputs,
-                        timelines: result.timelines,
-                        freeTimes: result.freeTimes,
-                        allInputs:
-                            snapshot.scheduleSummaryInputs,
-                        now: listNow,
-                        freeTimeMinutes:
-                            scheduleFreeTimeMinutes)
-                listSnapshotBox.snapshot = snapshot
-                listSnapshotBox.scheduleMinute = minute
-            }
             return snapshot
         }
+        let rebuildStartedAt = Date()
         let snapshot = makeListRenderSnapshot()
+        let rebuildMilliseconds = Int(
+            Date().timeIntervalSince(rebuildStartedAt)
+                * 1000)
+        let measurements = listSnapshotBox.measurements
+        measurements.rebuildTotalMilliseconds +=
+            rebuildMilliseconds
+        measurements.rebuildMaxMilliseconds = max(
+            measurements.rebuildMaxMilliseconds,
+            rebuildMilliseconds)
+        recordRebuildReason(
+            from: listSnapshotBox.fingerprint,
+            to: fingerprint)
+        if listSnapshotBox.pendingUpdateEndRebuild {
+            listSnapshotBox.pendingUpdateEndRebuild = false
+            measurements.updateEndRebuildCount += 1
+            measurements
+                .updateEndRebuildTotalMilliseconds +=
+                rebuildMilliseconds
+            measurements
+                .updateEndRebuildMaxMilliseconds = max(
+                    measurements
+                        .updateEndRebuildMaxMilliseconds,
+                    rebuildMilliseconds)
+        }
         listSnapshotBox.snapshot = snapshot
         listSnapshotBox.fingerprint = fingerprint
-        listSnapshotBox.scheduleMinute = minute
         listSnapshotBox.rebuildCount += 1
+        // The live entries belong to the old
+        // snapshot; the next `liveEntries` call
+        // remaps from this one.
+        listSnapshotBox.liveEntriesCache = nil
         return snapshot
+    }
+
+    /// Counts one snapshot rebuild by what
+    /// changed, for the scroll diagnostic: the
+    /// minute alone, the data versions, the
+    /// display conditions, or anything else
+    /// (the first build, an invalidation, the
+    /// badge and near-range settings). A change
+    /// carrying several kinds counts as data
+    /// first, then display, so 分だけ means the
+    /// minute was truly the only change.
+    private func recordRebuildReason(
+        from old: ListSnapshotFingerprint?,
+        to new: ListSnapshotFingerprint
+    ) {
+        let measurements = listSnapshotBox.measurements
+        guard let old else {
+            measurements.rebuildOtherCount += 1
+            return
+        }
+        var minuteOnly = new
+        minuteOnly.minute = old.minute
+        if minuteOnly == old {
+            measurements.rebuildMinuteOnlyCount += 1
+        } else if old.siteDataVersion != new.siteDataVersion
+            || old.taskDataVersion != new.taskDataVersion
+            || old.dayRecordsVersion != new.dayRecordsVersion
+            || old.logicalDay != new.logicalDay
+            || old.novelSettingsVersion
+                != new.novelSettingsVersion {
+            measurements.rebuildDataCount += 1
+        } else if old.searchText != new.searchText
+            || old.selectedTags != new.selectedTags
+            || old.showUntaggedOnly != new.showUntaggedOnly
+            || old.sortModeRaw != new.sortModeRaw
+            || old.displayModeRaw != new.displayModeRaw
+            || old.showingTodayRemainingOnly
+                != new.showingTodayRemainingOnly
+            || old.hideDoneToday != new.hideDoneToday
+            || old.moveDoneToBottom != new.moveDoneToBottom
+            || old.finishedTodayDisplay
+                != new.finishedTodayDisplay
+            || old.hideEmptyTags != new.hideEmptyTags {
+            measurements.rebuildDisplayCount += 1
+        } else {
+            measurements.rebuildOtherCount += 1
+        }
     }
 
     /// The snapshot's entries with each site
@@ -6980,9 +7479,15 @@ struct ContentView: View {
     /// snapshot fixes which entries show and in
     /// what order, while a row's dates, marks
     /// and actions always read the live site.
-    /// A site that vanished since the snapshot
-    /// keeps its snapshot copy until the next
-    /// rebuild, which its deletion triggers.
+    /// Only a site whose registration actually
+    /// changed is replaced, and only its row
+    /// display values are remade; every other
+    /// entry is carried over as it stands, so a
+    /// stamp one site's update writes no longer
+    /// remaps all 368 entries. A site that
+    /// vanished since the snapshot keeps its
+    /// snapshot copy until the next rebuild,
+    /// which its deletion triggers.
     private func liveEntries(
         _ snapshot: ListRenderSnapshot
     ) -> [VisibleEntry] {
@@ -6990,24 +7495,43 @@ struct ContentView: View {
            listSnapshotBox.liveEntriesFingerprint
                == listSnapshotBox.fingerprint,
            listSnapshotBox.liveEntriesItemsRevision
-               == store.itemsRevision,
-           listSnapshotBox.liveEntriesScheduleMinute
-               == listSnapshotBox.scheduleMinute {
+               == store.itemsRevision {
             return cached
         }
-        let entries = snapshot.entries.map { entry in
-            guard case .site(let item) = entry,
-                  let live = store.liveItem(item.id)
-            else { return entry }
-            return .site(live)
+        let remapStartedAt = Date()
+        let previous = listSnapshotBox.liveEntriesCache
+        var entries = previous ?? snapshot.entries
+        var changedRowCount = 0
+        // The held snapshot's display values follow
+        // the changed sites, so the rows built from
+        // this snapshot read current values.
+        var heldSnapshot = listSnapshotBox.snapshot
+        for index in entries.indices {
+            guard case .site(let item) = entries[index],
+                  let live = store.liveItem(item.id),
+                  live != item
+            else { continue }
+            entries[index] = .site(live)
+            changedRowCount += 1
+            heldSnapshot?.rowDisplayValuesByID[
+                EntryID(isSite: true, uuid: live.id)] =
+                .site(makeSiteRowDisplayValues(live))
         }
+        if changedRowCount > 0 {
+            listSnapshotBox.snapshot = heldSnapshot
+        }
+        let measurements = listSnapshotBox.measurements
+        measurements.liveEntriesRemapCount += 1
+        measurements.liveEntriesRemapTotalMilliseconds +=
+            Int(Date().timeIntervalSince(remapStartedAt)
+                * 1000)
+        measurements.liveEntriesChangedRowCount +=
+            changedRowCount
         listSnapshotBox.liveEntriesCache = entries
         listSnapshotBox.liveEntriesFingerprint =
             listSnapshotBox.fingerprint
         listSnapshotBox.liveEntriesItemsRevision =
             store.itemsRevision
-        listSnapshotBox.liveEntriesScheduleMinute =
-            listSnapshotBox.scheduleMinute
         return entries
     }
 
@@ -7019,6 +7543,9 @@ struct ContentView: View {
     /// endings rebuild once between them.
     private func invalidateListSnapshotIfUpdateFinished() {
         guard !isSiteUpdateRunning else { return }
+        listSnapshotBox.measurements
+            .updateEndInvalidateCount += 1
+        listSnapshotBox.pendingUpdateEndRebuild = true
         listSnapshotBox.fingerprint = nil
     }
 
@@ -12343,6 +12870,9 @@ struct ContentView: View {
             pageDiagnosticText: pageDiagnosticText,
             pomodoroDiagnosticText: pomodoroDiagnosticText,
             backgroundDiagnosticText: backgroundDiagnosticText,
+            scrollMeasurementText: {
+                scrollMeasurementDiagnosticText()
+            },
             diagnosticEnabled: $diagnosticEnabled,
             backgroundDiagnosticEnabled: $backgroundDiagnosticEnabled,
             backgroundDiagnosticIncludeInBackup:
@@ -13584,79 +14114,97 @@ struct ContentView: View {
     /// judgement arrive from `LiveNovelSiteRow`, which
     /// follows this site's own changes for this row alone.
     private func scheduleSiteRow(
-        _ item: LinkItem, input: ScheduleTimingInput,
+        _ item: LinkItem,
+        values: SiteRowDisplayValues,
+        input: ScheduleTimingInput,
         timeline: ScheduleTimeline?,
         heldNumbers: NovelEpisodeNumbersRecord?,
         prefetchProgressText: String?,
         isNovel: Bool
     ) -> some View {
         let icon: ScheduleRowIcon
-        if item.isDoneToday {
+        if values.isDoneToday {
             icon = .done
-        } else if item.isSkippedToday {
+        } else if values.isSkippedToday {
             icon = .skipped
-        } else if let start = startAction(for: item) {
+        } else if values.canStart {
             icon = .start(
-                start,
-                overdueIconColor(
-                    isOverdue: siteIsOverdue(item)))
-        } else if let complete = completeAction(for: item) {
-            icon = .complete(complete)
+                { startSite(item) },
+                overdueIconColor(isOverdue:
+                    values.overdueStartAt.map {
+                        RemainingLiveActivityTask.isOverdue(
+                            scheduledStartAt: $0,
+                            deadlineAt: nil, now: listNow)
+                    } ?? false))
+        } else if values.canComplete {
+            icon = .complete {
+                undoableSiteDone(item, true)
+            }
         } else {
             icon = .site(isNovel: isNovel)
         }
         return ScheduleRow(
-            name: (item.isLinkBroken == true ? "⚠️ " : "")
-                + item.title,
-            nameStrikethrough: item.isDoneToday,
+            name: values.displayTitle,
+            nameStrikethrough: values.isDoneToday,
             durationText: scheduleDurationText(input: input),
             icon: icon,
-            iconAccessibilityName: item.title,
+            iconAccessibilityName: values.title,
             timeline: timeline,
-            isDimmed: item.isDoneToday || item.isSkippedToday,
+            isDimmed: values.isDoneToday
+                || values.isSkippedToday,
             updateState: siteUpdateDisplayState(for: item),
             prefetchProgressText: prefetchProgressText,
             onStopChecking: { stopCheckItem = item },
-            siteItem: item,
+            siteValues: values,
             novelDifference: heldNumbers?.difference ?? 0,
             novelProgressText: heldNumbers?.progressText,
-            onCheck: { requestCheck(item) })
+            onCheck: { requestCheck(item) },
+            counters: listSnapshotBox.measurements)
+            .equatable()
     }
 
     /// One schedule-list row for a task, the same shape
     /// as a site's. Pausing stays on the long press
     /// menu, like completing without starting.
     private func scheduleTaskRow(
-        _ card: TaskCardData, input: ScheduleTimingInput,
+        _ card: TaskCardData,
+        values: TaskRowDisplayValues,
+        input: ScheduleTimingInput,
         timeline: ScheduleTimeline?
     ) -> some View {
         let icon: ScheduleRowIcon
-        if card.isCompleted {
+        if values.isCompleted {
             icon = .done
-        } else if card.isExpired {
+        } else if values.isExpired {
             icon = .expired
-        } else if card.isSkipped {
+        } else if values.isSkipped {
             icon = .skipped
-        } else if card.isPending,
-                  card.occurrence.startedAt != nil {
+        } else if values.isPending, values.isStarted {
             icon = .complete { undoableTaskComplete(card) }
-        } else if card.isPending {
+        } else if values.isPending {
             icon = .start(
                 { startTask(card) },
-                overdueIconColor(
-                    isOverdue: taskIsOverdue(card)))
+                overdueIconColor(isOverdue:
+                    RemainingLiveActivityTask.isOverdue(
+                        scheduledStartAt:
+                            values.overdueStartAt,
+                        deadlineAt:
+                            values.overdueDeadlineAt,
+                        now: listNow)))
         } else {
             icon = .none
         }
         return ScheduleRow(
-            name: card.effective.text,
-            nameStrikethrough: card.isCompleted,
+            name: values.text,
+            nameStrikethrough: values.isCompleted,
             durationText: scheduleDurationText(input: input),
             icon: icon,
-            iconAccessibilityName: card.effective.text,
+            iconAccessibilityName: values.text,
             timeline: timeline,
-            isDimmed: !(card.isPending && !card.isSkipped),
-            updateState: .idle)
+            isDimmed: !(values.isPending && !values.isSkipped),
+            updateState: .idle,
+            counters: listSnapshotBox.measurements)
+            .equatable()
     }
 
     /// Reports an entry's appearance to the scroll
@@ -13712,7 +14260,7 @@ struct ContentView: View {
         // their new index, gone entries leave. This
         // runs on a count change only, never while
         // scrolling.
-        var remapped: [String: Int] = [:]
+        var remapped: [EntryID: Int] = [:]
         for (index, entry) in entries.enumerated()
         where listScrollBox.visibleIndexByID[entry.id]
             != nil {
@@ -13740,6 +14288,208 @@ struct ContentView: View {
         }
     }
 
+    /// The scroll measurement for the diagnostic
+    /// copy, assembled at the copy moment from
+    /// the cumulative counters: copy once before
+    /// scrolling and once after, and read the
+    /// difference. Nothing here is reset, so the
+    /// bulk update's own diagnostic (which reads
+    /// its start values) is unaffected. The
+    /// display form and counts are the held
+    /// snapshot's, the list as it was last built.
+    private func scrollMeasurementDiagnosticText()
+        -> String {
+        let measurements = listSnapshotBox.measurements
+        let extractionPending =
+            NovelExtractionQueueStore.pendingCounts
+        let snapshot = listSnapshotBox.snapshot
+        let modeLabel = snapshot.map {
+            DisplayMode(rawValue: $0.displayModeRaw)?.label
+                ?? $0.displayModeRaw
+        } ?? "未表示"
+        let siteCount = snapshot?.displayedSiteCount ?? 0
+        let taskCount = snapshot?.displayedTaskCount ?? 0
+        let copyTime = Date().formatted(
+            .dateTime.hour(.twoDigits(amPM: .omitted))
+                .minute(.twoDigits).second(.twoDigits))
+        var line1Parts: [String] = []
+        line1Parts.append(
+            "スクロール計測（累計）: コピー時刻 \(copyTime)")
+        line1Parts.append("表示形式 \(modeLabel)")
+        if isSiteUpdateRunning {
+            line1Parts.append("更新中")
+        }
+        line1Parts.append(
+            "表示 \(siteCount + taskCount)件"
+            + "（サイト\(siteCount)・タスク\(taskCount)）")
+        line1Parts.append(
+            "画面再描画 \(listSnapshotBox.renderCount)回")
+        line1Parts.append(
+            "一覧組み直し \(listSnapshotBox.rebuildCount)回"
+            + "（分だけ\(measurements.rebuildMinuteOnlyCount)"
+            + "・データ\(measurements.rebuildDataCount)"
+            + "・表示条件\(measurements.rebuildDisplayCount)"
+            + "・その他\(measurements.rebuildOtherCount)"
+            + "、合計\(measurements.rebuildTotalMilliseconds)ms"
+            + "・最大\(measurements.rebuildMaxMilliseconds)ms）")
+        var line2Parts: [String] = []
+        line2Parts.append(
+            "liveEntries再マップ"
+            + " \(measurements.liveEntriesRemapCount)回"
+            + "・合計\(measurements.liveEntriesRemapTotalMilliseconds)ms"
+            + "・変更行\(measurements.liveEntriesChangedRowCount)")
+        line2Parts.append(
+            "行クロージャ \(measurements.rowClosureCount)回")
+        line2Parts.append(
+            "body評価 LiveNovel"
+            + " \(measurements.liveNovelRowBodyCount)"
+            + "・LinkRow \(measurements.linkRowBodyCount)"
+            + "・ScheduleRow"
+            + " \(measurements.scheduleRowBodyCount)"
+            + "・TaskRow \(measurements.taskRowBodyCount)")
+        line2Parts.append(
+            "行の出現 \(measurements.rowAppearCount)"
+            + "・消滅 \(measurements.rowDisappearCount)")
+        line2Parts.append(
+            "抽出待ち現在 \(extractionPending.current)"
+            + "・最大 \(extractionPending.maximum)")
+        line2Parts.append(
+            "更新終了時 無効化"
+            + " \(measurements.updateEndInvalidateCount)"
+            + "・組み直し"
+            + "\(measurements.updateEndRebuildCount)回"
+            + "（合計"
+            + "\(measurements.updateEndRebuildTotalMilliseconds)ms"
+            + "・最大"
+            + "\(measurements.updateEndRebuildMaxMilliseconds)ms）")
+        line2Parts.append(
+            "全表面再構築 即時"
+            + " \(measurements.cardDidChangeImmediateCount)"
+            + "・保留"
+            + "\(measurements.cardDidChangeDeferredCount)")
+        let line1 = line1Parts.joined(separator: "、")
+        let line2 = line2Parts.joined(separator: "、")
+        return line1 + "\n" + line2
+    }
+
+    /// The snapshot's display values for one
+    /// entry, remade only if they are missing
+    /// (they are built for every displayed entry,
+    /// and a changed site's are remade in
+    /// `liveEntries`, so the fallback is a safety
+    /// net, not a path rows normally take).
+    private func siteRowValues(
+        _ snapshot: ListRenderSnapshot,
+        _ entry: VisibleEntry, _ item: LinkItem
+    ) -> SiteRowDisplayValues {
+        if case .site(let values) =
+            snapshot.rowDisplayValuesByID[entry.id] {
+            return values
+        }
+        return makeSiteRowDisplayValues(item)
+    }
+
+    private func taskRowValues(
+        _ snapshot: ListRenderSnapshot,
+        _ entry: VisibleEntry, _ card: TaskCardData
+    ) -> TaskRowDisplayValues {
+        if case .task(let values) =
+            snapshot.rowDisplayValuesByID[entry.id] {
+            return values
+        }
+        return makeTaskRowDisplayValues(card)
+    }
+
+    /// The overdue play-icon colour, judged at
+    /// draw time from the moments in the row
+    /// display values against the current minute:
+    /// a plain date comparison, so the colour
+    /// still turns at the minute without the
+    /// snapshot rebuilding.
+    private func siteOverdueIconColor(
+        _ values: SiteRowDisplayValues
+    ) -> Color? {
+        overdueIconColor(isOverdue:
+            values.overdueStartAt.map {
+                RemainingLiveActivityTask.isOverdue(
+                    scheduledStartAt: $0,
+                    deadlineAt: nil, now: listNow)
+            } ?? false)
+    }
+
+    private func taskOverdueIconColor(
+        _ values: TaskRowDisplayValues
+    ) -> Color? {
+        overdueIconColor(isOverdue:
+            RemainingLiveActivityTask.isOverdue(
+                scheduledStartAt: values.overdueStartAt,
+                deadlineAt: values.overdueDeadlineAt,
+                now: listNow))
+    }
+
+    /// One simple/list site row, built apart
+    /// from the list closure so the compiler
+    /// type-checks it on its own.
+    private func simpleSiteRow(
+        item: LinkItem,
+        values: SiteRowDisplayValues,
+        heldNumbers: NovelEpisodeNumbersRecord?,
+        prefetchProgressText: String?,
+        timingLabel: String,
+        measurements: ListMeasurementCounters
+    ) -> some View {
+        let onStart: (() -> Void)? = values.canStart
+            ? { startSite(item) } : nil
+        let onComplete: (() -> Void)? = values.canComplete
+            ? { undoableSiteDone(item, true) } : nil
+        return LinkRow(
+            values: values,
+            updateState: siteUpdateDisplayState(for: item),
+            isSimple: displayMode == .simple,
+            timingLabel: timingLabel,
+            tagColors: store.tagColors,
+            novelDifference: heldNumbers?.difference ?? 0,
+            novelProgressText: heldNumbers?.progressText,
+            overdueIconColor: siteOverdueIconColor(values),
+            onStart: onStart,
+            onComplete: onComplete,
+            prefetchProgressText: prefetchProgressText,
+            onStopChecking: { stopCheckItem = item },
+            counters: measurements) { requestCheck(item) }
+            .equatable()
+    }
+
+    /// One card-form site card, the card
+    /// counterpart of `simpleSiteRow`.
+    private func cardSiteCard(
+        item: LinkItem,
+        values: SiteRowDisplayValues,
+        heldNumbers: NovelEpisodeNumbersRecord?,
+        prefetchProgressText: String?,
+        timingLabel: String,
+        measurements: ListMeasurementCounters
+    ) -> some View {
+        let onStart: (() -> Void)? = values.canStart
+            ? { startSite(item) } : nil
+        let onComplete: (() -> Void)? = values.canComplete
+            ? { undoableSiteDone(item, true) } : nil
+        return LinkCard(
+            values: values,
+            updateState: siteUpdateDisplayState(for: item),
+            isSimple: false,
+            timingLabel: timingLabel,
+            tagColors: store.tagColors,
+            novelDifference: heldNumbers?.difference ?? 0,
+            novelProgressText: heldNumbers?.progressText,
+            overdueIconColor: siteOverdueIconColor(values),
+            onStart: onStart,
+            onComplete: onComplete,
+            prefetchProgressText: prefetchProgressText,
+            onStopChecking: { stopCheckItem = item },
+            counters: measurements) { requestCheck(item) }
+            .equatable()
+    }
+
     private func listView(
         _ snapshot: ListRenderSnapshot
     ) -> some View {
@@ -13752,12 +14502,17 @@ struct ContentView: View {
         // each site's values from its latest
         // registration.
         let entries = liveEntries(snapshot)
+        // `liveEntries` remakes a changed site's
+        // row display values in the held snapshot;
+        // read that copy so the rows show them.
+        let snapshot = listSnapshotBox.snapshot ?? snapshot
+        let indexByID = snapshot.indexByID
+        let measurements = listSnapshotBox.measurements
         return ScrollViewReader { proxy in
         List {
-            ForEach(
-                Array(entries.enumerated()),
-                id: \.element.id
-            ) { index, entry in
+            ForEach(entries) { entry in
+                let index = indexByID[entry.id] ?? 0
+                let _ = { measurements.rowClosureCount += 1 }()
                 if displayMode == .schedule,
                    let freeTime =
                     scheduleFreeTimeByID[entry.id] ?? nil {
@@ -13780,12 +14535,20 @@ struct ContentView: View {
                         } label: {
                             if displayMode == .schedule,
                                let input = scheduleInputByID[entry.id] {
-                                LiveNovelSiteRow(item: item) {
+                                LiveNovelSiteRow(
+                                    item: item,
+                                    isNovelValue: siteRowValues(
+                                        snapshot, entry, item)
+                                        .isNovel,
+                                    counters: measurements) {
                                     heldNumbers,
                                     prefetchProgressText,
                                     isNovel in
                                     scheduleSiteRow(
-                                        item, input: input,
+                                        item,
+                                        values: siteRowValues(
+                                            snapshot, entry, item),
+                                        input: input,
                                         timeline:
                                             scheduleTimelineByID[entry.id] ?? nil,
                                         heldNumbers: heldNumbers,
@@ -13794,14 +14557,29 @@ struct ContentView: View {
                                         isNovel: isNovel)
                                 }
                             } else {
-                                LiveNovelSiteRow(item: item) {
+                                LiveNovelSiteRow(
+                                    item: item,
+                                    isNovelValue: siteRowValues(
+                                        snapshot, entry, item)
+                                        .isNovel,
+                                    counters: measurements) {
                                     heldNumbers,
                                     prefetchProgressText, _ in
-                                    LinkRow(item: item, updateState: siteUpdateDisplayState(for: item), isSimple: displayMode == .simple, timingLabel: snapshot.timingLabels[item.id] ?? timingLabel(for: item), tagColors: store.tagColors, novelDifference: heldNumbers?.difference ?? 0, novelProgressText: heldNumbers?.progressText, overdueIconColor: overdueIconColor(isOverdue: siteIsOverdue(item)), onStart: startAction(for: item), onComplete: completeAction(for: item), prefetchProgressText: prefetchProgressText, onStopChecking: { stopCheckItem = item }) { requestCheck(item) }
+                                    simpleSiteRow(
+                                        item: item,
+                                        values: siteRowValues(
+                                            snapshot, entry, item),
+                                        heldNumbers: heldNumbers,
+                                        prefetchProgressText:
+                                            prefetchProgressText,
+                                        timingLabel: snapshot
+                                            .timingLabels[item.id]
+                                            ?? timingLabel(for: item),
+                                        measurements: measurements)
                                 }
                             }
                         }
-                        .contextMenu { itemMenu(item) }
+                        .contextMenu { itemMenu(item, deleteScope: snapshot.savedPageDeleteScopes[item.id]) }
                     case .task(let card):
                         Button {
                             openTaskOccurrence(
@@ -13812,11 +14590,25 @@ struct ContentView: View {
                             if displayMode == .schedule,
                                let input = scheduleInputByID[entry.id] {
                                 scheduleTaskRow(
-                                    card, input: input,
+                                    card,
+                                    values: taskRowValues(
+                                        snapshot, entry, card),
+                                    input: input,
                                     timeline:
                                         scheduleTimelineByID[entry.id] ?? nil)
                             } else {
-                                TaskRow(card: card, isSimple: displayMode == .simple, tagColors: store.tagColors, overdueIconColor: overdueIconColor(isOverdue: taskIsOverdue(card)), onStart: { startTask(card) }, onComplete: { undoableTaskComplete(card) }, onPause: { pauseTask(card) })
+                                let values = taskRowValues(
+                                        snapshot, entry, card)
+                                TaskRow(
+                                    values: values,
+                                    isSimple: displayMode == .simple,
+                                    tagColors: store.tagColors,
+                                    overdueIconColor: taskOverdueIconColor(values),
+                                    onStart: { startTask(card) },
+                                    onComplete: { undoableTaskComplete(card) },
+                                    onPause: { pauseTask(card) },
+                                    counters: measurements)
+                                    .equatable()
                             }
                         }
                         .contextMenu {
@@ -13848,10 +14640,12 @@ struct ContentView: View {
                 }
                 .id(entry.id)
                 .onAppear {
+                    measurements.rowAppearCount += 1
                     listScrollBox.visibleIndexByID[entry.id]
                         = index
                 }
                 .onDisappear {
+                    measurements.rowDisappearCount += 1
                     listScrollBox.visibleIndexByID
                         .removeValue(forKey: entry.id)
                 }
@@ -13965,24 +14759,41 @@ struct ContentView: View {
         _ snapshot: ListRenderSnapshot
     ) -> some View {
         let entries = liveEntries(snapshot)
+        let snapshot = listSnapshotBox.snapshot ?? snapshot
+        let indexByID = snapshot.indexByID
+        let measurements = listSnapshotBox.measurements
         return ScrollViewReader { proxy in
         ScrollView {
             VStack(spacing: 0) {
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
-                ForEach(
-                    Array(entries.enumerated()),
-                    id: \.element.id
-                ) { index, entry in
+                ForEach(entries) { entry in
+                    let index = indexByID[entry.id] ?? 0
+                    let _ = { measurements.rowClosureCount += 1 }()
                     Group {
                         switch entry {
                         case .site(let item):
                             Button {
                                 open(item)
                             } label: {
-                                LiveNovelSiteRow(item: item) {
+                                LiveNovelSiteRow(
+                                    item: item,
+                                    isNovelValue: siteRowValues(
+                                        snapshot, entry, item)
+                                        .isNovel,
+                                    counters: measurements) {
                                     heldNumbers,
                                     prefetchProgressText, _ in
-                                    LinkCard(item: item, updateState: siteUpdateDisplayState(for: item), isSimple: false, timingLabel: snapshot.timingLabels[item.id] ?? timingLabel(for: item), tagColors: store.tagColors, novelDifference: heldNumbers?.difference ?? 0, novelProgressText: heldNumbers?.progressText, overdueIconColor: overdueIconColor(isOverdue: siteIsOverdue(item)), onStart: startAction(for: item), onComplete: completeAction(for: item), prefetchProgressText: prefetchProgressText, onStopChecking: { stopCheckItem = item }) { requestCheck(item) }
+                                    cardSiteCard(
+                                        item: item,
+                                        values: siteRowValues(
+                                            snapshot, entry, item),
+                                        heldNumbers: heldNumbers,
+                                        prefetchProgressText:
+                                            prefetchProgressText,
+                                        timingLabel: snapshot
+                                            .timingLabels[item.id]
+                                            ?? timingLabel(for: item),
+                                        measurements: measurements)
                                 }
                             }
                             .offset(x: cardDragOffsets[item.id] ?? 0)
@@ -14000,7 +14811,7 @@ struct ContentView: View {
                                         performSwipe(item, rightward: value.translation.width > 0)
                                     }
                             )
-                            .contextMenu { itemMenu(item) }
+                            .contextMenu { itemMenu(item, deleteScope: snapshot.savedPageDeleteScopes[item.id]) }
                         case .task(let card):
                             Button {
                                 openTaskOccurrence(
@@ -14008,7 +14819,17 @@ struct ContentView: View {
                                     navigationItems:
                                         snapshot.taskNavigationItems)
                             } label: {
-                                TaskCard(card: card, tagColors: store.tagColors, overdueIconColor: overdueIconColor(isOverdue: taskIsOverdue(card)), onStart: { startTask(card) }, onComplete: { undoableTaskComplete(card) }, onPause: { pauseTask(card) })
+                                let values = taskRowValues(
+                                        snapshot, entry, card)
+                                TaskCard(
+                                    values: values,
+                                    tagColors: store.tagColors,
+                                    overdueIconColor: taskOverdueIconColor(values),
+                                    onStart: { startTask(card) },
+                                    onComplete: { undoableTaskComplete(card) },
+                                    onPause: { pauseTask(card) },
+                                    counters: measurements)
+                                    .equatable()
                             }
                             .offset(x: cardDragOffsets[card.id] ?? 0)
                             .simultaneousGesture(
@@ -14043,10 +14864,12 @@ struct ContentView: View {
                     }
                     .id(entry.id)
                     .onAppear {
+                        measurements.rowAppearCount += 1
                         listScrollBox.visibleIndexByID[entry.id]
                             = index
                     }
                     .onDisappear {
+                        measurements.rowDisappearCount += 1
                         listScrollBox.visibleIndexByID
                             .removeValue(forKey: entry.id)
                     }
@@ -14111,6 +14934,8 @@ struct ContentView: View {
         _ snapshot: ListRenderSnapshot
     ) -> some View {
         let entries = liveEntries(snapshot)
+        let snapshot = listSnapshotBox.snapshot ?? snapshot
+        let measurements = listSnapshotBox.measurements
         let rows = displayMode.bookshelfRows
         return GeometryReader { proxy in
             // The height on screen when the form
@@ -14141,6 +14966,9 @@ struct ContentView: View {
                             spacing: 6
                         ) {
                             ForEach(entries) { entry in
+                                let _ = {
+                                    measurements.rowClosureCount += 1
+                                }()
                                 bookshelfEntry(
                                     entry,
                                     snapshot: snapshot,
@@ -14203,20 +15031,31 @@ struct ContentView: View {
                 Button {
                     open(item)
                 } label: {
-                    LiveNovelSiteRow(item: item) {
+                    LiveNovelSiteRow(
+                        item: item,
+                        isNovelValue: siteRowValues(
+                            snapshot, entry, item).isNovel,
+                        counters:
+                            listSnapshotBox.measurements) {
                         heldNumbers,
                         prefetchProgressText,
                         _ in
                         siteSpine(
                             item,
+                            values: siteRowValues(
+                                snapshot, entry, item),
                             heldNumbers: heldNumbers,
                             prefetchProgressText:
                                 prefetchProgressText,
                             spineHeight: spineHeight)
+                            .equatable()
                     }
                 }
                 .contextMenu {
-                    itemMenu(item)
+                    itemMenu(
+                        item,
+                        deleteScope: snapshot
+                            .savedPageDeleteScopes[item.id])
                 }
             case .task(let card):
                 Button {
@@ -14225,8 +15064,11 @@ struct ContentView: View {
                         navigationItems:
                             snapshot.taskNavigationItems)
                 } label: {
-                    taskSpine(card,
-                              spineHeight: spineHeight)
+                    taskSpine(
+                        values: taskRowValues(
+                            snapshot, entry, card),
+                        spineHeight: spineHeight)
+                        .equatable()
                 }
                 .contextMenu {
                     taskMenu(
@@ -14253,6 +15095,7 @@ struct ContentView: View {
     /// without the whole shelf redrawing.
     private func siteSpine(
         _ item: LinkItem,
+        values: SiteRowDisplayValues,
         heldNumbers: NovelEpisodeNumbersRecord?,
         prefetchProgressText: String?,
         spineHeight: CGFloat
@@ -14271,31 +15114,18 @@ struct ContentView: View {
                 numberLines = [progressText]
             }
             numberLabel = "ページ数 \(progressText)"
-        } else if let lastCheckedAt = item.lastCheckedAt {
-            numberLines = [
-                lastCheckedAt.formatted(
-                    .dateTime.month(.twoDigits)
-                        .day(.twoDigits)),
-                timingTimeText(lastCheckedAt)
-            ]
-            numberLabel = lastCheckedText(lastCheckedAt)
         } else {
-            numberLines = ["未確認"]
-            numberLabel = lastCheckedText(nil)
+            numberLines = values.spineCheckedLines
+            numberLabel = values.spineCheckedLabel
         }
-        let mark: BookshelfSpineMark =
-            item.isDoneToday ? .done
-            : item.isSkippedToday ? .skipped
-            : item.isStartedToday ? .started
-            : item.isPinned ? .pinned : .none
-        var labelParts = [item.title]
-        if let markLabel = mark.label {
+        var labelParts = [values.title]
+        if let markLabel = values.spineMark.label {
             labelParts.append(markLabel)
         }
-        if item.isOptionalSite {
+        if values.isOptional {
             labelParts.append("任意")
         }
-        if item.isLinkBroken == true {
+        if values.isLinkBroken {
             labelParts.append("リンク切れ")
         }
         if difference >= 1 {
@@ -14304,16 +15134,16 @@ struct ContentView: View {
         }
         labelParts.append(numberLabel)
         return BookshelfSpine(
-            name: item.title,
-            mark: mark,
-            isOptional: item.isOptionalSite,
-            isLinkBroken: item.isLinkBroken == true,
+            name: values.title,
+            mark: values.spineMark,
+            isOptional: values.isOptional,
+            isLinkBroken: values.isLinkBroken,
             novelDifference: difference,
             numberLines: numberLines,
             spineAccessibilityLabel:
                 labelParts.joined(separator: "、"),
-            isDimmed: item.isDoneToday
-                || item.isSkippedToday,
+            isDimmed: values.isDoneToday
+                || values.isSkippedToday,
             updateState: siteUpdateDisplayState(for: item),
             prefetchProgressText: prefetchProgressText,
             onStopChecking: { stopCheckItem = item },
@@ -14324,43 +15154,20 @@ struct ContentView: View {
     /// the estimate, the values the row's schedule and
     /// timing lines carry.
     private func taskSpine(
-        _ card: TaskCardData,
+        values: TaskRowDisplayValues,
         spineHeight: CGFloat
     ) -> BookshelfSpine {
-        let effective = card.effective
-        var numberLines: [String] = []
-        var numberLabels: [String] = []
-        if effective.hasStartTime {
-            numberLines.append(effective.timeText)
-            numberLabels.append(
-                "開始時刻\(effective.timeText)")
-        }
-        if let estimate = effective.estimateMinutes {
-            numberLines.append("\(estimate)分")
-            numberLabels.append("目安\(estimate)分")
-        }
-        let mark: BookshelfSpineMark =
-            card.isCompleted ? .done
-            : card.isSkipped ? .skipped
-            : card.isExpired ? .expired
-            : (card.isPending
-               && card.occurrence.startedAt != nil)
-                ? .started : .none
-        var labelParts = [effective.text]
-        if let markLabel = mark.label {
-            labelParts.append(markLabel)
-        }
-        labelParts += numberLabels
-        return BookshelfSpine(
-            name: effective.text,
-            mark: mark,
+        BookshelfSpine(
+            name: values.text,
+            mark: values.spineMark,
             isOptional: false,
             isLinkBroken: false,
             novelDifference: 0,
-            numberLines: numberLines,
+            numberLines: values.spineNumberLines,
             spineAccessibilityLabel:
-                labelParts.joined(separator: "、"),
-            isDimmed: !(card.isPending && !card.isSkipped),
+                values.spineAccessibilityLabel,
+            isDimmed: !(values.isPending
+                        && !values.isSkipped),
             updateState: .idle,
             prefetchProgressText: nil,
             onStopChecking: nil,
@@ -14389,68 +15196,14 @@ struct ContentView: View {
         return Color(hex: hex)
     }
 
-    /// Same 超過 judgement as the remaining-task Live Activity:
-    /// past the scheduled start or the deadline. A started task
-    /// is judged by its deadline only, so starting early does
-    /// not turn the pause icon red when the start time arrives.
-    private func taskIsOverdue(_ card: TaskCardData) -> Bool {
-        guard card.isRemainingToday,
-              card.effective.hasScheduledDate else { return false }
-        let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
-        let deadlineAt = card.effective.deadlineDate(
-            effectiveDay: card.occurrence.effectiveDay,
-            boundary: boundary)
-        if card.occurrence.startedAt != nil {
-            return RemainingLiveActivityTask.isOverdue(
-                scheduledStartAt: nil,
-                deadlineAt: deadlineAt,
-                now: listNow)
-        }
-        return RemainingLiveActivityTask.isOverdue(
-            scheduledStartAt: card.effective.scheduledStartDate(
-                effectiveDay: card.occurrence.effectiveDay,
-                boundary: boundary),
-            deadlineAt: deadlineAt,
-            now: listNow)
-    }
-
-    /// A site is overdue once today's start time has passed and
-    /// it is still waiting to be started. Sites have no deadline.
-    private func siteIsOverdue(_ item: LinkItem) -> Bool {
-        guard canStart(item),
-              let startHour = item.startHour,
-              let startMinute = item.startMinute else {
-            return false
-        }
-        let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
-        let startAt = boundary.notificationStart(
-            scheduledDay: boundary.logicalDate(for: listNow),
-            hour: startHour,
-            minute: startMinute)
-        return RemainingLiveActivityTask.isOverdue(
-            scheduledStartAt: startAt,
-            deadlineAt: nil,
-            now: listNow)
-    }
-
     private func canStart(_ item: LinkItem) -> Bool {
         (item.hasStartTime || item.estimateMinutes != nil)
             && !item.isDoneToday && !item.isSkippedToday && !item.isStartedToday
     }
 
-    private func startAction(for item: LinkItem) -> (() -> Void)? {
-        guard canStart(item) else { return nil }
-        return { startSite(item) }
-    }
-
     private func startSite(_ item: LinkItem) {
         store.startToday(item)
         refreshNotifications(requestPermission: true)
-    }
-
-    private func completeAction(for item: LinkItem) -> (() -> Void)? {
-        guard item.isStartedToday, !item.isDoneToday, !item.isSkippedToday else { return nil }
-        return { undoableSiteDone(item, true) }
     }
 
     private func startTask(_ card: TaskCardData) {
@@ -14662,8 +15415,20 @@ struct ContentView: View {
         }
     }
 
+    /// `deleteScope` is the snapshot's
+    /// precomputed saved-page deletion scope for
+    /// this site; the menu then scans no
+    /// registrations. Without it (no snapshot
+    /// value), the scope is judged once here.
+    /// The confirmation and the deletion itself
+    /// still judge at their own moment, so a
+    /// stale display value can never delete.
     @ViewBuilder
-    private func itemMenu(_ item: LinkItem) -> some View {
+    private func itemMenu(
+        _ item: LinkItem, deleteScope: String? = nil
+    ) -> some View {
+        let savedPageDeleteScope = deleteScope
+            ?? store.effectiveSavedPageDeleteScope(for: item)
         if canStart(item) {
             Button { startSite(item) } label: {
                 Label("開始", systemImage: "play.circle")
@@ -14707,13 +15472,13 @@ struct ContentView: View {
         Button(role: .destructive) {
             savedPageDeleteItem = item
         } label: {
-            Label(store.effectiveSavedPageDeleteScope(for: item) == "never"
+            Label(savedPageDeleteScope == "never"
                   ? "保存ページを削除（消さない設定）"
-                  : store.effectiveSavedPageDeleteScope(for: item) == "read"
+                  : savedPageDeleteScope == "read"
                   ? "既読の保存ページを削除" : "保存ページを削除",
                   systemImage: "trash.slash")
         }
-        .disabled(store.effectiveSavedPageDeleteScope(for: item) == "never")
+        .disabled(savedPageDeleteScope == "never")
         Button {
             browserSession.close(item.id)
             store.setArchived(item, true)
@@ -15299,11 +16064,15 @@ struct ContentView: View {
     ) {
         if origin == .deferrableDuringSiteUpdate,
            isSiteUpdateRunning {
+            listSnapshotBox.measurements
+                .cardDidChangeDeferredCount += 1
             deferredBadgeUpdate = true
             refreshNotifications(
                 origin: .deferrableDuringSiteUpdate)
             return
         }
+        listSnapshotBox.measurements
+            .cardDidChangeImmediateCount += 1
         deferredBadgeUpdate = false
         updateBadge()
         refreshNotifications(origin: .immediate)
@@ -20169,6 +20938,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.138", ["一覧表示の計算をさらに軽くし、スクロールの診断記録を詳しくしました。"]),
         ("7.137", ["小説を開くときの保存済み表示の決め方を、話移動などと同じ処理に共通化しました。見える挙動は変えていません。"]),
         ("7.136", ["本棚表示を「本棚1段」と「本棚2段」に分け、1段では背表紙を画面いっぱいまで伸ばすようにしました。", "件数が減ったタブへ移ったときに空白が見える問題を直し、一覧表示の計算を軽くしました。"]),
         ("7.135", ["小説の取得条件と自動更新間隔の判定を共通化しました。見える挙動は変えていません。"]),
@@ -21852,6 +22622,16 @@ private struct LiveNovelSiteRow<Content: View>: View {
     /// the row is rebuilt for any other reason.
     @State private var ownLiveVersion = 0
     let item: LinkItem
+    /// The novel judgement from the snapshot's
+    /// row display values, when the caller has
+    /// it: drawing then parses no URL. The
+    /// settings observation above still
+    /// re-evaluates this row on a settings
+    /// change, and the snapshot rebuilds then
+    /// (its version is a fingerprint input), so
+    /// the supplied judgement is refreshed.
+    var isNovelValue: Bool? = nil
+    var counters: ListMeasurementCounters? = nil
     let content: (
         NovelEpisodeNumbersRecord?, String?, Bool
     ) -> Content
@@ -21866,8 +22646,9 @@ private struct LiveNovelSiteRow<Content: View>: View {
         // whole object.
         _ = settingsObservation.settings
         _ = ownLiveVersion
+        counters?.liveNovelRowBodyCount += 1
         let novelStore = NovelStore.shared
-        let isNovel = novelStore.isNovel(item)
+        let isNovel = isNovelValue ?? novelStore.isNovel(item)
         let heldNumbers = isNovel
             ? novelStore.heldEpisodeNumbers(for: item)
             : nil
@@ -22016,9 +22797,9 @@ struct SiteUpdateSpinnerOverlay: View {
     }
 }
 
-struct LinkRow: View {
+struct LinkRow: View, Equatable {
     @Environment(\.themePalette) private var palette
-    let item: LinkItem
+    let values: SiteRowDisplayValues
     let updateState: SiteUpdateDisplayState
     let isSimple: Bool
     let timingLabel: String
@@ -22031,38 +22812,63 @@ struct LinkRow: View {
     var onComplete: (() -> Void)? = nil
     var prefetchProgressText: String? = nil
     var onStopChecking: (() -> Void)? = nil
+    var counters: ListMeasurementCounters? = nil
     let onCheck: () -> Void
 
+    /// Compared by the values the row shows;
+    /// the action closures and the measurement
+    /// counters are not display values. The
+    /// start / complete buttons' presence is
+    /// part of what shows, so it is compared.
+    static func == (lhs: LinkRow, rhs: LinkRow) -> Bool {
+        lhs.values == rhs.values
+            && lhs.updateState == rhs.updateState
+            && lhs.isSimple == rhs.isSimple
+            && lhs.timingLabel == rhs.timingLabel
+            && lhs.tagColors == rhs.tagColors
+            && lhs.novelDifference == rhs.novelDifference
+            && lhs.novelProgressText == rhs.novelProgressText
+            && lhs.overdueIconColor == rhs.overdueIconColor
+            && (lhs.onStart == nil) == (rhs.onStart == nil)
+            && (lhs.onComplete == nil)
+                == (rhs.onComplete == nil)
+            && lhs.prefetchProgressText
+                == rhs.prefetchProgressText
+            && (lhs.onStopChecking == nil)
+                == (rhs.onStopChecking == nil)
+    }
+
     var body: some View {
-        HStack(spacing: 12) {
+        counters?.linkRowBodyCount += 1
+        return HStack(spacing: 12) {
             if !isSimple {
-                LinkIcon(item: item, size: 42)
+                LinkIcon(values: values, size: 42)
             }
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
-                    Text((item.isLinkBroken == true ? "⚠️ " : "") + item.title)
-                        .completedNameStrikethrough(item.isDoneToday)
+                    Text(values.displayTitle)
+                        .completedNameStrikethrough(values.isDoneToday)
                         .font(.body.weight(.semibold))
                         .foregroundStyle(palette.text)
                         .lineLimit(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
-                    if item.isDoneToday {
+                    if values.isDoneToday {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.caption)
                             .foregroundStyle(.green)
                     }
-                    if item.isSkippedToday {
+                    if values.isSkippedToday {
                         Image(systemName: "moon.fill")
                             .font(.caption)
                             .foregroundStyle(.indigo)
                     }
-                    if item.isPinned {
+                    if values.isPinned {
                         Image(systemName: "pin.fill")
                             .font(.caption)
                             .foregroundStyle(palette.secondary)
                     }
-                    if item.isOptionalSite {
+                    if values.isOptional {
                         Text("任意")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.orange)
@@ -22071,20 +22877,21 @@ struct LinkRow: View {
                             .background(Color.orange.opacity(0.15), in: Capsule())
                     }
                 }
-                if !item.tagNames.isEmpty { TagNamesText(tags: item.tagNames, tagColors: tagColors) }
+                if !values.tagNames.isEmpty { TagNamesText(tags: values.tagNames, tagColors: tagColors) }
                 if !isSimple {
                     Text("確認: " + timingLabel).font(.caption2).foregroundStyle(palette.secondary)
                 }
-            if let memo = item.memo, !memo.isEmpty {
+            if let memo = values.memo, !memo.isEmpty {
                     Text(memo)
                         .font(.caption)
                         .foregroundStyle(palette.secondary)
                         .lineLimit(1)
                 }
-                TimingLineView(values: item.timingLine,
-                               secondary: palette.secondary)
+                TimingLineView(
+                    segments: values.timingSegments,
+                    secondary: palette.secondary)
                 SiteCardBottomLine(
-                    item: item,
+                    values: values,
                     timingLabel: isSimple ? timingLabel : nil,
                     novelProgressText: novelProgressText)
             }
@@ -22098,7 +22905,7 @@ struct LinkRow: View {
                 }
                 .buttonStyle(.borderless)
                 .fixedSize()
-                .accessibilityLabel("\(item.title)を開始")
+                .accessibilityLabel("\(values.title)を開始")
             } else if let onComplete {
                 Button { onComplete() } label: {
                     Image(systemName: "checkmark.circle.fill")
@@ -22107,7 +22914,7 @@ struct LinkRow: View {
                 }
                 .buttonStyle(.borderless)
                 .fixedSize()
-                .accessibilityLabel("\(item.title)を済みにする")
+                .accessibilityLabel("\(values.title)を済みにする")
             }
             LatestCheckButton(
                 difference: novelDifference,
@@ -22119,7 +22926,7 @@ struct LinkRow: View {
         }
         .contentShape(Rectangle())
         .padding(.vertical, isSimple ? 1 : 3)
-        .opacity(updateState.isUnfinished ? 0.55 : ((item.isDoneToday || item.isSkippedToday) ? 0.5 : 1))
+        .opacity(updateState.isUnfinished ? 0.55 : ((values.isDoneToday || values.isSkippedToday) ? 0.5 : 1))
         .overlay {
             SiteUpdateSpinnerOverlay(
                 state: updateState,
@@ -22247,13 +23054,13 @@ struct ScheduleFreeTimeRow: View {
                             width: dotSize, height: dotSize)
                 }
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(timingTimeText(freeTime.start))
+                    Text(freeTime.startText)
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(palette.secondary)
                         .lineLimit(1)
                         .fixedSize()
                     Spacer(minLength: 0)
-                    Text(timingTimeText(freeTime.end))
+                    Text(freeTime.endText)
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(palette.secondary)
                         .lineLimit(1)
@@ -22264,7 +23071,7 @@ struct ScheduleFreeTimeRow: View {
                    height: timelineHeight)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(
-                "空き時間 \(freeTime.durationText)、\(timingTimeText(freeTime.start))から\(timingTimeText(freeTime.end))")
+                "空き時間 \(freeTime.durationText)、\(freeTime.startText)から\(freeTime.endText)")
         }
         .padding(.vertical, 1)
     }
@@ -22282,7 +23089,7 @@ struct ScheduleFreeTimeRow: View {
 /// so the names stay aligned. The timeline width
 /// grows with the text size instead of shrinking the
 /// times, so larger text makes the row taller.
-struct ScheduleRow: View {
+struct ScheduleRow: View, Equatable {
     @Environment(\.themePalette) private var palette
     @ScaledMetric(relativeTo: .title3)
     private var iconWidth: CGFloat = 32
@@ -22306,13 +23113,53 @@ struct ScheduleRow: View {
     /// page-count line and latest-check mark. The
     /// numbers are the held record the simple list
     /// reads, never counted while drawing.
-    var siteItem: LinkItem? = nil
+    var siteValues: SiteRowDisplayValues? = nil
     var novelDifference: Int = 0
     var novelProgressText: String? = nil
     var onCheck: (() -> Void)? = nil
+    var counters: ListMeasurementCounters? = nil
+
+    /// Compared by the values the row shows; the
+    /// icon's action and the counters are not
+    /// display values, but the icon's kind and
+    /// colour are.
+    static func == (lhs: ScheduleRow, rhs: ScheduleRow) -> Bool {
+        lhs.name == rhs.name
+            && lhs.nameStrikethrough == rhs.nameStrikethrough
+            && lhs.durationText == rhs.durationText
+            && lhs.iconKind == rhs.iconKind
+            && lhs.iconAccessibilityName
+                == rhs.iconAccessibilityName
+            && lhs.timeline == rhs.timeline
+            && lhs.isDimmed == rhs.isDimmed
+            && lhs.updateState == rhs.updateState
+            && lhs.prefetchProgressText
+                == rhs.prefetchProgressText
+            && (lhs.onStopChecking == nil)
+                == (rhs.onStopChecking == nil)
+            && lhs.siteValues == rhs.siteValues
+            && lhs.novelDifference == rhs.novelDifference
+            && lhs.novelProgressText == rhs.novelProgressText
+            && (lhs.onCheck == nil) == (rhs.onCheck == nil)
+    }
+
+    private var iconKind: String {
+        switch icon {
+        case .start(_, let color):
+            return "start-\(String(describing: color))"
+        case .complete: return "complete"
+        case .done: return "done"
+        case .skipped: return "skipped"
+        case .expired: return "expired"
+        case .site(let isNovel):
+            return isNovel ? "book" : "globe"
+        case .none: return "none"
+        }
+    }
 
     var body: some View {
-        HStack(spacing: 12) {
+        counters?.scheduleRowBodyCount += 1
+        return HStack(spacing: 12) {
             iconView
                 .frame(width: iconWidth)
             VStack(alignment: .leading, spacing: 3) {
@@ -22324,7 +23171,7 @@ struct ScheduleRow: View {
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity,
                            alignment: .leading)
-                if siteItem != nil {
+                if siteValues != nil {
                     HStack(spacing: 6) {
                         if let durationText {
                             Text(durationText)
@@ -22341,9 +23188,9 @@ struct ScheduleRow: View {
                                 action: onCheck)
                         }
                     }
-                    if let siteItem {
+                    if let siteValues {
                         SiteCardBottomLine(
-                            item: siteItem,
+                            values: siteValues,
                             novelProgressText: novelProgressText,
                             showsLastOpened: false)
                     }
@@ -22440,20 +23287,20 @@ struct ScheduleRow: View {
                     }
                 }
                 VStack(alignment: .leading, spacing: 0) {
-                    if let start = timeline.start {
-                        timeText(start, isLate: timeline.startIsLate)
+                    if let startText = timeline.startText {
+                        timeText(startText, isLate: timeline.startIsLate)
                     }
                     if timeline.start != nil,
                        timeline.end != nil {
                         Spacer(minLength: 0)
                     }
-                    if let end = timeline.end {
-                        timeText(end, isLate: timeline.endIsLate)
+                    if let endText = timeline.endText {
+                        timeText(endText, isLate: timeline.endIsLate)
                     }
                 }
             }
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(timelineAccessibilityLabel(timeline))
+            .accessibilityLabel(timeline.accessibilityText)
         } else {
             Color.clear
         }
@@ -22466,9 +23313,9 @@ struct ScheduleRow: View {
     }
 
     private func timeText(
-        _ date: Date, isLate: Bool
+        _ text: String, isLate: Bool
     ) -> some View {
-        Text(timingTimeText(date))
+        Text(text)
             .font(.caption.monospacedDigit())
             .foregroundStyle(
                 isLate ? Color.red : palette.secondary)
@@ -22476,21 +23323,9 @@ struct ScheduleRow: View {
             .fixedSize()
     }
 
-    private func timelineAccessibilityLabel(
-        _ timeline: ScheduleTimeline
-    ) -> String {
-        var parts: [String] = []
-        if let start = timeline.start {
-            parts.append("開始 \(timingTimeText(start))")
-        }
-        if let end = timeline.end {
-            parts.append("終了 \(timingTimeText(end))")
-        }
-        return parts.joined(separator: "、")
-    }
 }
 
-struct LinkCard: View {
+struct LinkCard: View, Equatable {
     @Environment(\.themePalette) private var palette
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     /// Card minimum height, growing with the text size so
@@ -22504,7 +23339,7 @@ struct LinkCard: View {
     private var isLargerText: Bool {
         dynamicTypeSize.isLargerThanStandard
     }
-    let item: LinkItem
+    let values: SiteRowDisplayValues
     let updateState: SiteUpdateDisplayState
     let isSimple: Bool
     let timingLabel: String
@@ -22517,13 +23352,34 @@ struct LinkCard: View {
     var onComplete: (() -> Void)? = nil
     var prefetchProgressText: String? = nil
     var onStopChecking: (() -> Void)? = nil
+    var counters: ListMeasurementCounters? = nil
     let onCheck: () -> Void
 
+    static func == (lhs: LinkCard, rhs: LinkCard) -> Bool {
+        lhs.values == rhs.values
+            && lhs.updateState == rhs.updateState
+            && lhs.isSimple == rhs.isSimple
+            && lhs.timingLabel == rhs.timingLabel
+            && lhs.tagColors == rhs.tagColors
+            && lhs.novelDifference == rhs.novelDifference
+            && lhs.novelProgressText == rhs.novelProgressText
+            && lhs.overdueIconColor == rhs.overdueIconColor
+            && (lhs.onStart == nil) == (rhs.onStart == nil)
+            && (lhs.onComplete == nil)
+                == (rhs.onComplete == nil)
+            && lhs.prefetchProgressText
+                == rhs.prefetchProgressText
+            && (lhs.onStopChecking == nil)
+                == (rhs.onStopChecking == nil)
+    }
+
     var body: some View {
+        counters?.linkRowBodyCount += 1
+        return
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 if !isSimple {
-                    LinkIcon(item: item, size: 44)
+                    LinkIcon(values: values, size: 44)
                 }
                 Spacer()
                 if let onStart {
@@ -22532,31 +23388,31 @@ struct LinkCard: View {
                             .foregroundStyle(overdueIconColor ?? .teal)
                     }
                     .buttonStyle(.borderless)
-                    .accessibilityLabel("\(item.title)を開始")
+                    .accessibilityLabel("\(values.title)を開始")
                 } else if let onComplete {
                     Button { onComplete() } label: {
                         Image(systemName: "checkmark.circle.fill")
                             .foregroundStyle(.green)
                     }
                     .buttonStyle(.borderless)
-                    .accessibilityLabel("\(item.title)を済みにする")
+                    .accessibilityLabel("\(values.title)を済みにする")
                 }
                 LatestCheckButton(
                     difference: novelDifference,
                     action: onCheck)
-                if item.isDoneToday {
+                if values.isDoneToday {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(.green)
                 }
-                if item.isSkippedToday {
+                if values.isSkippedToday {
                     Image(systemName: "moon.fill")
                         .foregroundStyle(.indigo)
                 }
-                if item.isPinned {
+                if values.isPinned {
                     Image(systemName: "pin.fill")
                         .foregroundStyle(palette.secondary)
                 }
-                if item.isOptionalSite {
+                if values.isOptional {
                     Text("任意")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.orange)
@@ -22568,24 +23424,25 @@ struct LinkCard: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(palette.secondary)
             }
-            Text((item.isLinkBroken == true ? "⚠️ " : "") + item.title)
-                .completedNameStrikethrough(item.isDoneToday)
+            Text(values.displayTitle)
+                .completedNameStrikethrough(values.isDoneToday)
                 .font(.headline)
                 .foregroundStyle(palette.text)
                 .multilineTextAlignment(.leading)
                 .lineLimit(isLargerText ? nil : 3)
             Spacer(minLength: 0)
-            if !item.tagNames.isEmpty { TagNamesText(tags: item.tagNames, tagColors: tagColors) }
-            if let memo = item.memo, !memo.isEmpty {
+            if !values.tagNames.isEmpty { TagNamesText(tags: values.tagNames, tagColors: tagColors) }
+            if let memo = values.memo, !memo.isEmpty {
                 Text(memo)
                     .font(.caption)
                     .foregroundStyle(palette.secondary)
                     .lineLimit(isLargerText ? nil : 1)
             }
-            TimingLineView(values: item.timingLine,
-                           secondary: palette.secondary)
+            TimingLineView(
+                segments: values.timingSegments,
+                secondary: palette.secondary)
             SiteCardBottomLine(
-                item: item,
+                values: values,
                 timingLabel: nil,
                 novelProgressText: novelProgressText)
         }
@@ -22595,7 +23452,7 @@ struct LinkCard: View {
         .padding(14)
         .background(palette.card.opacity(0.96), in: RoundedRectangle(cornerRadius: 18))
         .shadow(color: Color.brown.opacity(0.15), radius: 4, y: 2)
-        .opacity(updateState.isUnfinished ? 0.55 : ((item.isDoneToday || item.isSkippedToday) ? 0.5 : 1))
+        .opacity(updateState.isUnfinished ? 0.55 : ((values.isDoneToday || values.isSkippedToday) ? 0.5 : 1))
         .overlay {
             SiteUpdateSpinnerOverlay(
                 state: updateState,
@@ -22612,7 +23469,7 @@ struct LinkCard: View {
 /// task row shows, and 固定中 the pin. A novel
 /// site's 新着 is the rows' blue dot, overlaid on
 /// the spine's corner beside this mark.
-enum BookshelfSpineMark {
+enum BookshelfSpineMark: Equatable {
     case done, skipped, expired, started, pinned, none
 
     var iconName: String? {
@@ -22655,7 +23512,7 @@ enum BookshelfSpineMark {
 /// larger iPhone text makes the spine thicker and
 /// the numbers larger with it, never smaller; the
 /// column then holds fewer, larger characters.
-struct BookshelfSpine: View {
+struct BookshelfSpine: View, Equatable {
     @Environment(\.themePalette) private var palette
     @ScaledMetric(relativeTo: .body)
     private var spineWidth: CGFloat = 60
@@ -22702,6 +23559,26 @@ struct BookshelfSpine: View {
     /// visible height in 本棚1段, half of it (less
     /// the boards) in 本棚2段.
     let spineHeight: CGFloat
+
+    static func == (
+        lhs: BookshelfSpine, rhs: BookshelfSpine
+    ) -> Bool {
+        lhs.name == rhs.name
+            && lhs.mark == rhs.mark
+            && lhs.isOptional == rhs.isOptional
+            && lhs.isLinkBroken == rhs.isLinkBroken
+            && lhs.novelDifference == rhs.novelDifference
+            && lhs.numberLines == rhs.numberLines
+            && lhs.spineAccessibilityLabel
+                == rhs.spineAccessibilityLabel
+            && lhs.isDimmed == rhs.isDimmed
+            && lhs.updateState == rhs.updateState
+            && lhs.prefetchProgressText
+                == rhs.prefetchProgressText
+            && (lhs.onStopChecking == nil)
+                == (rhs.onStopChecking == nil)
+            && lhs.spineHeight == rhs.spineHeight
+    }
 
     /// Title columns in display order, left to
     /// right: the name's second column first, then
@@ -22865,15 +23742,24 @@ func nameDerivedColor(_ name: String) -> Color {
 /// instead of right-aligned) so it can use the full width to
 /// the right edge; only the update date/time segment takes the
 /// orange stale colour.
-struct SiteCardBottomLine: View {
+struct SiteCardBottomLine: View, Equatable {
     @Environment(\.themePalette) private var palette
-    let item: LinkItem
+    let values: SiteRowDisplayValues
     var timingLabel: String? = nil
     var novelProgressText: String? = nil
     /// The schedule list shows only the update /
     /// page-count part of this line, without the
     /// last-opened part the row and card show.
     var showsLastOpened: Bool = true
+
+    static func == (
+        lhs: SiteCardBottomLine, rhs: SiteCardBottomLine
+    ) -> Bool {
+        lhs.values == rhs.values
+            && lhs.timingLabel == rhs.timingLabel
+            && lhs.novelProgressText == rhs.novelProgressText
+            && lhs.showsLastOpened == rhs.showsLastOpened
+    }
 
     var body: some View {
         combinedText
@@ -22886,11 +23772,11 @@ struct SiteCardBottomLine: View {
 
     private var combinedText: Text {
         var text = Text(showsLastOpened
-                        ? lastOpenedText(item.lastOpenedAt) + "・"
+                        ? values.lastOpenedText + "・"
                         : "")
-            + Text(lastCheckedText(item.lastCheckedAt))
+            + Text(values.lastCheckedText)
                 .foregroundColor(
-                    isStale(item.lastCheckedAt)
+                    values.isStale
                         ? .orange : palette.secondary)
         // The episode numbers come before the timing
         // label: this line is truncated to one line, and
@@ -22910,9 +23796,9 @@ struct SiteCardBottomLine: View {
     private var accessibilityText: String {
         var parts: [String] = []
         if showsLastOpened {
-            parts.append(lastOpenedText(item.lastOpenedAt))
+            parts.append(values.lastOpenedText)
         }
-        parts.append(lastCheckedText(item.lastCheckedAt))
+        parts.append(values.lastCheckedText)
         if let timingLabel { parts.append(timingLabel) }
         if let novelProgressText {
             parts.append("ページ数 \(novelProgressText)")
@@ -22922,11 +23808,11 @@ struct SiteCardBottomLine: View {
 }
 
 struct LinkIcon: View {
-    let item: LinkItem
+    let values: SiteRowDisplayValues
     let size: CGFloat
 
     var body: some View {
-        Text(item.initials)
+        Text(values.initials)
             .font(.system(size: size * 0.38, weight: .bold))
             .foregroundStyle(.white)
             .frame(width: size, height: size)
@@ -22934,7 +23820,7 @@ struct LinkIcon: View {
     }
 
     private var color: Color {
-        nameDerivedColor(item.title)
+        nameDerivedColor(values.title)
     }
 }
 
@@ -25198,6 +26084,11 @@ struct DataDiagnosticResetSectionsView: View {
     let pageDiagnosticText: String
     let pomodoroDiagnosticText: String
     let backgroundDiagnosticText: String
+    /// Assembled at the copy moment, so the
+    /// cumulative counters are the values when
+    /// 「全体をコピー」 is tapped, not when this
+    /// screen appeared.
+    let scrollMeasurementText: () -> String
     @Binding var diagnosticEnabled: Bool
     @Binding var backgroundDiagnosticEnabled: Bool
     @Binding var backgroundDiagnosticIncludeInBackup: Bool
@@ -25226,6 +26117,7 @@ struct DataDiagnosticResetSectionsView: View {
             + pomodoroDiagnosticText
             + "\n--- 裏処理 ---\n"
             + backgroundDiagnosticText
+            + "\n" + scrollMeasurementText()
             + "\n--- 版 ---\n"
             + WidgetExtensionRunDiagnostic.summaryText
     }

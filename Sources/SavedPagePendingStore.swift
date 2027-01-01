@@ -133,6 +133,45 @@ enum SameURLSiteGroup {
             .max { deleteHardness(of: $0) < deleteHardness(of: $1) }
             ?? item.savedPageDeleteScope
     }
+
+    /// The same judgement for many registrations at
+    /// once, in the `effectiveTimings` shape: every
+    /// registration is grouped by its URL key once,
+    /// then each item reads its group's hardest
+    /// scope. The list snapshot uses this so a
+    /// row's long press menu never scans all
+    /// registrations. Results match
+    /// `effectiveDeleteScope(for:in:)` item by
+    /// item, including a registration with no
+    /// usable URL (its own scope) and one missing
+    /// from `all` (its same-URL group still counts,
+    /// as the single form counts it).
+    static func effectiveDeleteScopes(
+        for items: [LinkItem], in all: [LinkItem]
+    ) -> [UUID: String] {
+        var hardestByKey: [String: String] = [:]
+        for registration in all {
+            guard let groupKey = key(for: registration)
+            else { continue }
+            let own = registration.savedPageDeleteScope
+            if let current = hardestByKey[groupKey] {
+                hardestByKey[groupKey] =
+                    harderScope(current, own)
+            } else {
+                hardestByKey[groupKey] = own
+            }
+        }
+        var result: [UUID: String] = [:]
+        for item in items {
+            if let groupKey = key(for: item),
+               let hardest = hardestByKey[groupKey] {
+                result[item.id] = hardest
+            } else {
+                result[item.id] = item.savedPageDeleteScope
+            }
+        }
+        return result
+    }
 }
 
 // MARK: - Login-page detection (generic)
