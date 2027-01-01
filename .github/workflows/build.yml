@@ -102,7 +102,7 @@ jobs:
           ASSETS=(HelloApp.ipa icon/AppIcon-1024.png)
 
           cat > release-notes.md <<'NOTES'
-          - タスクの編集画面で、開始・完了アイコンを実績の見出しの右端へ移し、開始しても画面を閉じないようにしました。
+          - 予定一覧と一覧で、済み・やらないの並び順と時刻表示を見直し、実績あり完了のサイトの名前にも取消線を付けるようにしました。
           NOTES
 
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -147,13 +147,13 @@ jobs:
                       "bundleIdentifier": "com.example.helloapp",
                       "developerName": "ya-builds",
                       "subtitle": "毎日ちょっとずつでもやっていこう",
-                      "localizedDescription": "タスクの編集画面で、開始・完了アイコンを実績の見出しの右端へ移し、開始しても画面を閉じないようにしました。",
+                      "localizedDescription": "予定一覧と一覧で、済み・やらないの並び順と時刻表示を見直し、実績あり完了のサイトの名前にも取消線を付けるようにしました。",
                       "iconURL": icon_url,
                       "tintColor": "14B8A6",
                       "version": version,
                       "buildVersion": build,
                       "versionDate": date,
-                      "versionDescription": "タスクの編集画面で、開始・完了アイコンを実績の見出しの右端へ移し、開始しても画面を閉じないようにしました。",
+                      "versionDescription": "予定一覧と一覧で、済み・やらないの並び順と時刻表示を見直し、実績あり完了のサイトの名前にも取消線を付けるようにしました。",
                       "downloadURL": download_url,
                       "size": size,
                       "versions": [
@@ -161,7 +161,7 @@ jobs:
                               "version": version,
                               "buildVersion": build,
                               "date": date,
-                              "localizedDescription": "タスクの編集画面で、開始・完了アイコンを実績の見出しの右端へ移し、開始しても画面を閉じないようにしました。",
+                              "localizedDescription": "予定一覧と一覧で、済み・やらないの並び順と時刻表示を見直し、実績あり完了のサイトの名前にも取消線を付けるようにしました。",
                               "downloadURL": download_url,
                               "size": size,
                             "sha256": sha256,
