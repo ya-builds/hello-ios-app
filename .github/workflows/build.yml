@@ -102,7 +102,7 @@ jobs:
           ASSETS=(HelloApp.ipa icon/AppIcon-1024.png)
 
           cat > release-notes.md <<'NOTES'
-          - サイトの全更新で、実行中のサイトだけぐるぐるを表示し、順番待ちのサイトは時計の印で表示するようにしました。
+          - 小説の取得条件と自動更新間隔の判定を共通化しました。見える挙動は変えていません。
           NOTES
 
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -147,13 +147,13 @@ jobs:
                       "bundleIdentifier": "com.example.helloapp",
                       "developerName": "ya-builds",
                       "subtitle": "毎日ちょっとずつでもやっていこう",
-                      "localizedDescription": "サイトの全更新で、実行中のサイトだけぐるぐるを表示し、順番待ちのサイトは時計の印で表示するようにしました。",
+                      "localizedDescription": "小説の取得条件と自動更新間隔の判定を共通化しました。見える挙動は変えていません。",
                       "iconURL": icon_url,
                       "tintColor": "14B8A6",
                       "version": version,
                       "buildVersion": build,
                       "versionDate": date,
-                      "versionDescription": "サイトの全更新で、実行中のサイトだけぐるぐるを表示し、順番待ちのサイトは時計の印で表示するようにしました。",
+                      "versionDescription": "小説の取得条件と自動更新間隔の判定を共通化しました。見える挙動は変えていません。",
                       "downloadURL": download_url,
                       "size": size,
                       "versions": [
@@ -161,7 +161,7 @@ jobs:
                               "version": version,
                               "buildVersion": build,
                               "date": date,
-                              "localizedDescription": "サイトの全更新で、実行中のサイトだけぐるぐるを表示し、順番待ちのサイトは時計の印で表示するようにしました。",
+                              "localizedDescription": "小説の取得条件と自動更新間隔の判定を共通化しました。見える挙動は変えていません。",
                               "downloadURL": download_url,
                               "size": size,
                             "sha256": sha256,
