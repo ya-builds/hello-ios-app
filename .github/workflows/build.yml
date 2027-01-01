@@ -102,8 +102,7 @@ jobs:
           ASSETS=(HelloApp.ipa icon/AppIcon-1024.png)
 
           cat > release-notes.md <<'NOTES'
-          - 本棚表示を「本棚1段」と「本棚2段」に分け、1段では背表紙を画面いっぱいまで伸ばすようにしました。
-          - 件数が減ったタブへ移ったときに空白が見える問題を直し、一覧表示の計算を軽くしました。
+          - 小説を開くときの保存済み表示の決め方を、話移動などと同じ処理に共通化しました。見える挙動は変えていません。
           NOTES
 
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -148,13 +147,13 @@ jobs:
                       "bundleIdentifier": "com.example.helloapp",
                       "developerName": "ya-builds",
                       "subtitle": "毎日ちょっとずつでもやっていこう",
-                      "localizedDescription": "本棚表示を「本棚1段」と「本棚2段」に分け、1段では背表紙を画面いっぱいまで伸ばすようにしました。\n件数が減ったタブへ移ったときに空白が見える問題を直し、一覧表示の計算を軽くしました。",
+                      "localizedDescription": "小説を開くときの保存済み表示の決め方を、話移動などと同じ処理に共通化しました。見える挙動は変えていません。",
                       "iconURL": icon_url,
                       "tintColor": "14B8A6",
                       "version": version,
                       "buildVersion": build,
                       "versionDate": date,
-                      "versionDescription": "本棚表示を「本棚1段」と「本棚2段」に分け、1段では背表紙を画面いっぱいまで伸ばすようにしました。\n件数が減ったタブへ移ったときに空白が見える問題を直し、一覧表示の計算を軽くしました。",
+                      "versionDescription": "小説を開くときの保存済み表示の決め方を、話移動などと同じ処理に共通化しました。見える挙動は変えていません。",
                       "downloadURL": download_url,
                       "size": size,
                       "versions": [
@@ -162,7 +161,7 @@ jobs:
                               "version": version,
                               "buildVersion": build,
                               "date": date,
-                              "localizedDescription": "本棚表示を「本棚1段」と「本棚2段」に分け、1段では背表紙を画面いっぱいまで伸ばすようにしました。\n件数が減ったタブへ移ったときに空白が見える問題を直し、一覧表示の計算を軽くしました。",
+                              "localizedDescription": "小説を開くときの保存済み表示の決め方を、話移動などと同じ処理に共通化しました。見える挙動は変えていません。",
                               "downloadURL": download_url,
                               "size": size,
                             "sha256": sha256,
