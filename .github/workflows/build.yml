@@ -102,7 +102,7 @@ jobs:
           ASSETS=(HelloApp.ipa icon/AppIcon-1024.png)
 
           cat > release-notes.md <<'NOTES'
-          - 予定一覧と一覧で、済み・やらないの並び順と時刻表示を見直し、実績あり完了のサイトの名前にも取消線を付けるようにしました。
+          - サイトの全更新で、実行中のサイトだけぐるぐるを表示し、順番待ちのサイトは時計の印で表示するようにしました。
           NOTES
 
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -147,13 +147,13 @@ jobs:
                       "bundleIdentifier": "com.example.helloapp",
                       "developerName": "ya-builds",
                       "subtitle": "毎日ちょっとずつでもやっていこう",
-                      "localizedDescription": "予定一覧と一覧で、済み・やらないの並び順と時刻表示を見直し、実績あり完了のサイトの名前にも取消線を付けるようにしました。",
+                      "localizedDescription": "サイトの全更新で、実行中のサイトだけぐるぐるを表示し、順番待ちのサイトは時計の印で表示するようにしました。",
                       "iconURL": icon_url,
                       "tintColor": "14B8A6",
                       "version": version,
                       "buildVersion": build,
                       "versionDate": date,
-                      "versionDescription": "予定一覧と一覧で、済み・やらないの並び順と時刻表示を見直し、実績あり完了のサイトの名前にも取消線を付けるようにしました。",
+                      "versionDescription": "サイトの全更新で、実行中のサイトだけぐるぐるを表示し、順番待ちのサイトは時計の印で表示するようにしました。",
                       "downloadURL": download_url,
                       "size": size,
                       "versions": [
@@ -161,7 +161,7 @@ jobs:
                               "version": version,
                               "buildVersion": build,
                               "date": date,
-                              "localizedDescription": "予定一覧と一覧で、済み・やらないの並び順と時刻表示を見直し、実績あり完了のサイトの名前にも取消線を付けるようにしました。",
+                              "localizedDescription": "サイトの全更新で、実行中のサイトだけぐるぐるを表示し、順番待ちのサイトは時計の印で表示するようにしました。",
                               "downloadURL": download_url,
                               "size": size,
                             "sha256": sha256,
