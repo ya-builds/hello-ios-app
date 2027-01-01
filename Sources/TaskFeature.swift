@@ -8557,8 +8557,10 @@ struct TaskOccurrenceEditView: View {
                       String, Date?) -> Void)? = nil
     /// 「繰り返し設定に戻す」: clears this occurrence's overrides.
     var onResetOverrides: (() -> Void)? = nil
-    /// Edited actual start/end from the 実績 section,
-    /// called on save only when they changed.
+    /// Edited actual start/end from the 実績 section:
+    /// called on save when they changed, and at once
+    /// for the start icon, which saves only the
+    /// actual start and keeps this screen open.
     var onSaveActualTiming: ((Date?, Date?) -> Void)? = nil
     /// Past list only: reopen / delete this finished
     /// occurrence, from this screen only (no swipe or
@@ -8617,8 +8619,13 @@ struct TaskOccurrenceEditView: View {
     @State private var shareLinkText: String?
     @State private var showingSendUnavailable = false
 
-    /// Every editable value, used only to decide whether
-    /// moving to the previous/next task needs confirmation.
+    /// Every editable value as last saved, used only to
+    /// decide whether moving to the previous/next task
+    /// needs confirmation. The actual times move to
+    /// the saved start when the start icon saves it
+    /// alone, so that start is not later read as an
+    /// unsaved change; every other field keeps its
+    /// opening value until the whole screen saves.
     private struct EditSnapshot: Equatable {
         var text: String
         var selectedTag: String
@@ -8807,14 +8814,14 @@ struct TaskOccurrenceEditView: View {
         return estimateValidationMessage
     }
 
-    /// The start / complete action the toolbar icon
-    /// offers, judged from the actual values on
-    /// screen: no start yet offers start, a start
-    /// with no end offers complete, and an end
-    /// standing offers neither. A completed
-    /// occurrence whose end was cleared on screen
-    /// follows the screen values again; skipped and
-    /// expired occurrences never offer it.
+    /// The start / complete action the icon at the
+    /// right end of the 実績 header offers, judged
+    /// from the actual values on screen: no start
+    /// yet offers start, a start with no end offers
+    /// complete, and an end standing offers neither.
+    /// A completed occurrence whose end was cleared
+    /// on screen follows the screen values again;
+    /// skipped and expired occurrences never offer it.
     private enum ActualTimingAction {
         case start
         case complete
@@ -8827,13 +8834,43 @@ struct TaskOccurrenceEditView: View {
         return actualStartedAt == nil ? .start : .complete
     }
 
-    /// The toolbar icon: stamps the actual start or
-    /// end with this moment (seconds zeroed, the
-    /// same form as every actual time; completing
-    /// never lands before a start corrected into
-    /// the future), then saves the whole screen
-    /// through the same `saveAll()` as the save
-    /// button and closes.
+    /// The header icon for the shared 実績 section,
+    /// in the same form as the list icons. It stops
+    /// with the save button while anything on screen
+    /// cannot be saved; the section also freezes it
+    /// with the actual rows while the name or the
+    /// estimate cannot be saved.
+    private var actualTimingHeaderAction:
+        ActualTimingHeaderAction? {
+        guard let action = actualTimingAction else {
+            return nil
+        }
+        return ActualTimingHeaderAction(
+            systemName: action == .start
+                ? "play.circle.fill"
+                : "checkmark.circle.fill",
+            color: action == .start ? .teal : .green,
+            accessibilityLabel:
+                action == .start ? "開始" : "完了",
+            isEnabled: validationMessage == nil,
+            perform: { performActualTimingAction() })
+    }
+
+    /// The header icon, for starting and then
+    /// completing at once without leaving this
+    /// screen in between. Start stamps the actual
+    /// start with this moment (seconds zeroed, the
+    /// same form as every actual time), saves only
+    /// that through the same actual-timing path as
+    /// a save, and stays open showing the complete
+    /// icon; other unsaved changes stay unsaved, so
+    /// cancelling after a start keeps the start and
+    /// drops them. Complete stamps the actual end
+    /// (never before a start corrected into the
+    /// future, and keeping a start corrected by
+    /// hand), then saves the whole screen through
+    /// the same `saveAll()` as the save button and
+    /// closes, so no unsaved change is dropped.
     private func performActualTimingAction() {
         guard validationMessage == nil,
               let action = actualTimingAction else { return }
@@ -8842,14 +8879,17 @@ struct TaskOccurrenceEditView: View {
         case .start:
             actualStartedAt = now
             actualCompletedAt = nil
+            onSaveActualTiming?(now, nil)
+            initialSnapshot.actualStartedAt = now
+            initialSnapshot.actualCompletedAt = nil
         case .complete:
             actualCompletedAt = max(
                 now,
                 optionalDateWithSecondsZeroed(actualStartedAt)
                     ?? now)
+            saveAll()
+            dismiss()
         }
-        saveAll()
-        dismiss()
     }
 
     private func saveAll() {
@@ -9093,30 +9133,11 @@ struct TaskOccurrenceEditView: View {
                 }
                 if mode != .preview {
                     ToolbarItem(placement: .confirmationAction) {
-                        HStack(spacing: 16) {
-                            if let action = actualTimingAction {
-                                Button {
-                                    performActualTimingAction()
-                                } label: {
-                                    Image(systemName: action == .start
-                                        ? "play.circle.fill"
-                                        : "checkmark.circle.fill")
-                                        .foregroundStyle(
-                                            action == .start
-                                                ? Color.teal
-                                                : Color.green)
-                                }
-                                .disabled(validationMessage != nil)
-                                .accessibilityLabel(
-                                    action == .start
-                                        ? "開始" : "完了")
-                            }
-                            Button(mode == .createFromRepeat ? "作成" : "保存") {
-                                saveAll()
-                                dismiss()
-                            }
-                            .disabled(validationMessage != nil)
+                        Button(mode == .createFromRepeat ? "作成" : "保存") {
+                            saveAll()
+                            dismiss()
                         }
+                        .disabled(validationMessage != nil)
                     }
                 }
             }
@@ -9241,7 +9262,8 @@ struct TaskOccurrenceEditView: View {
                         // problem alone leaves them
                         // editable so it can be corrected.
                         isEnabled: nameValidationMessage == nil
-                            && estimateValidationMessage == nil)
+                            && estimateValidationMessage == nil,
+                        headerAction: actualTimingHeaderAction)
                 }
                 Section {
                     OptionalTaskDateRow(

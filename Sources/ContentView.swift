@@ -1028,6 +1028,20 @@ private struct ActualTimingRow: View {
     }
 }
 
+/// An optional action at the right end of the 実績
+/// section header. Only the task occurrence editor
+/// passes one (its start / complete icon); the site
+/// editor passes none, so no icon appears there.
+/// The section owns the icon's size and tap area so
+/// the header row keeps one form.
+struct ActualTimingHeaderAction {
+    let systemName: String
+    let color: Color
+    let accessibilityLabel: String
+    let isEnabled: Bool
+    let perform: () -> Void
+}
+
 /// The 実績 section shared by the task occurrence
 /// editor and the site editor, so both show and edit
 /// the actual start and end in the same form.
@@ -1047,13 +1061,18 @@ private struct ActualTimingRow: View {
 /// validation still stopping it until it is.
 /// `isEnabled` false freezes both rows (the task
 /// editor uses it while another field cannot be
-/// saved); the site editor leaves it enabled.
+/// saved); the site editor leaves it enabled. The
+/// header action freezes with the rows and also
+/// carries its own enabled state, so an actual-time
+/// problem can stop the icon while the rows stay
+/// editable to correct it.
 struct ActualTimingEditSection: View {
     @Binding var startedAt: Date?
     @Binding var completedAt: Date?
     var canAddStart: Bool
     var canEditEnd: Bool
     var isEnabled: Bool = true
+    var headerAction: ActualTimingHeaderAction? = nil
 
     /// A pair already out of order when the editor
     /// opened (or left so by old data): the ranges
@@ -1068,7 +1087,7 @@ struct ActualTimingEditSection: View {
     }
 
     var body: some View {
-        Section("実績") {
+        Section {
             ActualTimingRow(
                 label: "実績開始時刻", value: $startedAt,
                 canAdd: canAddStart,
@@ -1092,6 +1111,31 @@ struct ActualTimingEditSection: View {
                 LabeledContent(
                     "実績時間",
                     value: actualDurationText(actual))
+            }
+        } header: {
+            HStack(spacing: 8) {
+                Text("実績")
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                if let headerAction {
+                    let actionEnabled =
+                        isEnabled && headerAction.isEnabled
+                    Button {
+                        headerAction.perform()
+                    } label: {
+                        Image(systemName: headerAction.systemName)
+                            .font(.title3)
+                            .foregroundStyle(
+                                headerAction.color.opacity(
+                                    actionEnabled ? 1 : 0.35))
+                            .frame(minWidth: 44, minHeight: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!actionEnabled)
+                    .accessibilityLabel(
+                        headerAction.accessibilityLabel)
+                }
             }
         }
         .disabled(!isEnabled)
@@ -19466,6 +19510,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.132", ["タスクの編集画面で、開始・完了アイコンを実績の見出しの右端へ移し、開始しても画面を閉じないようにしました。"]),
         ("7.131", ["サイトの全更新を軽くし、更新中の診断記録を詳しくしました。", "「サイトを全更新する（裏）」は何も行わないようになりました。共有したサイトはアプリを開いたときに取り込まれます。", "続き位置の話数が分かっていてURLが分からない小説を、わかっているページから辿って表示できるようにしました。", "天気で傘タスクを作るとき、雨を見る時間帯と降水確率の条件を選べるようにし、タスク名に一番高い降水確率を入れるようにしました。"]),
         ("7.130", ["タスクの編集画面で、開始・完了をその場で記録できるようにしました。", "ヘルスケアの歩数は、オンにする前の分も含めて60日前まで判定するようにしました。"]),
         ("7.129", ["小説画面のメニューがちらちらする問題を直しました。", "サイトの全更新を見直し、更新中でも画面操作が返りやすくしました。"]),
