@@ -3452,10 +3452,23 @@ final class NovelStore: ObservableObject {
     func handleSavedPagesChanged(
         _ ids: Set<UUID>?,
         increasedSiteIDs: Set<UUID> = [],
-        recordsPageIncrease: Bool = true
+        recordsPageIncrease: Bool = true,
+        checkedSiteIDs: Set<UUID> = [],
+        checkedAt: Date? = nil
     ) {
         savedPagesVersion += 1
         savedPagesChangedSubject.send(ids)
+        // A page an update entrance saved
+        // stamps the last-checked date at
+        // once, before the numbers counting
+        // below: the stamp is already earned,
+        // and stopping or failing the rest
+        // of the update must not lose it.
+        if !checkedSiteIDs.isEmpty,
+           let checkedAt {
+            stampLastChecked(
+                ids: checkedSiteIDs, at: checkedAt)
+        }
         guard let ids else {
             refreshAllEpisodeNumbers()
             return
@@ -3898,6 +3911,87 @@ final class NovelStore: ObservableObject {
     /// registrations' dates moved to.
     static let pageIncreaseDateKey = "lastPageIncreasedAt"
 
+    /// Keeps the registration snapshot and its
+    /// index in step in place for the named
+    /// registrations, instead of dropping the
+    /// snapshot and reloading every registration
+    /// on the next lookup. The snapshot's age
+    /// does not restart.
+    private func updateRegistrationSnapshot(
+        ids: Set<UUID>,
+        mutate: (inout LinkItem) -> Void
+    ) {
+        if var cache = groupCache {
+            for index in cache.items.indices
+            where ids.contains(cache.items[index].id) {
+                mutate(&cache.items[index])
+            }
+            groupCache = cache
+            if var index = registrationIndex {
+                for id in ids {
+                    if var item =
+                        index.itemsByID[id] {
+                        mutate(&item)
+                        index.itemsByID[id] = item
+                    }
+                }
+                registrationIndex = index
+            }
+        }
+    }
+
+    /// Stamps the last-checked date on the named
+    /// registrations (deletion-pending included,
+    /// so same-URL siblings sharing the saved
+    /// pages stay in step), through the targeted
+    /// metadata entrance, and tells the list to
+    /// reflect those rows in place. A stamp
+    /// never moves backwards; only the named
+    /// rows are read to decide which actually
+    /// move, and when none does, nothing is
+    /// written and nothing is posted. The one
+    /// stamp both the update check's judgement
+    /// and a page saved by an update entrance
+    /// earn, so the two cannot drift apart.
+    /// Returns the registrations that moved.
+    @discardableResult
+    private func stampLastChecked(
+        ids: Set<UUID>, at date: Date
+    ) -> Set<UUID> {
+        let current = CoreDatabase.loadSites(ids: ids)
+        let moving = Set(current.filter {
+            date > ($0.lastCheckedAt
+                ?? .distantPast)
+        }.map(\.id))
+        guard !moving.isEmpty else { return [] }
+        let changed = CoreDatabase
+            .updateSiteCheckMetadata(
+                Dictionary(
+                    uniqueKeysWithValues:
+                        moving.map {
+                            ($0,
+                             SiteCheckMetadataUpdate(
+                                lastCheckedAt:
+                                    .set(date),
+                                isLinkBroken:
+                                    .set(false)))
+                        }))
+        guard !changed.isEmpty else { return [] }
+        updateRegistrationSnapshot(ids: changed) {
+            $0.lastCheckedAt = date
+            $0.isLinkBroken = false
+        }
+        NotificationCenter.default.post(
+            name: Notification.Name(
+                "pocketLink.siteChecked"),
+            object: self,
+            userInfo: [
+                "siteIDs": Array(changed),
+                "checkedAt": date
+            ])
+        return changed
+    }
+
     /// Stamps the page-increase date on the named
     /// registrations (deletion-pending included, so
     /// same-URL siblings stay in step). A stamp never
@@ -3917,25 +4011,8 @@ final class NovelStore: ObservableObject {
         let changed = persistPageIncrease(
             ids: moving, at: date)
         guard !changed.isEmpty else { return }
-        // Keep the registration snapshot and its
-        // index in step in place, instead of
-        // dropping the snapshot and reloading every
-        // registration on the next lookup. The
-        // snapshot's age does not restart.
-        if var cache = groupCache {
-            for index in cache.items.indices
-            where changed.contains(cache.items[index].id) {
-                cache.items[index].lastPageIncreasedAt =
-                    date
-            }
-            groupCache = cache
-            if var index = registrationIndex {
-                for id in changed {
-                    index.itemsByID[id]?
-                        .lastPageIncreasedAt = date
-                }
-                registrationIndex = index
-            }
+        updateRegistrationSnapshot(ids: changed) {
+            $0.lastPageIncreasedAt = date
         }
         NotificationCenter.default.post(
             name: Self.pageIncreaseNotification,
@@ -4044,12 +4121,16 @@ final class NovelStore: ObservableObject {
         // the next page and the list row moves one
         // episode at a time.
         PageArchiveStore.savedPagesChangedHandler = {
-            ids, increasedIDs in
+            change in
             Task { @MainActor in
                 NovelStore.shared
                     .handleSavedPagesChanged(
-                        ids,
-                        increasedSiteIDs: increasedIDs)
+                        change.siteIDs,
+                        increasedSiteIDs:
+                            change.increasedSiteIDs,
+                        checkedSiteIDs:
+                            change.checkedSiteIDs,
+                        checkedAt: change.checkedAt)
             }
         }
     }
@@ -7970,24 +8051,22 @@ final class NovelStore: ObservableObject {
         // from the notification without a reload.
         func stampChecked() -> Bool {
             let date = Date()
-            let updated = CoreDatabase
-                .updateSiteCheckMetadata([
-                    item.id: SiteCheckMetadataUpdate(
-                        lastCheckedAt: .set(date),
-                        isLinkBroken: .set(false))
-                ])
-            guard updated.contains(item.id) else {
-                return false
+            if stampLastChecked(
+                ids: [item.id], at: date)
+                .contains(item.id) {
+                return true
             }
-            NotificationCenter.default.post(
-                name: Notification.Name(
-                    "pocketLink.siteChecked"),
-                object: nil,
-                userInfo: [
-                    "siteID": item.id,
-                    "checkedAt": date
-                ])
-            return true
+            // Already stamped at or after this
+            // moment (a page this update saved
+            // stamped it first): the date stands
+            // and never moves backwards, and
+            // that is still a confirmed check.
+            // Anything else means the write did
+            // not land.
+            return CoreDatabase
+                .loadSites(ids: [item.id]).first?
+                .lastCheckedAt
+                .map { $0 >= date } ?? false
         }
 
         if !isFresh {

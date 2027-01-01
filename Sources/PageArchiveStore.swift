@@ -242,6 +242,28 @@ enum PageArchiveStore {
         case leave = "離脱時"
         case restore = "リストア"
         case unknown = "不明"
+
+        /// Whether a page this entrance actually
+        /// saved (a first save, or an overwrite
+        /// whose content changed) stamps the
+        /// site's last-checked date. The update
+        /// entrances do, so stopping, timing out
+        /// or failing part-way still reflects the
+        /// pages already saved. A page opened by
+        /// hand, a leaving re-save, a restore
+        /// and an unknown entrance do not: they
+        /// are not the update the date records,
+        /// and the manual open already stamps
+        /// through its own check result.
+        var stampsLastCheckedOnSave: Bool {
+            switch self {
+            case .autoUpdate, .prefetch, .pending:
+                return true
+            case .manual, .leave, .restore,
+                 .unknown:
+                return false
+            }
+        }
     }
 
     struct RemovalResult: Equatable {
@@ -341,32 +363,60 @@ enum PageArchiveStore {
             forKey: clearGenerationKey)
     }
 
+    /// One saved-pages change, as announced to
+    /// `savedPagesChangedHandler`.
+    struct SavedPagesChange {
+        /// Sites whose pages changed, or nil
+        /// when every site may have changed
+        /// (all-pages clear, replace restore).
+        var siteIDs: Set<UUID>?
+        /// Sites for which this change first
+        /// saved a page that was not held
+        /// before (a fetched page increasing
+        /// the saved pages, as opposed to an
+        /// overwrite, deletion, transfer or
+        /// restore).
+        var increasedSiteIDs: Set<UUID> = []
+        /// Sites whose last-checked date this
+        /// change stamps: an update entrance
+        /// saved a page whose content is new
+        /// or changed, so the save itself is
+        /// reflected even when the update then
+        /// stops, times out or fails. Empty
+        /// for every other change.
+        var checkedSiteIDs: Set<UUID> = []
+        /// When that page was saved; the date
+        /// the last-checked stamp moves to.
+        var checkedAt: Date? = nil
+    }
+
     /// Called after saved pages change through any
     /// entrance here (save, deletion, extraction,
-    /// transfer, restore placement), with the site IDs
-    /// whose pages changed, or nil when every site may
-    /// have changed (all-pages clear, replace restore),
-    /// and the IDs for which this change first saved a
-    /// page that was not held before (a fetched page
-    /// increasing the saved pages, as opposed to an
-    /// overwrite, deletion, transfer or restore).
-    /// This is the one signal the novel episode numbers
-    /// are refreshed from, so an entrance that forgets
-    /// to announce itself cannot leave the list numbers
-    /// stale: every mutation below goes through here.
-    /// The handler is called with the lock still held
-    /// on some paths, so it must not read saved pages
-    /// synchronously; NovelStore hops to the main actor
-    /// and counts from the database catalogue there.
+    /// transfer, restore placement). This is the
+    /// one signal the novel episode numbers are
+    /// refreshed from, so an entrance that forgets
+    /// to announce itself cannot leave the list
+    /// numbers stale: every mutation below goes
+    /// through here. The handler is called with
+    /// the lock still held on some paths, so it
+    /// must not read saved pages synchronously;
+    /// NovelStore hops to the main actor and
+    /// counts from the database catalogue there.
     static var savedPagesChangedHandler:
-        ((Set<UUID>?, Set<UUID>) -> Void)?
+        ((SavedPagesChange) -> Void)?
 
     private static func notifySavedPagesChanged(
         _ siteIDs: Set<UUID>?,
-        increasedSiteIDs: Set<UUID> = []
+        increasedSiteIDs: Set<UUID> = [],
+        checkedSiteIDs: Set<UUID> = [],
+        checkedAt: Date? = nil
     ) {
         savedPagesChangedHandler?(
-            siteIDs, increasedSiteIDs)
+            SavedPagesChange(
+                siteIDs: siteIDs,
+                increasedSiteIDs: increasedSiteIDs,
+                checkedSiteIDs: checkedSiteIDs,
+                checkedAt: checkedAt))
     }
 
     /// Proof of when a save began, for the clear race above.
@@ -3491,6 +3541,40 @@ enum PageArchiveStore {
                 return novelTextFingerprint(record)
             } ?? (preserveNovelText
                 ? existing?.novelTextFingerprint : nil)
+        // Whether this save brings new content:
+        // a page not held before, or an
+        // overwrite whose held fingerprints
+        // differ. Re-saving the same content
+        // is not an update, so it earns no
+        // last-checked stamp by itself (a
+        // confirmed check still stamps through
+        // its own result). A held fingerprint
+        // that was never recorded cannot prove
+        // the content unchanged, so that save
+        // counts as new content; when the page
+        // data is discarded, the body text
+        // alone is the held content and its
+        // fingerprint decides.
+        let contentChanged: Bool
+        if let existing {
+            let htmlUnchanged =
+                existing.htmlFingerprint != nil
+                && existing.htmlFingerprint
+                    == savedHTMLFingerprint
+            let textUnchanged =
+                existing.novelTextFingerprint
+                    == savedNovelTextFingerprint
+            let discardedTextUnchanged =
+                discarding
+                && existing.novelTextFingerprint
+                    != nil
+                && textUnchanged
+            contentChanged =
+                !(htmlUnchanged && textUnchanged)
+                && !discardedTextUnchanged
+        } else {
+            contentChanged = true
+        }
         let metadata = Metadata(
             url: pageURL.absoluteString,
             sourceURL: pageURL.absoluteString,
@@ -3827,10 +3911,28 @@ enum PageArchiveStore {
                     + " 目録更新=\(catalogAttempted)/\(catalogSucceeded)"
                     + " 連鎖=\(chainSucceeded)")
         }
+        // A page an update entrance actually
+        // saved, with new or changed content,
+        // stamps the last-checked date of
+        // every registration sharing these
+        // saved pages, at the moment it was
+        // saved. The stamp stands however the
+        // update ends after this page:
+        // stopped, timed out or failed on a
+        // later page. A save that did not
+        // succeed as a whole earns no stamp.
+        let checkedSiteIDs: Set<UUID> =
+            succeeded
+            && origin.stampsLastCheckedOnSave
+            && contentChanged
+            ? Set(context.siblingIDs) : []
         notifySavedPagesChanged(
             Set(context.siblingIDs),
             increasedSiteIDs: existing == nil
-                ? Set(context.siblingIDs) : [])
+                ? Set(context.siblingIDs) : [],
+            checkedSiteIDs: checkedSiteIDs,
+            checkedAt: checkedSiteIDs.isEmpty
+                ? nil : now)
         return succeeded
     }
 

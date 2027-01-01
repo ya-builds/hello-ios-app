@@ -3183,6 +3183,35 @@ final class LinkStore: ObservableObject {
         }
     }
 
+    /// Reflects a last-checked stamp the poster
+    /// has already written to the database (the
+    /// novel store, when an update saved a page
+    /// or its judgement confirmed the site):
+    /// only the named registrations move in
+    /// memory, deletion-pending ones included
+    /// so same-URL siblings stay in step, and
+    /// nothing is saved from here. A stamp
+    /// never moves backwards. Rows held still
+    /// by a running update keep their held sort
+    /// keys; only the recorded date on the live
+    /// row changes, so the row takes its new
+    /// place when its own update ends.
+    func applyCheckedAt(ids: Set<UUID>, at date: Date) {
+        updateCheckMetadataRows(
+            ids: ids, includeDeletionPending: true
+        ) { row in
+            let held = row.lastCheckedAt
+                ?? .distantPast
+            guard date > held
+                    || (date == held
+                        && row.isLinkBroken != false)
+            else { return false }
+            row.lastCheckedAt = max(held, date)
+            row.isLinkBroken = false
+            return true
+        }
+    }
+
     func setCheckTiming(_ id: UUID, timing: String?) {
         guard let index = items.firstIndex(where: { $0.id == id }),
               items[index].checkTiming != timing
@@ -7976,10 +8005,14 @@ struct ContentView: View {
                     notification)
             }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.siteChecked"))) { notification in
-                // Extraction-queue completion
-                // already wrote the targeted
-                // metadata; reflect that one row.
-                if let id = notification.userInfo?["siteID"] as? UUID,
+                // The poster already wrote the
+                // targeted metadata; reflect
+                // those rows in place only.
+                if let ids = notification.userInfo?["siteIDs"] as? [UUID],
+                   let date = notification.userInfo?["checkedAt"] as? Date {
+                    store.applyCheckedAt(
+                        ids: Set(ids), at: date)
+                } else if let id = notification.userInfo?["siteID"] as? UUID,
                    let date = notification.userInfo?["checkedAt"] as? Date {
                     store.markChecked(id, at: date)
                 }
@@ -20938,6 +20971,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.139", ["更新を途中で止めた場合でも、保存できたページがあれば行の最終確認日時に反映するようにしました。"]),
         ("7.138", ["一覧表示の計算をさらに軽くし、スクロールの診断記録を詳しくしました。"]),
         ("7.137", ["小説を開くときの保存済み表示の決め方を、話移動などと同じ処理に共通化しました。見える挙動は変えていません。"]),
         ("7.136", ["本棚表示を「本棚1段」と「本棚2段」に分け、1段では背表紙を画面いっぱいまで伸ばすようにしました。", "件数が減ったタブへ移ったときに空白が見える問題を直し、一覧表示の計算を軽くしました。"]),
