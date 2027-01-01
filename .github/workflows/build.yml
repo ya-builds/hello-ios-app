@@ -90,73 +90,6 @@ jobs:
           print(f"HelloApp.ipa OK: {version} ({build}), Watch版なし")
           PY
 
-      # 全部入り（Watch版＋Watchウィジェット入り）。
-      # Release設定でWatch版を外している
-      # EXCLUDED_SOURCE_FILE_NAMES だけを空に上書きして
-      # 2回目をビルドする。失敗してもSideStore用の公開は止めない。
-      - name: Build full app (with Watch)
-        id: full_build
-        continue-on-error: true
-        run: |
-          xcodebuild \
-            -project HelloApp.xcodeproj \
-            -scheme HelloApp \
-            -configuration Release \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath build-full \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            EXCLUDED_SOURCE_FILE_NAMES= \
-            build
-
-      - name: Package and verify full IPA
-        id: full_package
-        if: steps.full_build.outcome == 'success'
-        continue-on-error: true
-        run: |
-          mkdir -p PayloadFull/Payload
-          cp -R build-full/Build/Products/Release-iphoneos/HelloApp.app PayloadFull/Payload/
-          cd PayloadFull
-          zip -r ../HelloApp-Full.ipa Payload
-          cd ..
-          python3 <<'PY'
-          import plistlib
-          import re
-          import sys
-          import zipfile
-
-          project = open("project.yml", encoding="utf-8").read()
-          version = re.search(r'MARKETING_VERSION:\s*"([^"]+)"', project).group(1)
-          build = re.search(r'CURRENT_PROJECT_VERSION:\s*"([^"]+)"', project).group(1)
-
-          with zipfile.ZipFile("HelloApp-Full.ipa") as z:
-              names = z.namelist()
-              info = plistlib.loads(z.read("Payload/HelloApp.app/Info.plist"))
-              watch_infos = [n for n in names
-                             if "/Watch/" in n and n.endswith(".app/Info.plist")]
-              if not watch_infos:
-                  sys.exit("HelloApp-Full.ipa にWatch版アプリが入っていません")
-              watch_widget = [n for n in names
-                              if "/Watch/" in n and ".appex/" in n]
-              if not watch_widget:
-                  sys.exit("HelloApp-Full.ipa にWatchウィジェットが入っていません")
-              watch_info = plistlib.loads(z.read(watch_infos[0]))
-          actual = (info.get("CFBundleShortVersionString"), info.get("CFBundleVersion"))
-          if actual != (version, build):
-              sys.exit(f"HelloApp-Full.ipa version mismatch: IPA={actual} project.yml={(version, build)}")
-          watch_actual = (watch_info.get("CFBundleShortVersionString"),
-                          watch_info.get("CFBundleVersion"))
-          if watch_actual != (version, build):
-              sys.exit(f"Watch版 version mismatch: Watch={watch_actual} project.yml={(version, build)}")
-          print(f"HelloApp-Full.ipa OK: {version} ({build}), Watch版・Watchウィジェット入り")
-          PY
-
-      - uses: actions/upload-artifact@v4
-        if: steps.full_package.outcome == 'success'
-        with:
-          name: HelloApp-Full-ipa
-          path: HelloApp-Full.ipa
-
       - name: Publish release and SideStore source
         env:
           GH_TOKEN: ${{ github.token }}
@@ -167,18 +100,23 @@ jobs:
           export VERSION BUILD TAG
 
           ASSETS=(HelloApp.ipa icon/AppIcon-1024.png)
-          if [ -f HelloApp-Full.ipa ]; then
-            ASSETS+=(HelloApp-Full.ipa)
-          else
-            echo "::warning::全部入りIPA（HelloApp-Full.ipa）を作れなかったため、SideStore用だけ公開します"
-          fi
+
+          cat > release-notes.md <<'NOTES'
+          - サイトの全更新を軽くし、更新中の診断記録を詳しくしました。
+          - 「サイトを全更新する（裏）」は何も行わないようになりました。共有したサイトはアプリを開いたときに取り込まれます。
+          - 続き位置の話数が分かっていてURLが分からない小説を、わかっているページから辿って表示できるようにしました。
+          - 天気で傘タスクを作るとき、雨を見る時間帯と降水確率の条件を選べるようにし、タスク名に一番高い降水確率を入れるようにしました。
+          NOTES
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            gh release edit "$TAG" \
+              --title "毎日ちょっとずつ ${VERSION}" \
+              --notes-file release-notes.md
           else
             gh release create "$TAG" "${ASSETS[@]}" \
               --title "毎日ちょっとずつ ${VERSION}" \
-              --notes "SideStoreで更新するためのビルドです。HelloApp-Full.ipaはWatch版入りの全部入りです。"
+              --notes-file release-notes.md
           fi
 
           python3 <<'PY'
@@ -212,13 +150,13 @@ jobs:
                       "bundleIdentifier": "com.example.helloapp",
                       "developerName": "ya-builds",
                       "subtitle": "毎日ちょっとずつでもやっていこう",
-                      "localizedDescription": "公開サイトへのリンクを登録し、一覧とカードを切り替えながらアプリの中で開けます。",
+                      "localizedDescription": "サイトの全更新を軽くし、更新中の診断記録を詳しくしました。\n「サイトを全更新する（裏）」は何も行わないようになりました。共有したサイトはアプリを開いたときに取り込まれます。\n続き位置の話数が分かっていてURLが分からない小説を、わかっているページから辿って表示できるようにしました。\n天気で傘タスクを作るとき、雨を見る時間帯と降水確率の条件を選べるようにし、タスク名に一番高い降水確率を入れるようにしました。",
                       "iconURL": icon_url,
                       "tintColor": "14B8A6",
                       "version": version,
                       "buildVersion": build,
                       "versionDate": date,
-                      "versionDescription": f"毎日ちょっとずつ {version}",
+                      "versionDescription": "サイトの全更新を軽くし、更新中の診断記録を詳しくしました。\n「サイトを全更新する（裏）」は何も行わないようになりました。共有したサイトはアプリを開いたときに取り込まれます。\n続き位置の話数が分かっていてURLが分からない小説を、わかっているページから辿って表示できるようにしました。\n天気で傘タスクを作るとき、雨を見る時間帯と降水確率の条件を選べるようにし、タスク名に一番高い降水確率を入れるようにしました。",
                       "downloadURL": download_url,
                       "size": size,
                       "versions": [
@@ -226,7 +164,7 @@ jobs:
                               "version": version,
                               "buildVersion": build,
                               "date": date,
-                              "localizedDescription": f"毎日ちょっとずつ {version}",
+                              "localizedDescription": "サイトの全更新を軽くし、更新中の診断記録を詳しくしました。\n「サイトを全更新する（裏）」は何も行わないようになりました。共有したサイトはアプリを開いたときに取り込まれます。\n続き位置の話数が分かっていてURLが分からない小説を、わかっているページから辿って表示できるようにしました。\n天気で傘タスクを作るとき、雨を見る時間帯と降水確率の条件を選べるようにし、タスク名に一番高い降水確率を入れるようにしました。",
                               "downloadURL": download_url,
                               "size": size,
                             "sha256": sha256,
@@ -257,13 +195,3 @@ jobs:
             git pull --rebase origin main
             git push origin HEAD:main
           fi
-
-      - name: Warn if full IPA failed
-        if: steps.full_build.outcome != 'success' || steps.full_package.outcome != 'success'
-        run: |
-          echo "::warning::全部入りIPA（HelloApp-Full.ipa）の作成に失敗しました。SideStore用（HelloApp.ipa）は公開済みです。上の「Build full app (with Watch)」と「Package and verify full IPA」のログを確認してください"
-          {
-            echo "## 全部入りIPAの作成に失敗しました"
-            echo ""
-            echo "SideStore用（HelloApp.ipa）は公開済みです。全部入り（HelloApp-Full.ipa）はこのReleaseに入っていません。"
-          } >> "$GITHUB_STEP_SUMMARY"
