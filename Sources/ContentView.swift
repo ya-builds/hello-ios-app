@@ -1795,6 +1795,11 @@ enum CheckFetchKind {
     /// the changed-or-not judgement; counted as
     /// 判定待ち, not as a decided result.
     case queued
+    /// The walk to an undetermined reading
+    /// position reached the occasion's prefetch
+    /// count before deciding the page; counted
+    /// as 見送り, never as 失敗.
+    case skipped
 }
 
 /// Stores each site's last ETag / Last-Modified on-device and asks the
@@ -16434,15 +16439,29 @@ struct ContentView: View {
             targets: targets, skippedCount: skipped, manual: true)
     }
 
+    /// Episodes one update may newly fetch for
+    /// progress purposes: the occasion's prefetch
+    /// count for a prefetch-eligible novel, and
+    /// the same count for a novel whose reading
+    /// URL is undetermined, whose walk draws on
+    /// that count even when its fetch condition
+    /// keeps prefetch itself from running. A
+    /// determined, ineligible novel fetches no
+    /// episodes in the update and plans none.
     private func expectedPrefetchEpisodes(
         _ items: [LinkItem],
         context: NovelPrefetchContext
     ) -> Int {
-        items.filter {
-            prefetchEligible($0, context: context)
-        }.reduce(0) {
-            $0 + max(0, novelStore.domainSettings(for: $1)
-                .prefetchCount(for: context))
+        items.reduce(0) { total, item in
+            let count = max(
+                0, novelStore.domainSettings(for: item)
+                    .prefetchCount(for: context))
+            guard count > 0,
+                  prefetchEligible(item, context: context)
+                    || novelStore
+                        .readingURLUndetermined(for: item)
+            else { return total }
+            return total + count
         }
     }
 
@@ -16522,9 +16541,26 @@ struct ContentView: View {
         successfulCheckIDs.subtract(checkAllIDs)
         let prefetchItems = prefetchEligibleItems(
             targets, context: .bulk)
-        checkBatchExpectedEpisodes = prefetchItems.reduce(0) {
-            $0 + max(0, novelStore.domainSettings(for: $1)
-                .prefetchCount(for: .bulk))
+        // Planned episodes are the eligible
+        // novels' bulk counts, plus the same
+        // count for an undetermined novel the
+        // fetch condition keeps out of prefetch:
+        // its walk still draws on that count.
+        // The grouped eligibility above stays the
+        // one pass; only the undetermined check
+        // is added per remaining target.
+        let prefetchItemIDs = Set(prefetchItems.map(\.id))
+        checkBatchExpectedEpisodes = targets.reduce(0) {
+            total, item in
+            let count = max(
+                0, novelStore.domainSettings(for: item)
+                    .prefetchCount(for: .bulk))
+            guard count > 0,
+                  prefetchItemIDs.contains(item.id)
+                    || novelStore
+                        .readingURLUndetermined(for: item)
+            else { return total }
+            return total + count
         }
         episodeProgressBox.batch = [:]
         checkBatchSiteDonePeak = 0
@@ -19132,11 +19168,36 @@ struct ContentView: View {
                 generation
             let deadline = individual
                 ? nil : checkBatchDeadline
+            // The one budget for this site's unit:
+            // walking to an undetermined reading
+            // position and the prefetch after it
+            // together stay within the occasion's
+            // prefetch count, and the top progress
+            // bar follows the same count from the
+            // walk's first fetched episode.
+            let context: NovelPrefetchContext =
+                individual ? .individual : .bulk
+            let budget = NovelEpisodeFetchBudget(
+                limit: novelStore
+                    .domainSettings(for: item)
+                    .prefetchCount(for: context),
+                onProgress: { done in
+                    if individual {
+                        episodeProgressBox
+                            .individual[item.id] = done
+                        refreshIndividualProgress(item.id)
+                    } else {
+                        episodeProgressBox
+                            .batch[item.id] = done
+                        refreshCheckBatchProgress()
+                    }
+                })
             novelUpdateCheckTasks[item.id] = Task {
                 let outcome = await novelStore
                     .checkForUpdate(
                         item, mode: .screen,
                         deadline: deadline,
+                        budget: budget,
                         onSiteAccessFinished: {
                             // Site access is over;
                             // extraction continues in
@@ -19171,9 +19232,22 @@ struct ContentView: View {
                                 .insert(item.id)
                         }
                     case .skipped:
-                        // A manual update never
-                        // skips; nothing to record.
-                        break
+                        // The walk reached the
+                        // occasion's prefetch count
+                        // before deciding the page:
+                        // 見送り, never 失敗, and the
+                        // next update walks on.
+                        if individual {
+                            individualCheckKinds[item.id]
+                                = .skipped
+                        }
+                        if checkAllIDs.contains(item.id),
+                           !checkBatchSkippedTargetIDs
+                               .contains(item.id) {
+                            checkBatchSkippedTargetIDs
+                                .insert(item.id)
+                            checkBatchSkippedCount += 1
+                        }
                     case .failed:
                         if let failureMessage =
                             outcome.failureMessage {
@@ -19199,8 +19273,6 @@ struct ContentView: View {
                 // eligible mid-batch, and an
                 // individual update, use the
                 // one-site entrance.
-                let context: NovelPrefetchContext =
-                    individual ? .individual : .bulk
                 if !Task.isCancelled,
                    !stoppedCheckIDs.contains(item.id),
                    prefetchEligible(item, context: context) {
@@ -19209,21 +19281,26 @@ struct ContentView: View {
                            checkBatchPrefetchSession,
                        session.contains(item.id) {
                         await novelPrefetch.prefetch(
-                            item, in: session)
+                            item, in: session,
+                            budget: budget)
                     } else {
                         let failed = await novelPrefetch.run(
                             items: [item], mode: .screen,
                             context: context,
-                            deadline: deadline
-                        ) { itemID, done, _ in
-                            if individual {
-                                episodeProgressBox.individual[itemID] = done
-                                refreshIndividualProgress(itemID)
-                            } else {
-                                episodeProgressBox.batch[itemID] = done
-                                refreshCheckBatchProgress()
-                            }
-                        }
+                            deadline: deadline,
+                            budget: budget,
+                            onProgress: { itemID, done, _ in
+                                if individual {
+                                    episodeProgressBox
+                                        .individual[itemID] = done
+                                    refreshIndividualProgress(
+                                        itemID)
+                                } else {
+                                    episodeProgressBox
+                                        .batch[itemID] = done
+                                    refreshCheckBatchProgress()
+                                }
+                            })
                         prefetchBodyFailureIDs.formUnion(failed)
                     }
                 }
@@ -19264,6 +19341,10 @@ struct ContentView: View {
             case .fresh: checkBatchFreshIDs.insert(id)
             case .cache: checkBatchCacheIDs.insert(id)
             case .queued: checkBatchQueuedIDs.insert(id)
+            case .skipped:
+                // Recorded where the skipped outcome
+                // is received, never through here.
+                break
             }
         }
     }
@@ -19375,9 +19456,13 @@ struct ContentView: View {
                 individualCheckKinds[$0] == .queued
                     && !bodyFailed.contains($0)
             }.count
+            let skipped = finishedIndividualIDs.filter {
+                individualCheckKinds[$0] == .skipped
+                    && !bodyFailed.contains($0)
+            }.count
             let failed = max(
                 0, finishedIndividualIDs.count
-                    - fresh - cache - queued)
+                    - fresh - cache - queued - skipped)
             prefetchBodyFailureIDs.subtract(finishedIndividualIDs)
             let failureMessages = finishedIndividualIDs
                 .compactMap { updateFailureMessages[$0] }
@@ -19388,7 +19473,7 @@ struct ContentView: View {
                 "更新 対象\(finishedIndividualIDs.count)・取得\(fresh)・キャッシュ\(cache)・失敗\(failed)"
                 + (queued > 0
                     ? "・判定待ち\(queued)" : "")
-                + "・見送り0"
+                + "・見送り\(skipped)"
                 + (failureMessages.isEmpty
                     ? ""
                     : " " + failureMessages
@@ -20903,11 +20988,35 @@ struct BulkTagView: View {
     let onApply: (Set<UUID>, Set<String>) -> Void
     @State private var selectedIDs: Set<UUID> = []
     @State private var selectedTags: Set<String> = []
-    private var selectedItemCount: Int {
-        items.filter { selectedIDs.contains($0.id) }.count
+    // Screen-local only, never saved: hiding the sites
+    // that already carry every selected tag leaves the
+    // ones still to tag. With no tag selected nothing
+    // is processed yet, so nothing is hidden.
+    @State private var hidesProcessed = true
+    private var visibleItems: [LinkItem] {
+        guard hidesProcessed, !selectedTags.isEmpty else {
+            return items
+        }
+        return items.filter {
+            !selectedTags.isSubset(of: Set($0.tagNames))
+        }
     }
-    private var allItemsSelected: Bool {
-        !items.isEmpty && selectedItemCount == items.count
+    private var hiddenItemCount: Int {
+        items.count - visibleItems.count
+    }
+    private var selectedItemCount: Int {
+        visibleItems.filter { selectedIDs.contains($0.id) }.count
+    }
+    private var allVisibleItemsSelected: Bool {
+        !visibleItems.isEmpty
+            && selectedItemCount == visibleItems.count
+    }
+    /// A site that stops being visible also stops being
+    /// selected, so applying can never tag a site the
+    /// user cannot see.
+    private func pruneSelectionToVisible() {
+        selectedIDs.formIntersection(
+            Set(visibleItems.map(\.id)))
     }
     var body: some View {
         NavigationStack {
@@ -20922,31 +21031,61 @@ struct BulkTagView: View {
                             }
                         }.padding(.vertical, 2)
                     }
+                    HStack(spacing: 8) {
+                        Text("処理済みを非表示")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        Spacer(minLength: 8)
+                        if hiddenItemCount > 0 {
+                            Text("\(hiddenItemCount)件非表示")
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .fixedSize(
+                                    horizontal: true,
+                                    vertical: false)
+                        }
+                        Toggle(
+                            "処理済みを非表示",
+                            isOn: $hidesProcessed)
+                            .labelsHidden()
+                    }
                 }
                 Section {
-                    ForEach(items) { item in
+                    if visibleItems.isEmpty, !items.isEmpty {
+                        Text("表示するサイトはありません。")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(visibleItems) { item in
                         Button { if selectedIDs.contains(item.id) { selectedIDs.remove(item.id) } else { selectedIDs.insert(item.id) } } label: {
                             HStack { Image(systemName: selectedIDs.contains(item.id) ? "checkmark.circle.fill" : "circle"); Text(item.title).foregroundStyle(.primary); Spacer() }
                         }
                     }
                 } header: {
                     HStack {
-                        Text("サイト（\(selectedItemCount)/\(items.count)件選択中）")
+                        Text("サイト（\(selectedItemCount)/\(visibleItems.count)件選択中）")
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
                         Spacer()
-                        Button(allItemsSelected ? "全解除" : "全選択") {
-                            if allItemsSelected {
-                                selectedIDs.removeAll()
+                        Button(allVisibleItemsSelected ? "全解除" : "全選択") {
+                            if allVisibleItemsSelected {
+                                selectedIDs.subtract(
+                                    Set(visibleItems.map(\.id)))
                             } else {
-                                selectedIDs = Set(items.map(\.id))
+                                selectedIDs = Set(
+                                    visibleItems.map(\.id))
                             }
                         }
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
-                        .disabled(items.isEmpty)
+                        .disabled(visibleItems.isEmpty)
                     }
                 }
+            }
+            .onChange(of: selectedTags) { _, _ in
+                pruneSelectionToVisible()
+            }
+            .onChange(of: hidesProcessed) { _, _ in
+                pruneSelectionToVisible()
             }
             .navigationTitle("一括タグ付け")
             .navigationBarTitleDisplayMode(.inline)
@@ -20971,6 +21110,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.140", ["続き位置のURLが未確定の小説を辿る取得も、先取り件数の中で数えるようにしました。", "コンテンツ取得失敗の画面で更新中のとき、ぐるぐると『現在、コンテンツを更新しています。』を表示するようにしました。", "一括タグ付けで、選んだタグが付いているサイトを非表示にできるようにしました。"]),
         ("7.139", ["更新を途中で止めた場合でも、保存できたページがあれば行の最終確認日時に反映するようにしました。"]),
         ("7.138", ["一覧表示の計算をさらに軽くし、スクロールの診断記録を詳しくしました。"]),
         ("7.137", ["小説を開くときの保存済み表示の決め方を、話移動などと同じ処理に共通化しました。見える挙動は変えていません。"]),
@@ -26683,6 +26823,11 @@ final class BrowserSession: ObservableObject {
                     item, entrance: .display(
                         timing: timing, isWiFi: isWiFi,
                         isOnline: isOnline),
+                    // No budget on a display
+                    // entrance: opening the novel
+                    // walks to the reading episode
+                    // as before.
+                    budget: nil,
                     onSiteAccessFinished: {
                         SiteCheckMarkStore.release(
                             item.id, token: markToken)
@@ -27142,8 +27287,11 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// The fixed failure content is on screen:
     /// it is not a page of the work, so it is
     /// never saved and the reading position does
-    /// not move to it.
-    private(set) var showingFailureContent = false
+    /// not move to it. Published for the
+    /// updating line over it, which appears and
+    /// clears on this page's own publish.
+    @Published private(set) var
+        showingFailureContent = false
     /// The placeholder page the fixed failure
     /// content stands for, readable only while
     /// that content is showing: the general
@@ -30678,6 +30826,11 @@ struct BrowserView: View {
                         .id(currentItem.id)
                     DisplayCoverView(page: page)
                         .id(currentItem.id)
+                    FailureUpdatingOverlay(
+                        page: page,
+                        session: session,
+                        item: currentItem)
+                        .id(currentItem.id)
                     SavedPageFallbackBanner(page: page)
                         .id(currentItem.id)
                 }
@@ -31974,6 +32127,97 @@ struct LoadingIndicator: View {
         if page.isLoading, !page.isDisplayCovered {
             ProgressView()
                 .padding(.top, 8)
+        }
+    }
+}
+
+/// The updating line over the fixed failure
+/// content, the one common display for body
+/// text and page display alike (never copied
+/// into either fixed file): while this site's
+/// update is actually fetching behind the
+/// failure screen, a spinner and one line say
+/// so, instead of the screen looking stopped.
+/// It reads the two states that already span
+/// every entrance — the unified check's own
+/// activity (display, individual, bulk,
+/// automatic alike, entered only when a fetch
+/// runs) and the screen unit's checking state
+/// (which also spans the prefetch after a
+/// screen update) — so no entrance adds a
+/// flag of its own. A readable page never
+/// gets it, the display cover's spinner is
+/// never doubled, and when the update ends
+/// without deciding the page it clears back
+/// to the failure content alone. Centred, so
+/// it never covers the failure line at the
+/// top; the novel background and text colours
+/// match the page under it, as the display
+/// cover's do, and the line wraps at large
+/// text sizes instead of shrinking or
+/// truncating.
+struct FailureUpdatingOverlay: View {
+    @ObservedObject var page: WebPage
+    @ObservedObject var session: BrowserSession
+    @ObservedObject private var activity =
+        NovelStore.shared.updateActivity
+    @ObservedObject private var settingsObservation =
+        NovelStore.shared.settingsObservation
+    let item: LinkItem
+
+    var body: some View {
+        // Same-URL registrations share the saved
+        // pages and the decided position, so an
+        // update of any of them is this site
+        // updating, as the resolution that moves
+        // this screen already treats them.
+        let updating = page.showingFailureContent
+            && !NovelStore.shared
+                .sameURLRegistrations(for: item)
+                .map(\.id)
+                .filter {
+                    activity.siteIDs.contains($0)
+                        || session.checkingIDs
+                            .contains($0)
+                }
+                .isEmpty
+        if updating, !page.isDisplayCovered {
+            let hex = settingsObservation.settings
+                .backgroundHex
+            HStack(spacing: 8) {
+                if let hex {
+                    ProgressView()
+                        .tint(Color(hex: hex.foreground))
+                } else {
+                    ProgressView()
+                }
+                Text("現在、コンテンツを更新しています。")
+                    .font(.subheadline.weight(.semibold))
+                    .fixedSize(
+                        horizontal: false,
+                        vertical: true)
+            }
+            .foregroundStyle(
+                hex.map { Color(hex: $0.foreground) }
+                    ?? Color.primary)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background {
+                if let hex {
+                    RoundedRectangle(cornerRadius: 18)
+                        .fill(Color(hex: hex.background))
+                } else {
+                    RoundedRectangle(cornerRadius: 18)
+                        .fill(.regularMaterial)
+                }
+            }
+            .shadow(radius: 6)
+            .padding(.horizontal, 12)
+            .frame(
+                maxWidth: .infinity,
+                maxHeight: .infinity)
+            .accessibilityLabel(
+                "現在、コンテンツを更新しています。")
         }
     }
 }

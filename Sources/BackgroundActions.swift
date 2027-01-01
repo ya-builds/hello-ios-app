@@ -354,6 +354,7 @@ enum BackgroundSiteChecker {
         var checkedCount = 0
         var checkQueuedCount = 0
         var checkFailedCount = 0
+        var checkSkippedCount = 0
         diagnostic.stage(
             "サイト確認", result: "開始",
             counts: "対象=\(targets.count)")
@@ -395,13 +396,33 @@ enum BackgroundSiteChecker {
                                 else { break }
                                 firstCheckBox.mark()
                                 outcome.started += 1
+                                // The one budget for
+                                // this site's unit:
+                                // the walk and the
+                                // prefetch after it
+                                // together stay within
+                                // the batch prefetch
+                                // count.
+                                let budget =
+                                    await MainActor.run {
+                                        NovelEpisodeFetchBudget(
+                                            limit: NovelStore
+                                                .shared
+                                                .domainSettings(
+                                                    for: item)
+                                                .prefetchCount(
+                                                    for: .batch))
+                                    }
                                 switch await checkOne(
-                                    item, deadline: deadline)
+                                    item, deadline: deadline,
+                                    budget: budget)
                                 {
                                 case .confirmed:
                                     outcome.confirmed += 1
                                 case .queued:
                                     outcome.queued += 1
+                                case .skipped:
+                                    outcome.skipped += 1
                                 case .failed:
                                     outcome.failed += 1
                                 }
@@ -420,7 +441,8 @@ enum BackgroundSiteChecker {
                                     await NovelPrefetchCoordinator
                                         .shared.prefetch(
                                             item,
-                                            in: prefetchSession)
+                                            in: prefetchSession,
+                                            budget: budget)
                                 }
                             }
                             return outcome
@@ -440,6 +462,7 @@ enum BackgroundSiteChecker {
                             checkedCount += outcome.confirmed
                             checkQueuedCount += outcome.queued
                             checkFailedCount += outcome.failed
+                            checkSkippedCount += outcome.skipped
                         }
                     }
                 }
@@ -466,6 +489,7 @@ enum BackgroundSiteChecker {
                 + " 成功=\(checkedCount)"
                 + " 判定待ち=\(checkQueuedCount)"
                 + " 失敗=\(checkFailedCount)"
+                + " 見送り=\(checkSkippedCount)"
                 + " 未開始=\(targets.count - startedCount)")
         // Queued saved pages due at this update opportunity
         // (常時, and Wi-Fi時のみ on Wi-Fi), within the same
@@ -491,6 +515,7 @@ enum BackgroundSiteChecker {
                 + "\(firstCheckBox.seconds(from: runStartedAt))"
                 + " 開始=\(startedCount) 成功=\(checkedCount)"
                 + " 失敗=\(checkFailedCount)"
+                + " 見送り=\(checkSkippedCount)"
                 + " 未開始=\(targets.count - startedCount)")
         if checkQueuedCount > 0 {
             diagnostic.stage(
@@ -513,9 +538,11 @@ enum BackgroundSiteChecker {
     /// One background check's ending: confirmed
     /// (取得 / キャッシュ decided), queued
     /// (fetched; extraction and judgement
-    /// continue in their queue), or failed.
+    /// continue in their queue), skipped (the
+    /// walk reached the batch prefetch count;
+    /// 見送り, never a failure), or failed.
     private enum CheckOutcome {
-        case confirmed, queued, failed
+        case confirmed, queued, skipped, failed
     }
 
     /// One host lane's tally for the diagnostic:
@@ -524,11 +551,13 @@ enum BackgroundSiteChecker {
         var started = 0
         var confirmed = 0
         var queued = 0
+        var skipped = 0
         var failed = 0
     }
 
     private static func checkOne(
-        _ item: LinkItem, deadline: Date
+        _ item: LinkItem, deadline: Date,
+        budget: NovelEpisodeFetchBudget
     ) async -> CheckOutcome {
         guard let markToken =
             SiteCheckMarkStore.claimToken(item.id)
@@ -549,6 +578,7 @@ enum BackgroundSiteChecker {
                 await performCheck(
                     item: item, url: url,
                     deadline: deadline,
+                    budget: budget,
                     onSiteAccessFinished: {
                         SiteCheckMarkStore.release(
                             item.id, token: markToken)
@@ -589,6 +619,7 @@ enum BackgroundSiteChecker {
     /// the response either way.
     private static func performCheck(
         item: LinkItem, url: URL, deadline: Date,
+        budget: NovelEpisodeFetchBudget,
         onSiteAccessFinished: (() -> Void)? = nil
     ) async -> CheckOutcome {
         let isNovel = await MainActor.run { NovelStore.shared.isNovel(item) }
@@ -603,6 +634,7 @@ enum BackgroundSiteChecker {
                 .checkForUpdate(
                     item, mode: .batch,
                     deadline: deadline,
+                    budget: budget,
                     onSiteAccessFinished:
                         onSiteAccessFinished)
             switch outcome.kind {
@@ -619,9 +651,11 @@ enum BackgroundSiteChecker {
                 // recorded as confirmed here.
                 return .queued
             case .skipped:
-                // A background update never
-                // skips; nothing to record.
-                return .failed
+                // The walk reached the batch
+                // prefetch count before deciding
+                // the page: 見送り, not a failure,
+                // and no failure time is recorded.
+                return .skipped
             case .failed:
                 if let broken = outcome.isLinkBroken {
                     applyResult(

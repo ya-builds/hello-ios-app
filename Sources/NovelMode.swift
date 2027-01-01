@@ -190,6 +190,93 @@ enum NovelPrefetchContext {
     case individual
 }
 
+/// The one episode-fetch budget for one site's
+/// check-then-prefetch unit in an update: walking
+/// to an undetermined reading position and the
+/// prefetch after it draw on the same count, the
+/// occasion's prefetch count, so a walk that
+/// fetched five new episodes leaves no prefetch
+/// in a bulk update whose count is five, and a
+/// walk that resolved within the count leaves
+/// exactly the remainder to prefetch. Only a
+/// newly fetched and saved episode counts:
+/// following saved pages, a 304 handed back for
+/// a saved page, the contents resolution, the
+/// unified check's own fetch and re-reading the
+/// last saved page to read its next link never
+/// count, exactly as prefetch has always counted
+/// (the prefetch basis refill keeps its own
+/// existing rule: it counts only on the
+/// "saved pages" basis with nothing saved).
+/// A display entrance passes no budget: opening
+/// a novel walks to the reading episode as
+/// before, under its fetch condition alone.
+@MainActor
+final class NovelEpisodeFetchBudget {
+    let limit: Int
+    private(set) var done = 0
+    private let onProgress: ((Int) -> Void)?
+
+    init(limit: Int,
+         onProgress: ((Int) -> Void)? = nil) {
+        self.limit = max(0, limit)
+        self.onProgress = onProgress
+    }
+
+    var remaining: Int { max(0, limit - done) }
+    var isExhausted: Bool { remaining == 0 }
+
+    /// Records one fetched page. Returns whether
+    /// it counted: a 304 was already saved and
+    /// never counts.
+    @discardableResult
+    func recordFetched(statusCode: Int?) -> Bool {
+        guard statusCode != 304 else { return false }
+        done += 1
+        onProgress?(done)
+        return true
+    }
+}
+
+/// Which novels an update check is actually
+/// fetching for right now, whichever entrance
+/// started it (display, individual, bulk,
+/// automatic, background): the one state the
+/// failure screen's updating line reads, so no
+/// entrance keeps its own copy. A site enters
+/// only when a fetch is about to run — never
+/// for a check the fetch condition, interval
+/// or a zero prefetch count skips without
+/// fetching, so the line does not flash for a
+/// round that fetched nothing — and leaves
+/// when that check ends. The prefetch after a
+/// screen update is covered by the screen's
+/// own checking state, which spans the whole
+/// check-then-prefetch unit. Held apart from
+/// `NovelStore`'s publishing, like the settings
+/// observation slice, so an update starting or
+/// ending redraws only the line that reads it.
+@MainActor
+final class NovelUpdateActivity: ObservableObject {
+    @Published private(set) var siteIDs: Set<UUID> = []
+    private var retainCounts: [UUID: Int] = [:]
+
+    func retain(_ id: UUID) {
+        retainCounts[id, default: 0] += 1
+        siteIDs.insert(id)
+    }
+
+    func release(_ id: UUID) {
+        let remaining = (retainCounts[id] ?? 0) - 1
+        if remaining > 0 {
+            retainCounts[id] = remaining
+        } else {
+            retainCounts[id] = nil
+            siteIDs.remove(id)
+        }
+    }
+}
+
 struct NovelDomainSettings: Codable, Equatable {
     var maxConcurrent: Int = 1
     var waitSeconds: Int = 1
@@ -1835,6 +1922,9 @@ final class NovelStore: ObservableObject {
     /// The settings-only observation slice (see
     /// `NovelSettingsObservation`).
     let settingsObservation: NovelSettingsObservation
+    /// Novels an update check is fetching for
+    /// now (see `NovelUpdateActivity`).
+    let updateActivity = NovelUpdateActivity()
     /// Reading positions. Not @Published, and a
     /// position change sends no objectWillChange
     /// either: while reading, the scroll position
@@ -2838,7 +2928,8 @@ final class NovelStore: ObservableObject {
         _ item: LinkItem, mode: UpdateMode,
         deadline: Date?,
         priority: NovelFetchPriority,
-        saveToken: PageArchiveStore.SaveToken? = nil
+        saveToken: PageArchiveStore.SaveToken? = nil,
+        onFetchStarted: (() -> Void)? = nil
     ) async -> ContentsOnlyResolution {
         let saveToken = saveToken
             ?? PageArchiveStore.saveToken()
@@ -2924,6 +3015,7 @@ final class NovelStore: ObservableObject {
         // registration while this one waited for
         // the domain slot; the fetch re-checks
         // before loading anything.
+        onFetchStarted?()
         let outcome = await fetchContentsPage(
             item: current, registeredURL: current.url,
             contentsURL: contentsURL, mode: mode,
@@ -6942,9 +7034,18 @@ final class NovelStore: ObservableObject {
             /// A display entrance judged that no
             /// fetch was needed (fetch condition,
             /// auto-update interval, or a saved
-            /// page the setting spares). Nothing
-            /// was fetched and the last-checked
-            /// date does not move.
+            /// page the setting spares), or an
+            /// update whose walk to an
+            /// undetermined reading position
+            /// reached the occasion's prefetch
+            /// count before deciding the page.
+            /// Counted as 見送り, never as 失敗:
+            /// the position stays undetermined
+            /// and the next update walks on from
+            /// where this one reached. Pages
+            /// saved on the way still stamp the
+            /// last-checked date by the saved-page
+            /// signal, as any saved page does.
             case skipped
             /// Site access finished and the fetched
             /// page is queued for extraction and
@@ -7112,6 +7213,7 @@ final class NovelStore: ObservableObject {
         _ item: LinkItem, mode: UpdateMode = .screen,
         deadline: Date? = nil,
         entrance: UpdateCheckEntrance = .manual,
+        budget: NovelEpisodeFetchBudget?,
         onSiteAccessFinished: (() -> Void)? = nil
     ) async -> NovelUpdateCheckOutcome {
         // The clear generation of the whole check,
@@ -7128,6 +7230,24 @@ final class NovelStore: ObservableObject {
                   updateCheckTargetURL(for: item),
               initialTargetURL.host != nil
         else { return failed }
+        // The updating line's state for this
+        // check, entered only when a fetch is
+        // about to run (contents resolution,
+        // the walk, or the checked page itself),
+        // so a round skipped without fetching
+        // never flashes it. Released however
+        // this check ends.
+        var activityRetained = false
+        func beginActivity() {
+            guard !activityRetained else { return }
+            activityRetained = true
+            updateActivity.retain(item.id)
+        }
+        defer {
+            if activityRetained {
+                updateActivity.release(item.id)
+            }
+        }
         // Whether this entrance may fetch at all.
         // A manual entrance always may, exactly as
         // before: the auto-update interval never
@@ -7167,7 +7287,8 @@ final class NovelStore: ObservableObject {
                     item, mode: mode,
                     deadline: deadline,
                     priority: .update,
-                    saveToken: saveToken)
+                    saveToken: saveToken,
+                    onFetchStarted: beginActivity)
             if resolution.fetchFailed
                 || resolution.failureMessage != nil {
                 return NovelUpdateCheckOutcome(
@@ -7182,8 +7303,14 @@ final class NovelStore: ObservableObject {
         // entrance shares (individual, bulk,
         // background and display alike). Walking
         // is the check side of this site's
-        // 確認→先取り unit and consumes no
-        // prefetch count. A display entrance that
+        // 確認→先取り unit and draws on the same
+        // budget as the prefetch after it: the
+        // occasion's prefetch count covers both,
+        // so a bulk update never walks fifty
+        // episodes for one site. A display
+        // entrance passes no budget and walks to
+        // the reading episode as before. A
+        // display entrance that
         // may not fetch walks without fetching
         // and stops before an unsaved page's
         // fetch and before the last saved page's
@@ -7194,8 +7321,9 @@ final class NovelStore: ObservableObject {
         // the page, there is no page to confirm:
         // a walk cut short by the deadline or
         // unable to continue is this round's
-        // failure, the last-checked date does not
-        // move, and the position stays
+        // failure, while a walk that reached the
+        // budget is this round's 見送り, not a
+        // failure. Either way the position stays
         // undetermined for the next update to walk
         // on from where this one reached.
         if readingURLUndetermined(for: item),
@@ -7214,12 +7342,15 @@ final class NovelStore: ObservableObject {
                     item, episode: episode,
                     mode: mode, deadline: walkDeadline,
                     mayFetch: displayMayFetch ?? true,
-                    saveToken: saveToken)
+                    budget: budget,
+                    saveToken: saveToken,
+                    onFetchStarted: beginActivity)
             restoreReadingPosition(
                 itemID: item.id, snapshot: snapshot)
             switch walk {
             case .resolved(_, let fetched, _),
                  .partial(let fetched, _),
+                 .budgetReached(let fetched, _),
                  .failed(let fetched, _, _):
                 NovelPerformanceCounters
                     .recordTracedPages(fetched)
@@ -7256,6 +7387,15 @@ final class NovelStore: ObservableObject {
                         + " 取得=\(fetched) 結果=途中")
                 onSiteAccessFinished?()
                 return failed
+            case .budgetReached(
+                let fetched, let walked):
+                PageDiagnostic.record(
+                    "続き位置URL確定 対象話数=\(episode)"
+                        + " 辿った=\(walked)"
+                        + " 取得=\(fetched) 結果=上限途中")
+                onSiteAccessFinished?()
+                return NovelUpdateCheckOutcome(
+                    kind: .skipped, isLinkBroken: nil)
             case .needsFetch(let walked):
                 PageDiagnostic.record(
                     "続き位置URL確定 対象話数=\(episode)"
@@ -7312,6 +7452,7 @@ final class NovelStore: ObservableObject {
                 queuedJobID: jobID)
         }
         if let running = updateCheckTasks[key] {
+            beginActivity()
             // Join the running check. Cancelling
             // this joined entrance cancels the
             // original check's site access; an
@@ -7332,6 +7473,7 @@ final class NovelStore: ObservableObject {
             onSiteAccessFinished?()
             return outcome
         }
+        beginActivity()
         let generation =
             (updateCheckGenerations[key] ?? 0) + 1
         updateCheckGenerations[key] = generation
@@ -13224,12 +13366,14 @@ final class NovelPrefetchCoordinator: ObservableObject {
     /// the same site's update check, one site
     /// at a time per host.
     func prefetch(
-        _ item: LinkItem, in session: RunSession
+        _ item: LinkItem, in session: RunSession,
+        budget: NovelEpisodeFetchBudget? = nil
     ) async {
         await prefetchOne(
             item, mode: session.mode,
             context: session.context,
             deadline: session.deadline,
+            budget: budget,
             saveToken: session.saveToken)
     }
 
@@ -13280,6 +13424,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
         context: NovelPrefetchContext,
         deadline: Date? = nil,
         diagnostic: BackgroundDiagnosticRun? = nil,
+        budget: NovelEpisodeFetchBudget? = nil,
         onItemFinished: ((UUID) -> Void)? = nil,
         onProgress: ((UUID, Int, Int) -> Void)? = nil
     ) async -> Set<UUID> {
@@ -13309,7 +13454,8 @@ final class NovelPrefetchCoordinator: ObservableObject {
                     group.addTask { @MainActor in
                         for item in works {
                             await self.prefetch(
-                                item, in: session)
+                                item, in: session,
+                                budget: budget)
                             // This site's prefetch is
                             // over however it ended
                             // (done, failed, no next
@@ -13345,6 +13491,8 @@ final class NovelPrefetchCoordinator: ObservableObject {
                              mode: UpdateMode,
                              context: NovelPrefetchContext,
                              deadline: Date,
+                             budget passedBudget:
+                                 NovelEpisodeFetchBudget?,
                              saveToken: PageArchiveStore
                                  .SaveToken) async {
         let store = NovelStore.shared
@@ -13355,12 +13503,24 @@ final class NovelPrefetchCoordinator: ObservableObject {
         // registration, never the stale copy.
         var item = store.registration(for: passedItem.id)
             ?? passedItem
-        let count = store.domainSettings(for: item)
-            .prefetchCount(for: context)
+        // The shared budget of this site's
+        // check-then-prefetch unit: episodes the
+        // walk already fetched count here, and
+        // only the remainder is prefetched. A
+        // prefetch-only entrance gets a fresh
+        // budget of the occasion's count, so the
+        // counting itself is the one place either
+        // way.
+        let budget = passedBudget
+            ?? NovelEpisodeFetchBudget(
+                limit: store.domainSettings(for: item)
+                    .prefetchCount(for: context))
+        let count = budget.limit
         guard count > 0, item.url?.host != nil else { return }
         runningIDs.insert(item.id)
         setProgress(
-            NovelPrefetchProgress(done: 0, total: count),
+            NovelPrefetchProgress(
+                done: budget.done, total: count),
             for: item.id)
         reportEpisodeProgress(item.id)
         // The reading position is held aside for the
@@ -13394,6 +13554,10 @@ final class NovelPrefetchCoordinator: ObservableObject {
             setProgress(nil, for: item.id)
             reportEpisodeProgress(item.id)
         }
+        // The walk already used the whole count:
+        // no contents resolution, basis refill or
+        // prefetch fetch runs past the budget.
+        guard !budget.isExhausted else { return }
         // A contents-only registration resolves its
         // first episode from the contents page
         // first (the update check usually did this
@@ -13456,7 +13620,6 @@ final class NovelPrefetchCoordinator: ObservableObject {
         } else {
             fetchCursorURL = progressURL ?? baseURL
         }
-        var done = 0
         // The judgement of the page the cursor
         // stands on, carried into the next step so
         // its next link is not judged again from
@@ -13539,11 +13702,11 @@ final class NovelPrefetchCoordinator: ObservableObject {
             store.noteRememberedTotal(for: item)
             store.noteSavedPagesChanged(for: item)
             if basisNeedsSaveCounting,
-               refilled.statusCode != 304 {
-                done += 1
+               budget.recordFetched(
+                   statusCode: refilled.statusCode) {
                 setProgress(
                     NovelPrefetchProgress(
-                        done: done, total: count),
+                        done: budget.done, total: count),
                     for: item.id)
                 reportEpisodeProgress(item.id)
             }
@@ -13554,7 +13717,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
         // now that already-saved pages do not consume
         // the prefetch count.
         var visitedKeys: Set<String> = []
-        while done < count {
+        while !budget.isExhausted {
             // One episode's worth of change — the
             // relation that found it, its save
             // signal, its relation record and the
@@ -13627,11 +13790,12 @@ final class NovelPrefetchCoordinator: ObservableObject {
             store.noteSavedPagesChanged(for: item)
             // An unchanged page (304) was already saved:
             // it does not consume the count either.
-            if loaded.statusCode == 304 { continue }
-            done += 1
+            guard budget.recordFetched(
+                statusCode: loaded.statusCode)
+            else { continue }
             setProgress(
                 NovelPrefetchProgress(
-                    done: done, total: count),
+                    done: budget.done, total: count),
                 for: item.id)
             reportEpisodeProgress(item.id)
         }
@@ -13652,6 +13816,20 @@ final class NovelPrefetchCoordinator: ObservableObject {
         /// saved, so the next update walks on
         /// from nearer the position.
         case partial(fetched: Int, walked: Int)
+        /// The occasion's prefetch count was
+        /// reached before the page was decided:
+        /// an unsaved page is next and fetching
+        /// it would pass the count (or the count
+        /// is zero, so no walk fetch runs at
+        /// all). Saved pages past the count are
+        /// still followed for free, so this is
+        /// only reached when a fetch is actually
+        /// needed. That round is 見送り, never a
+        /// failure, and the next update walks on
+        /// from nearer the position. Kept apart
+        /// from `partial`, which is the deadline
+        /// or a stop and stays a failure.
+        case budgetReached(fetched: Int, walked: Int)
         /// Walking without fetching reached a
         /// page only a fetch can pass: an unsaved
         /// page, or the last saved page whose
@@ -13680,14 +13858,22 @@ final class NovelPrefetchCoordinator: ObservableObject {
     /// with the same parts prefetch walks with —
     /// `candidateNext` decides the next page,
     /// `fetchAndSave` fetches and saves through
-    /// the domain gate and the extraction queue —
-    /// only the stopping condition differs: the
-    /// reading episode, not a count. The prefetch
-    /// count is not consumed. Saved pages are
-    /// followed through their records without
-    /// fetching. The contents page and the URL
-    /// shape never decide a page. Limits are the
-    /// existing ones only: the caller's overall
+    /// the domain gate and the extraction queue.
+    /// The walk stops at the reading episode or
+    /// at the shared budget, whichever comes
+    /// first: newly fetched episodes count
+    /// against the occasion's prefetch count,
+    /// shared with the prefetch after it. Saved
+    /// pages are followed through their records
+    /// without fetching and never count, even
+    /// past the budget; re-reading the last
+    /// saved page to read its next link does not
+    /// count either, as in prefetch. The one
+    /// exception is a zero count: no walk fetch
+    /// runs at all, re-read included. The
+    /// contents page and the URL shape never
+    /// decide a page. Other limits are the
+    /// existing ones: the caller's overall
     /// deadline, the domain wait inside the gate,
     /// and the per-page fetch timeout.
     ///
@@ -13698,12 +13884,15 @@ final class NovelPrefetchCoordinator: ObservableObject {
     /// and stops before the first fetch — an
     /// unsaved page's fetch, and the last saved
     /// page's re-read — as `needsFetch`. Saved
-    /// pages are never refetched either way.
+    /// pages are never refetched either way. A
+    /// display entrance passes no budget.
     func resolveUndeterminedReadingURL(
         _ passedItem: LinkItem, episode: Int,
         mode: UpdateMode, deadline: Date,
         mayFetch: Bool,
-        saveToken: PageArchiveStore.SaveToken
+        budget: NovelEpisodeFetchBudget?,
+        saveToken: PageArchiveStore.SaveToken,
+        onFetchStarted: (() -> Void)? = nil
     ) async -> UndeterminedReadingResolution {
         let store = NovelStore.shared
         let item = store.registration(for: passedItem.id)
@@ -13728,6 +13917,51 @@ final class NovelPrefetchCoordinator: ObservableObject {
         func walked() -> Int {
             cursorEpisode - start.episode
         }
+        // The row's done/total follows the same
+        // budget the prefetch after this walk
+        // uses, so the count never restarts or
+        // double-counts between the two. The
+        // prefetch sets it again from the budget
+        // when it starts; clearing it here keeps
+        // a walk that ends the unit (budget
+        // reached, failed, or no prefetch after
+        // it) from leaving a stale total behind.
+        if let budget {
+            setProgress(
+                NovelPrefetchProgress(
+                    done: budget.done,
+                    total: budget.limit),
+                for: item.id)
+            reportEpisodeProgress(item.id)
+        }
+        defer {
+            if budget != nil {
+                finishedProgressDone[item.id] = max(
+                    finishedProgressDone[item.id] ?? 0,
+                    progress[item.id]?.done ?? 0)
+                setProgress(nil, for: item.id)
+                reportEpisodeProgress(item.id)
+            }
+        }
+        func recordFetched(statusCode: Int?) {
+            // The diagnostic's fetched count and
+            // the budget count the same pages: a
+            // 304 counts in neither.
+            if let budget {
+                if budget.recordFetched(
+                    statusCode: statusCode) {
+                    fetched += 1
+                    setProgress(
+                        NovelPrefetchProgress(
+                            done: budget.done,
+                            total: budget.limit),
+                        for: item.id)
+                    reportEpisodeProgress(item.id)
+                }
+            } else if statusCode != 304 {
+                fetched += 1
+            }
+        }
         var carriedJudgement: NovelPageJudgement?
         func stopped() -> Bool {
             Task.isCancelled
@@ -13744,6 +13978,10 @@ final class NovelPrefetchCoordinator: ObservableObject {
             if !mayFetch {
                 return .needsFetch(walked: walked())
             }
+            if budget?.isExhausted == true {
+                return .budgetReached(
+                    fetched: fetched, walked: walked())
+            }
             if stopped() {
                 return .partial(
                     fetched: fetched, walked: walked())
@@ -13754,6 +13992,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
                 store.endEpisodeNumbersBatch(
                     itemID: item.id)
             }
+            onFetchStarted?()
             let result = await fetchAndSave(
                 cursor, item: item, host: host,
                 settings: settings, mode: mode,
@@ -13783,9 +14022,8 @@ final class NovelPrefetchCoordinator: ObservableObject {
             cursor = loaded.finalURL
             store.noteRememberedTotal(for: item)
             store.noteSavedPagesChanged(for: item)
-            if loaded.statusCode != 304 {
-                fetched += 1
-            }
+            recordFetched(
+                statusCode: loaded.statusCode)
         }
         var visitedKeys: Set<String> = []
         while cursorEpisode < episode {
@@ -13811,15 +14049,32 @@ final class NovelPrefetchCoordinator: ObservableObject {
                     fetched: fetched, walked: walked(),
                     statusCode: nil)
             }
+            // A zero count runs no walk fetch at
+            // all, the last saved page's re-read
+            // included; saved records still carry
+            // the walk. Past a nonzero count the
+            // re-read still runs and does not
+            // count, as in prefetch, so a saved
+            // chain beyond the budget can still
+            // decide the page for free.
+            let candidateMayFetch = mayFetch
+                && budget?.limit != 0
             let candidate = await candidateNext(
                 after: cursor, item: item, host: host,
                 settings: settings, mode: mode,
                 deadline: deadline,
                 saveToken: saveToken,
                 carried: carriedJudgement,
-                mayFetch: mayFetch)
+                mayFetch: candidateMayFetch,
+                onFetchStarted: onFetchStarted)
             guard let next = candidate.next else {
                 if candidate.needsFetch {
+                    if mayFetch,
+                       budget?.limit == 0 {
+                        return .budgetReached(
+                            fetched: fetched,
+                            walked: walked())
+                    }
                     return .needsFetch(
                         walked: walked())
                 }
@@ -13847,6 +14102,11 @@ final class NovelPrefetchCoordinator: ObservableObject {
             if !mayFetch {
                 return .needsFetch(walked: walked())
             }
+            if budget?.isExhausted == true {
+                return .budgetReached(
+                    fetched: fetched, walked: walked())
+            }
+            onFetchStarted?()
             let result = await fetchAndSave(
                 next, item: item, host: host,
                 settings: settings, mode: mode,
@@ -13880,9 +14140,8 @@ final class NovelPrefetchCoordinator: ObservableObject {
             cursorEpisode += 1
             store.noteRememberedTotal(for: item)
             store.noteSavedPagesChanged(for: item)
-            if loaded.statusCode != 304 {
-                fetched += 1
-            }
+            recordFetched(
+                statusCode: loaded.statusCode)
         }
         return .resolved(
             url: cursor, fetched: fetched,
@@ -13917,7 +14176,8 @@ final class NovelPrefetchCoordinator: ObservableObject {
                                saveToken: PageArchiveStore
                                    .SaveToken,
                                carried: NovelPageJudgement? = nil,
-                               mayFetch: Bool = true) async -> (next: URL?, statusCode: Int?, needsFetch: Bool) {
+                               mayFetch: Bool = true,
+                               onFetchStarted: (() -> Void)? = nil) async -> (next: URL?, statusCode: Int?, needsFetch: Bool) {
         let store = NovelStore.shared
         if store.isContentsURL(base, for: item) {
             return (next: nil, statusCode: nil, needsFetch: false)
@@ -13983,6 +14243,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
             return (next: nil, statusCode: nil,
                     needsFetch: true)
         }
+        onFetchStarted?()
         let fetched = await fetchPage(
             base, item: item, host: host, settings: settings,
             mode: mode, deadline: deadline,
