@@ -102,7 +102,7 @@ jobs:
           ASSETS=(HelloApp.ipa icon/AppIcon-1024.png)
 
           cat > release-notes.md <<'NOTES'
-          - 小説を開くときの保存済み表示の決め方を、話移動などと同じ処理に共通化しました。見える挙動は変えていません。
+          - 一覧表示の計算をさらに軽くし、スクロールの診断記録を詳しくしました。
           NOTES
 
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -147,13 +147,13 @@ jobs:
                       "bundleIdentifier": "com.example.helloapp",
                       "developerName": "ya-builds",
                       "subtitle": "毎日ちょっとずつでもやっていこう",
-                      "localizedDescription": "小説を開くときの保存済み表示の決め方を、話移動などと同じ処理に共通化しました。見える挙動は変えていません。",
+                      "localizedDescription": "一覧表示の計算をさらに軽くし、スクロールの診断記録を詳しくしました。",
                       "iconURL": icon_url,
                       "tintColor": "14B8A6",
                       "version": version,
                       "buildVersion": build,
                       "versionDate": date,
-                      "versionDescription": "小説を開くときの保存済み表示の決め方を、話移動などと同じ処理に共通化しました。見える挙動は変えていません。",
+                      "versionDescription": "一覧表示の計算をさらに軽くし、スクロールの診断記録を詳しくしました。",
                       "downloadURL": download_url,
                       "size": size,
                       "versions": [
@@ -161,7 +161,7 @@ jobs:
                               "version": version,
                               "buildVersion": build,
                               "date": date,
-                              "localizedDescription": "小説を開くときの保存済み表示の決め方を、話移動などと同じ処理に共通化しました。見える挙動は変えていません。",
+                              "localizedDescription": "一覧表示の計算をさらに軽くし、スクロールの診断記録を詳しくしました。",
                               "downloadURL": download_url,
                               "size": size,
                             "sha256": sha256,
