@@ -5507,10 +5507,11 @@ struct ContentView: View {
     @State private var pendingBackup: PendingBackup?
     @State private var pendingTaskImport: TaskImportPreviewData?
     @State private var checkAllIDs: Set<UUID> = []
-    /// Batch targets whose row/card still shows the
-    /// update spinner: queued for their host's
-    /// turn, or in their own check-then-prefetch
-    /// unit. Display only;
+    /// Batch targets whose row/card is still
+    /// unfinished: queued for their host's turn
+    /// (clock mark), or in their own
+    /// check-then-prefetch unit (spinner).
+    /// Display only;
     /// `browserSession.checkingIDs` remains the set
     /// actually being checked or prefetched, and is
     /// what parallelism and completion judge by.
@@ -19683,6 +19684,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.134", ["サイトの全更新で、実行中のサイトだけぐるぐるを表示し、順番待ちのサイトは時計の印で表示するようにしました。"]),
         ("7.133", ["予定一覧と一覧で、済み・やらないの並び順と時刻表示を見直し、実績あり完了のサイトの名前にも取消線を付けるようにしました。"]),
         ("7.132", ["タスクの編集画面で、開始・完了アイコンを実績の見出しの右端へ移し、開始しても画面を閉じないようにしました。"]),
         ("7.131", ["サイトの全更新を軽くし、更新中の診断記録を詳しくしました。", "「サイトを全更新する（裏）」は何も行わないようになりました。共有したサイトはアプリを開いたときに取り込まれます。", "続き位置の話数が分かっていてURLが分からない小説を、わかっているページから辿って表示できるようにしました。", "天気で傘タスクを作るとき、雨を見る時間帯と降水確率の条件を選べるようにし、タスク名に一番高い降水確率を入れるようにしました。"]),
@@ -21463,16 +21465,21 @@ struct LatestCheckButton: View {
 
 /// How one site row/card presents its update.
 /// `updating` is actually in its
-/// check-then-prefetch unit; `queued` is a
-/// batch target still waiting for its host's
-/// turn. Both show the same spinner so a batch
-/// target never looks finished before it is.
+/// check-then-prefetch unit and shows the
+/// spinner; `queued` is a batch target still
+/// waiting for its host's turn and shows a
+/// clock mark instead, so the sites actually
+/// running can be told from the ones waiting.
+/// Both stay dimmed, so a batch target never
+/// looks finished before it is.
 enum SiteUpdateDisplayState: Equatable {
     case idle
     case queued
     case updating
 
-    var showsSpinner: Bool { self != .idle }
+    /// Queued or updating: the row/card stays
+    /// dimmed and carries the overlay mark.
+    var isUnfinished: Bool { self != .idle }
 
     var accessibilityLabel: String {
         switch self {
@@ -21484,20 +21491,28 @@ enum SiteUpdateDisplayState: Equatable {
     }
 }
 
-/// The dimmed spinner overlay shared by the
-/// list row and the card, so both layouts
-/// present queued and updating sites the
-/// same way.
+/// The update overlay shared by the list row,
+/// schedule row, card and bookshelf spine, so
+/// every layout presents queued (clock mark)
+/// and updating (spinner) sites the same way.
 struct SiteUpdateSpinnerOverlay: View {
     let state: SiteUpdateDisplayState
     var prefetchProgressText: String? = nil
     var onStop: (() -> Void)? = nil
 
     var body: some View {
-        if state.showsSpinner {
+        if state.isUnfinished {
             VStack(spacing: 2) {
-                ProgressView()
-                if let prefetchProgressText {
+                if state == .queued {
+                    Image(systemName: "clock")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                } else {
+                    ProgressView()
+                }
+                if state == .updating,
+                   let prefetchProgressText {
                     Text(prefetchProgressText)
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
@@ -21616,7 +21631,7 @@ struct LinkRow: View {
         }
         .contentShape(Rectangle())
         .padding(.vertical, isSimple ? 1 : 3)
-        .opacity(updateState.showsSpinner ? 0.55 : ((item.isDoneToday || item.isSkippedToday) ? 0.5 : 1))
+        .opacity(updateState.isUnfinished ? 0.55 : ((item.isDoneToday || item.isSkippedToday) ? 0.5 : 1))
         .overlay {
             SiteUpdateSpinnerOverlay(
                 state: updateState,
@@ -21860,7 +21875,7 @@ struct ScheduleRow: View {
         }
         .contentShape(Rectangle())
         .padding(.vertical, 1)
-        .opacity(updateState.showsSpinner ? 0.55
+        .opacity(updateState.isUnfinished ? 0.55
                  : (isDimmed ? 0.5 : 1))
         .overlay {
             SiteUpdateSpinnerOverlay(
@@ -22092,7 +22107,7 @@ struct LinkCard: View {
         .padding(14)
         .background(palette.card.opacity(0.96), in: RoundedRectangle(cornerRadius: 18))
         .shadow(color: Color.brown.opacity(0.15), radius: 4, y: 2)
-        .opacity(updateState.showsSpinner ? 0.55 : ((item.isDoneToday || item.isSkippedToday) ? 0.5 : 1))
+        .opacity(updateState.isUnfinished ? 0.55 : ((item.isDoneToday || item.isSkippedToday) ? 0.5 : 1))
         .overlay {
             SiteUpdateSpinnerOverlay(
                 state: updateState,
@@ -22269,7 +22284,7 @@ struct BookshelfSpine: View {
                     .opacity(0.45), lineWidth: 1)
         }
         .contentShape(Rectangle())
-        .opacity(updateState.showsSpinner ? 0.55
+        .opacity(updateState.isUnfinished ? 0.55
                  : (isDimmed ? 0.5 : 1))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(spineAccessibilityLabel)
