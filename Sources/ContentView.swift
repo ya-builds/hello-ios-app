@@ -1575,6 +1575,53 @@ enum CheckTiming: String, Codable, CaseIterable, Identifiable {
             return false
         }
     }
+
+    /// Whether this fetch condition makes a
+    /// site a target of automatic checks at
+    /// all: 常時 and Wi-Fi時のみ are targets,
+    /// キャッシュ利用 and 手動 are not. This
+    /// is only the target classification, not
+    /// whether a fetch may run right now —
+    /// that is `mayFetch` above. A Wi-Fi時のみ
+    /// site stays a target on mobile data, so
+    /// the automatic check can count it as
+    /// skipped and say so once a day instead
+    /// of silently dropping it.
+    var isAutomaticCheckTarget: Bool {
+        switch self {
+        case .always, .wifiOnly:
+            return true
+        case .cache, .manual:
+            return false
+        }
+    }
+
+    /// Whether the domain's auto-update
+    /// interval has elapsed since the last
+    /// check: an interval of 0 (更新しない)
+    /// never elapses, no last check counts as
+    /// elapsed, and otherwise the whole
+    /// interval must have passed. The one
+    /// judgement the automatic check's target
+    /// selection and the display entrance's
+    /// update check share; the display
+    /// entrance's own acquisition date and
+    /// the saved-page sparing rule stay with
+    /// that entrance.
+    static func autoUpdateIntervalHasElapsed(
+        intervalMinutes: Int,
+        lastCheckedAt: Date?,
+        now: Date = Date()
+    ) -> Bool {
+        guard intervalMinutes > 0 else {
+            return false
+        }
+        guard let lastCheckedAt else {
+            return true
+        }
+        return now.timeIntervalSince(lastCheckedAt)
+            >= TimeInterval(intervalMinutes * 60)
+    }
 }
 
 /// How a network check is counted in the update result. Only an
@@ -18687,21 +18734,27 @@ struct ContentView: View {
             if novelStore.isNovel(item) {
                 // Novel domains use their own interval from the
                 // last check, even if already checked today.
+                // The shared interval judgement; the
+                // display entrance reads the same one.
                 let interval = novelStore.domainSettings(for: item)
                     .autoUpdateIntervalMinutes
-                guard interval > 0 else { return false }
-                if let last = item.lastCheckedAt,
-                   Date().timeIntervalSince(last)
-                       < TimeInterval(interval * 60) {
-                    return false
-                }
+                guard CheckTiming
+                    .autoUpdateIntervalHasElapsed(
+                        intervalMinutes: interval,
+                        lastCheckedAt: item.lastCheckedAt)
+                else { return false }
             } else if item.lastCheckedAt.map({
                 DayBoundary.isSameLogicalDay($0, Date())
             }) ?? false {
                 return false
             }
+            // The target classification only: a
+            // Wi-Fi時のみ site stays a target on
+            // mobile data and is counted as
+            // skipped below, so this is not the
+            // may-fetch judgement.
             let timing = store.effectiveTiming(for: item, global: globalCheckTiming)
-            return timing == .always || timing == .wifiOnly
+            return timing.isAutomaticCheckTarget
         }
         guard !eligible.isEmpty else { return }
         guard browserSession.isWiFi else {
@@ -19684,6 +19737,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.135", ["小説の取得条件と自動更新間隔の判定を共通化しました。見える挙動は変えていません。"]),
         ("7.134", ["サイトの全更新で、実行中のサイトだけぐるぐるを表示し、順番待ちのサイトは時計の印で表示するようにしました。"]),
         ("7.133", ["予定一覧と一覧で、済み・やらないの並び順と時刻表示を見直し、実績あり完了のサイトの名前にも取消線を付けるようにしました。"]),
         ("7.132", ["タスクの編集画面で、開始・完了アイコンを実績の見出しの右端へ移し、開始しても画面を閉じないようにしました。"]),
@@ -25893,11 +25947,16 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         // one update check is the unified check,
         // and a display acquisition stamps the
         // last-checked date itself below.
+        // The shared fetch judgement, without
+        // an online judgement: opening has
+        // never had one, and adding it would
+        // change what opening does offline
+        // under 常時.
         pendingNetworkCheck = !isUnregisteredPreview
             && novelGateHost == nil
             && !deferInitialLoad
-            && (timing == .always
-                || (timing == .wifiOnly && isWiFi))
+            && timing.mayFetch(
+                isWiFi: isWiFi, isOnline: true)
         url = item.url
         self.timing = timing
         // An unregistered preview is always page
@@ -25982,8 +26041,15 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             // so the saved display always uses the
             // app's archive.
             let offline = timing == .cache || (timing == .wifiOnly && !isWiFi)
-            let mayFetchOnOpen = timing == .always
-                || (timing == .wifiOnly && isWiFi)
+            // The shared fetch judgement, as
+            // above without an online
+            // judgement. `offline` stays its
+            // own judgement: it decides saved
+            // display on open and does not
+            // include 手動, so it is not the
+            // same question.
+            let mayFetchOnOpen = timing.mayFetch(
+                isWiFi: isWiFi, isOnline: true)
             let showsSavedOnOpen = allowArchive
                 && (offline || item.skipsRefetchIfSaved)
             var savedPage = showsSavedOnOpen

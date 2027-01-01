@@ -6954,12 +6954,16 @@ final class NovelStore: ObservableObject {
         else { return false }
         let interval = domainSettings(for: item)
             .autoUpdateIntervalMinutes
-        guard interval > 0 else { return false }
-        if let last = item.lastCheckedAt,
-           Date().timeIntervalSince(last)
-               < TimeInterval(interval * 60) {
-            return false
-        }
+        // The shared interval judgement; the
+        // automatic check's target selection
+        // reads the same one. The display
+        // entrance's own acquisition date
+        // below stays with this entrance.
+        guard CheckTiming
+            .autoUpdateIntervalHasElapsed(
+                intervalMinutes: interval,
+                lastCheckedAt: item.lastCheckedAt)
+        else { return false }
         if let acquired =
             lastDisplayAcquisitionByItem[item.id],
            Date().timeIntervalSince(acquired)
@@ -9896,8 +9900,21 @@ final class NovelBrowserController: ObservableObject {
         }
         let context = unsavedMoveContext(item)
         guard context.isOnline else { return .queue }
-        if context.timing == .always {
+        // The fetch conditions are named the
+        // same way as in the shared judgements
+        // on `CheckTiming`, but this judgement
+        // itself stays separate: an explicit
+        // move is the user's own choice, so
+        // キャッシュ利用 and 手動 fetch on
+        // Wi-Fi here even though they never
+        // fetch automatically, and Wi-Fi時のみ
+        // confirms on mobile data below
+        // instead of simply not fetching.
+        switch context.timing {
+        case .always:
             return .fetch(allowUnsavedFetch: true)
+        case .wifiOnly, .cache, .manual:
+            break
         }
         if context.isWiFi {
             return .fetch(allowUnsavedFetch: true)
