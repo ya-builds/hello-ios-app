@@ -639,6 +639,16 @@ enum NovelExtractionQueueStore {
     /// does not re-read it every poll.
     private nonisolated(unsafe) static var
         lastEmptyReloadKey: String?
+    /// Job files that could not be read in this
+    /// launch, disabled in memory only. The file,
+    /// the saved page and any body text stay
+    /// exactly as they are; the job is skipped
+    /// for this launch so its waiters and the
+    /// queue itself cannot stall forever, and a
+    /// later launch retries it if the file reads
+    /// then. Guarded by `lock` like the index.
+    private nonisolated(unsafe) static var
+        disabledUnreadableJobIDs: Set<UUID> = []
 
     private static func notePendingCountLocked() {
         maximumPendingCount = max(
@@ -839,6 +849,42 @@ enum NovelExtractionQueueStore {
     ) -> NovelExtractionJob? {
         readFileLocked(
             NovelExtractionJob.self, name: file.name)
+    }
+
+    /// Marks one unreadable job disabled for
+    /// this launch. Nothing is deleted: the job
+    /// file, saved page and body text remain,
+    /// and only this launch skips the job. An
+    /// update-check job also joins the removed
+    /// set so its pending-judgement registration
+    /// is cleared and the next update can fetch
+    /// and judge again.
+    @discardableResult
+    private static func markUnreadableLocked(
+        _ file: JobFile
+    ) -> Bool {
+        guard let jobID = UUID(uuidString: file.jobID),
+              disabledUnreadableJobIDs
+                .insert(jobID).inserted
+        else { return false }
+        if file.kind == NovelExtractionJob.Kind
+            .updateCheck.rawValue {
+            removedUpdateCheckJobIDs.insert(jobID)
+        }
+        PageDiagnostic.record(
+            "抽出キュー 読めないジョブを今回だけ無効化"
+                + " 理由=ジョブファイルを読めない"
+                + " 影響=このジョブの抽出・判定だけ見送り"
+                + " 保存ページと本文は残る")
+        return true
+    }
+
+    static func isDisabledUnreadable(
+        jobID: UUID
+    ) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return disabledUnreadableJobIDs.contains(jobID)
     }
 
     /// One-time move from the legacy whole-queue
@@ -1075,6 +1121,7 @@ enum NovelExtractionQueueStore {
         _ = prepareLocked()
         return candidates.filter {
             index?.namesByJobID[$0.uuidString] == nil
+                || disabledUnreadableJobIDs.contains($0)
         }
     }
 
@@ -1276,11 +1323,20 @@ enum NovelExtractionQueueStore {
             // stall the queue.
             var next: NovelExtractionJob?
             for name in index?.sortedNames ?? [] {
-                if let file = index?.entriesByName[name],
-                   let job = readJobLocked(file) {
+                guard let file =
+                    index?.entriesByName[name]
+                else { continue }
+                if let jobID = UUID(
+                    uuidString: file.jobID),
+                   disabledUnreadableJobIDs
+                    .contains(jobID) {
+                    continue
+                }
+                if let job = readJobLocked(file) {
                     next = job
                     break
                 }
+                markUnreadableLocked(file)
             }
             if let next {
                 meta.claimOwner = owner
@@ -1362,7 +1418,60 @@ enum NovelExtractionQueueStore {
                claimJobID.uuidString] != nil {
             return false
         }
-        return true
+        // Claimable means a readable job this
+        // launch has not disabled, not merely a
+        // job file name standing in the list.
+        for name in index?.sortedNames ?? [] {
+            guard let file = index?.entriesByName[name]
+            else { continue }
+            if let jobID = UUID(uuidString: file.jobID),
+               disabledUnreadableJobIDs.contains(jobID) {
+                continue
+            }
+            if readJobLocked(file) != nil {
+                return true
+            }
+            markUnreadableLocked(file)
+        }
+        return false
+    }
+
+    /// Whether the queue loop should stay alive:
+    /// a readable job stands, or another process
+    /// holds an unexpired claim on one. Only
+    /// unreadable / disabled jobs standing means
+    /// the loop ends instead of polling forever;
+    /// their files remain for a later launch.
+    static func hasRunnableOrClaimedWork(
+        owner: String
+    ) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let meta = prepareLocked()
+        if let claimOwner = meta.claimOwner,
+           claimOwner != owner,
+           let expires = meta.claimExpiresAt,
+           expires > Date(),
+           let claimJobID = meta.claimJobID,
+           !disabledUnreadableJobIDs
+               .contains(claimJobID),
+           index?.namesByJobID[
+               claimJobID.uuidString] != nil {
+            return true
+        }
+        for name in index?.sortedNames ?? [] {
+            guard let file = index?.entriesByName[name]
+            else { continue }
+            if let jobID = UUID(uuidString: file.jobID),
+               disabledUnreadableJobIDs.contains(jobID) {
+                continue
+            }
+            if readJobLocked(file) != nil {
+                return true
+            }
+            markUnreadableLocked(file)
+        }
+        return false
     }
 
     /// Removes a finished job and records or
@@ -2104,7 +2213,9 @@ final class NovelExtractionQueue {
             // A job queued in the gap between the
             // loop ending and this flag clearing
             // starts the queue again.
-            if NovelExtractionQueueStore.hasJobs() {
+            if NovelExtractionQueueStore
+                .hasRunnableOrClaimedWork(
+                    owner: self?.owner ?? "") {
                 self?.start()
             }
         }
@@ -2211,6 +2322,11 @@ final class NovelExtractionQueue {
         if let result = recentResults[job.id] {
             return result
         }
+        if NovelExtractionQueueStore
+            .isDisabledUnreadable(jobID: job.id) {
+            return NovelExtractionResult(
+                outcome: .failed)
+        }
         // Deleted (or finished in another process)
         // before this waiter registered: answer
         // now instead of under a cover forever.
@@ -2248,6 +2364,11 @@ final class NovelExtractionQueue {
     ) async -> NovelExtractionResult? {
         if let result = recentResults[jobID] {
             return result
+        }
+        if NovelExtractionQueueStore
+            .isDisabledUnreadable(jobID: jobID) {
+            return NovelExtractionResult(
+                outcome: .failed)
         }
         guard NovelExtractionQueueStore
             .contains(jobID: jobID)
@@ -2310,7 +2431,13 @@ final class NovelExtractionQueue {
                     owner: owner,
                     leaseSeconds: leaseSeconds)
             else {
-                if NovelExtractionQueueStore.hasJobs() {
+                // Release waiters of jobs disabled
+                // as unreadable during the claim
+                // scan before deciding to wait.
+                resumeWaitersForRemovedJobs()
+                if NovelExtractionQueueStore
+                    .hasRunnableOrClaimedWork(
+                        owner: owner) {
                     // Another process is extracting;
                     // wait for its claim to end or
                     // expire, then take the next job.
@@ -2440,20 +2567,29 @@ final class NovelExtractionQueue {
         }
         for jobID in Array(waiters.keys)
         where missing.contains(jobID) {
+            let outcome: NovelExtractionOutcome =
+                NovelExtractionQueueStore
+                    .isDisabledUnreadable(jobID: jobID)
+                ? .failed : .superseded
             for continuation in
                 waiters.removeValue(forKey: jobID)
                     ?? [] {
                 continuation.resume(
                     returning: NovelExtractionResult(
-                        outcome: .superseded))
+                        outcome: outcome))
             }
         }
         for (waiterID, waiter) in cancellableWaiters
         where missing.contains(waiter.jobID) {
+            let outcome: NovelExtractionOutcome =
+                NovelExtractionQueueStore
+                    .isDisabledUnreadable(
+                        jobID: waiter.jobID)
+                ? .failed : .superseded
             resumeCancellableWaiter(
                 waiterID,
                 result: NovelExtractionResult(
-                    outcome: .superseded))
+                    outcome: outcome))
         }
     }
 

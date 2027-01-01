@@ -1835,11 +1835,23 @@ enum CheckValidatorStore {
         StoredJSON.save(records, key: key, defaults: .standard)
     }
 
-    static func check(itemID: UUID, url: URL, mode: UpdateMode = .screen) async -> CheckFetchKind {
-        let timeout = TimeInterval(TimeoutSettingsStore.parameters(for: mode).updateCheckSeconds)
+    /// Nil only when the cookie fetch waited to
+    /// the whole update's deadline: no request
+    /// was made, so this check failed and the
+    /// last-checked date must not move. Any
+    /// other conditional failure keeps the old
+    /// reading (the page itself already loaded:
+    /// fresh).
+    static func check(itemID: UUID, url: URL, mode: UpdateMode = .screen, deadline: Date? = nil) async -> CheckFetchKind? {
+        let configured = TimeInterval(TimeoutSettingsStore.parameters(for: mode).updateCheckSeconds)
+        let timeout = UpdateDeadline.timeout(
+            configured: configured, deadline: deadline)
+            ?? 0
         let stored = load()[itemID.uuidString]
         let validator = (stored?.url == url.absoluteString) ? stored : nil
-        guard let http = await conditionalCheck(url: url, validator: validator, includeETag: true, timeout: timeout) else { return .fresh }
+        let outcome = await conditionalCheck(url: url, validator: validator, includeETag: true, timeout: timeout, deadline: deadline)
+        if outcome.cookieFetchTimedOut { return nil }
+        guard let http = outcome.response else { return .fresh }
         if http.statusCode == 304 {
             // Explicitly unchanged. Refresh the stored validator if the
             // response carries newer header values.
@@ -1849,14 +1861,19 @@ enum CheckValidatorStore {
         // Some servers (e.g. GitHub Pages) return an ETag that varies
         // between edge copies, so If-None-Match can miss even when the
         // page is unchanged. Retry once with Last-Modified only.
-        if validator?.etag != nil, validator?.lastModified != nil,
-           let retry = await conditionalCheck(url: url, validator: validator, includeETag: false, timeout: timeout) {
+        if validator?.etag != nil, validator?.lastModified != nil {
+            let retryOutcome = await conditionalCheck(url: url, validator: validator, includeETag: false, timeout: timeout, deadline: deadline)
+            if retryOutcome.cookieFetchTimedOut {
+                return nil
+            }
+            if let retry = retryOutcome.response {
             if retry.statusCode == 304 {
                 update(itemID: itemID, url: url, http: retry, keepExistingIfNoHeaders: true)
                 return .cache
             }
-            update(itemID: itemID, url: url, http: retry, keepExistingIfNoHeaders: false)
-            return .fresh
+                update(itemID: itemID, url: url, http: retry, keepExistingIfNoHeaders: false)
+                return .fresh
+            }
         }
         update(itemID: itemID, url: url, http: http, keepExistingIfNoHeaders: false)
         return .fresh
@@ -1867,11 +1884,12 @@ enum CheckValidatorStore {
     /// HEAD first, GET when HEAD is refused. Only the
     /// stored-validator bookkeeping above and below is
     /// this store's own.
-    private static func conditionalCheck(url: URL, validator: Record?, includeETag: Bool, timeout: TimeInterval) async -> HTTPURLResponse? {
-        await ConditionalPageRequest.conditionalResponse(
+    private static func conditionalCheck(url: URL, validator: Record?, includeETag: Bool, timeout: TimeInterval, deadline: Date?) async -> (response: HTTPURLResponse?, cookieFetchTimedOut: Bool) {
+        await ConditionalPageRequest.conditionalOutcome(
             url: url, etag: validator?.etag,
             lastModified: validator?.lastModified,
-            includeETag: includeETag, timeout: timeout)
+            includeETag: includeETag, timeout: timeout,
+            deadline: deadline)
     }
 
     private static func update(itemID: UUID, url: URL, http: HTTPURLResponse, keepExistingIfNoHeaders: Bool) {
@@ -5802,6 +5820,27 @@ struct ContentView: View {
         [UUID: String] = [:]
     @State private var novelUpdateCheckGenerations:
         [UUID: Int] = [:]
+    /// Common update-work IDs this screen owns,
+    /// by site. The works themselves live in
+    /// `SiteUpdateActivityCenter`; these maps
+    /// only tie a result ledger to its work so
+    /// an old unit cannot finish a newer one.
+    @State private var bulkUpdateWorkIDs:
+        [UUID: UUID] = [:]
+    @State private var individualUpdateWorkIDs:
+        [UUID: UUID] = [:]
+    /// Novel-screen user updates accepted at the
+    /// head of the queue, by work ID, and whether
+    /// mobile-data access was already confirmed
+    /// for that press.
+    @State private var priorityUpdateItems:
+        [UUID: LinkItem] = [:]
+    @State private var priorityUpdateAccessConfirmed:
+        Set<UUID> = []
+    @State private var stoppedUpdateWorkIDs:
+        Set<UUID> = []
+    @State private var priorityRetryTask:
+        Task<Void, Never>?
     @State private var individualCheckKinds: [UUID: CheckFetchKind] = [:]
     /// Why an update failed, when the reason is
     /// shown as it stands in the update result
@@ -6294,9 +6333,12 @@ struct ContentView: View {
     /// update in `pendingIndividualCheckIDs`, so
     /// neither is dropped early.
     private func pruneSiteSortOrderFreeze() {
-        let active = checkAllIDs
+        var active = checkAllIDs
             .union(pendingIndividualCheckIDs)
             .union(browserSession.checkingIDs)
+        active.formUnion(
+            SiteUpdateActivityCenter.shared.screenWorks
+                .map(\.siteID))
         for ownerID in Array(frozenSiteSortOwners.keys)
         where !active.contains(ownerID) {
             releaseSiteSortOrder(ownerID: ownerID)
@@ -8220,7 +8262,21 @@ struct ContentView: View {
             .onChange(of: watchScopeRaw) { _, _ in publishWatchSnapshot() }
             .onChange(of: watchIncludeOptional) { _, _ in publishWatchSnapshot() }
             .onChange(of: browserSession.checkingIDs) { oldIDs, newIDs in
+                // A display-entrance unit becoming
+                // visible holds its row's place like
+                // any other update unit.
+                for id in newIDs.subtracting(oldIDs)
+                where SiteUpdateActivityCenter.shared
+                    .visibleUpdatingWork(for: id) != nil {
+                    if let item = store.allRegistrations
+                        .first(where: { $0.id == id }) {
+                        freezeSiteSortOrder(for: item)
+                    }
+                }
                 handleCheckingFinished(removed: oldIDs.subtracting(newIDs))
+            }
+            .onChange(of: browserSession.isWiFi) { _, _ in
+                attemptPriorityUpdates()
             }
             .toolbar { mainToolbar(snapshot) }
         }
@@ -9059,7 +9115,9 @@ struct ContentView: View {
         )) {
             Button("やめる", role: .cancel) { pendingCheckItem = nil }
             Button("アクセスする") {
-                if let item = pendingCheckItem { performCheck(item) }
+                if let item = pendingCheckItem {
+                    confirmSiteUpdateFromList(item)
+                }
                 pendingCheckItem = nil
             }
         } message: {
@@ -9067,8 +9125,12 @@ struct ContentView: View {
         }
         .alert("アクセスしますか？", isPresented: presentedBinding($showingCheckAllAccessPrompt, fromSettings: false)) {
             Button("やめる", role: .cancel) {}
-            Button("Wi-Fi対象を除いて更新") { performCheckAll(includeWiFiOnly: false) }
-            Button("すべてアクセスする") { performCheckAll(includeWiFiOnly: true) }
+            Button("Wi-Fi対象を除いて更新") {
+                confirmAllSitesUpdate(includeWiFiOnly: false)
+            }
+            Button("すべてアクセスする") {
+                confirmAllSitesUpdate(includeWiFiOnly: true)
+            }
         } message: {
             Text("Wi-Fi時のみ確認するサイトがあります。モバイル通信でどうしますか？")
         }
@@ -12979,6 +13041,12 @@ struct ContentView: View {
         pomodoroDiagnosticText = PomodoroDiagnostic.text
         backgroundDiagnosticText = BackgroundDiagnostic.text
         Task { await updateWebsiteDataSize() }
+        // Opening the data tab watches the cleanup
+        // recalculation flag and calculates if it is set.
+        CleanupSummaryCenter.shared.dataTabAppeared()
+    }
+    .onDisappear {
+        CleanupSummaryCenter.shared.dataTabDisappeared()
     }
     }
 
@@ -13149,8 +13217,12 @@ struct ContentView: View {
         }
         .alert("アクセスしますか？", isPresented: presentedBinding($showingCheckAllAccessPrompt, fromSettings: true)) {
             Button("やめる", role: .cancel) {}
-            Button("Wi-Fi対象を除いて更新") { performCheckAll(includeWiFiOnly: false) }
-            Button("すべてアクセスする") { performCheckAll(includeWiFiOnly: true) }
+            Button("Wi-Fi対象を除いて更新") {
+                confirmAllSitesUpdate(includeWiFiOnly: false)
+            }
+            Button("すべてアクセスする") {
+                confirmAllSitesUpdate(includeWiFiOnly: true)
+            }
         } message: {
             Text("Wi-Fi時のみ確認するサイトがあります。モバイル通信でどうしますか？")
         }
@@ -16125,6 +16197,7 @@ struct ContentView: View {
         SavedPagePendingStore.removeForSites(
             Set(store.allRegistrations.map(\.id)))
         NovelExtractionQueueStore.cancelAll()
+        CleanupSummaryCenter.shared.markNeedsRecalculation()
         // Reading positions and known totals stay.
         cardDidChange()
         message = "保存したページを全部消しました。各サイトの記録は消していません。"
@@ -16205,36 +16278,161 @@ struct ContentView: View {
         }
     }
 
-    /// How a site row/card presents its update:
-    /// actually in its check-then-prefetch unit
-    /// (`checkingIDs`), or queued in a batch
-    /// waiting for its host's turn. Queued is a
-    /// display state only and never enters
-    /// `checkingIDs`.
+    /// How a site row/card presents its update,
+    /// derived from the common update works for
+    /// that exact registration: a visible running
+    /// unit or the accepted priority wait shows
+    /// the spinner, a queued bulk target the
+    /// clock mark. Same-URL siblings never lend
+    /// their state to this row, and extraction-
+    /// only waiting has no work, so no spinner.
     private func siteUpdateDisplayState(
         for item: LinkItem
     ) -> SiteUpdateDisplayState {
-        if browserSession.checkingIDs.contains(item.id) {
+        let center = SiteUpdateActivityCenter.shared
+        if center.visibleUpdatingWork(for: item.id) != nil {
             return .updating
         }
-        return checkBatchUnfinishedIDs.contains(item.id)
-            ? .queued : .idle
+        if center.queuedWork(for: item.id) != nil {
+            return .queued
+        }
+        return .idle
     }
 
-    /// Cancels whatever work is actually running
-    /// for one site: its novel update check, its
-    /// prefetch and its browser check. A queued
-    /// batch target has none of these yet, so
-    /// stopping it is removing it from the queue
-    /// (see `stopChecking`).
-    private func cancelCheckWork(_ id: UUID) {
-        novelUpdateCheckTasks[id]?.cancel()
-        novelUpdateCheckTasks[id] = nil
-        novelPrefetch.cancel(id)
-        browserSession.cancelCheck(id)
+    /// Ends one common work exactly once and
+    /// unties this screen's ledgers from it. The
+    /// result ledgers themselves are settled by
+    /// the checking-removal path; this only ends
+    /// the moving state, so a stale ledger can be
+    /// told from work still moving.
+    private func finishUpdateWork(
+        _ workID: UUID, siteID: UUID,
+        releaseSort: Bool = true
+    ) {
+        let center = SiteUpdateActivityCenter.shared
+        let wasPriority =
+            priorityUpdateItems[workID] != nil
+        center.finish(workID)
+        stoppedUpdateWorkIDs.remove(workID)
+        if bulkUpdateWorkIDs[siteID] == workID {
+            bulkUpdateWorkIDs[siteID] = nil
+        }
+        if individualUpdateWorkIDs[siteID] == workID {
+            individualUpdateWorkIDs[siteID] = nil
+        }
+        priorityUpdateItems[workID] = nil
+        priorityUpdateAccessConfirmed.remove(workID)
+        if wasPriority {
+            novelPrefetch.endPriorityUpdate(siteID)
+        }
+        if releaseSort {
+            releaseSiteSortOrder(ownerID: siteID)
+        }
+    }
+
+    /// Self-recovery for result ledgers whose
+    /// work is gone: a pending individual or
+    /// bulk ledger with no common work and no
+    /// checking state is residue from a missed
+    /// ending, not an update still moving, so it
+    /// is cleared instead of blocking the next
+    /// press forever. Ledgers with work standing
+    /// are never touched.
+    private func reconcileUpdateLedgers() {
+        let center = SiteUpdateActivityCenter.shared
+        for id in Array(pendingIndividualCheckIDs)
+        where individualUpdateWorkIDs[id] == nil
+            && center.movingWork(for: id) == nil
+            && center.priorityQueuedWork(for: id) == nil
+            && !browserSession.checkingIDs.contains(id) {
+            pendingIndividualCheckIDs.remove(id)
+            individualCheckKinds[id] = nil
+            if let progressID = individualProgressIDs[id] {
+                UpdateProgressCenter.shared.cancel(progressID)
+            }
+            individualProgressIDs[id] = nil
+            individualExpectedEpisodes[id] = nil
+            episodeProgressBox.individual[id] = nil
+            releaseSiteSortOrder(ownerID: id)
+            PageDiagnostic.record(
+                "更新開始 残った個別台帳を自己回復")
+        }
+        if !checkAllIDs.isEmpty,
+           checkBatchQueue.isEmpty,
+           !center.works.values.contains(where: {
+               ($0.kind == .bulk
+                   || $0.kind == .automaticBulk)
+                   && $0.stage == .running
+           }) {
+            // Unfinished marks with no bulk work
+            // behind them are residue; the batch
+            // itself settles through the one
+            // finish path.
+            let stale = checkBatchUnfinishedIDs.filter {
+                bulkUpdateWorkIDs[$0] == nil
+            }
+            if !stale.isEmpty {
+                checkBatchUnfinishedIDs.subtract(stale)
+                for id in stale {
+                    releaseSiteSortOrder(ownerID: id)
+                }
+                PageDiagnostic.record(
+                    "更新開始 残った一括台帳を自己回復")
+            }
+            _ = finishCheckBatchIfSettled()
+        }
+        pruneSiteSortOrderFreeze()
+    }
+
+    /// 「更新中です」, shown reliably and recorded
+    /// with its reason, from the one place every
+    /// entrance that cannot start comes through.
+    private func showAlreadyUpdating(reason: String) {
+        PageDiagnostic.record(
+            "更新開始 始められない 理由=" + reason)
+        showCheckResult("更新中です")
+    }
+
+    /// Cancels one registered unit's fetching
+    /// work. The work finishes when its task
+    /// unwinds, so the row keeps its spinner
+    /// until the fetch actually stops, and a
+    /// same-site press in between sees updating
+    /// instead of starting beside the stopping
+    /// fetch. Extraction of already fetched
+    /// episodes is never cancelled here.
+    private func cancelUpdateWork(_ work: SiteUpdateWork) {
+        stoppedUpdateWorkIDs.insert(work.id)
+        stoppedCheckIDs.insert(work.siteID)
+        if work.stage == .running
+            || work.stage == .preparing {
+            novelPrefetch.cancel(work.siteID)
+        }
+        SiteUpdateActivityCenter.shared.cancel(work.id)
+        // Fallback for a novel unit whose cancel
+        // handler is not registered yet.
+        novelUpdateCheckTasks[work.id]?.cancel()
     }
 
     private func stopChecking(_ item: LinkItem) {
+        let center = SiteUpdateActivityCenter.shared
+        let works = center.works(for: item.id)
+            .filter { $0.kind != .background }
+        // The priority wait stops by leaving the
+        // queue; nothing else for this site is
+        // touched.
+        if let priority = works.first(where: {
+            $0.stage == .priorityQueued
+        }) {
+            stoppedUpdateWorkIDs.insert(priority.id)
+            finishUpdateWork(priority.id, siteID: item.id)
+            PageDiagnostic.record(
+                "更新停止 優先待ちを取り消し")
+            attemptPriorityUpdates()
+            startQueuedChecks()
+            flushDeferredSurfaceRebuildsIfSiteUpdateFinished()
+            return
+        }
         let wasQueued = checkBatchQueue.contains {
             $0.id == item.id
         }
@@ -16242,55 +16440,65 @@ struct ContentView: View {
             checkBatchQueue.removeAll { $0.id == item.id }
             checkBatchSkippedCount += 1
             checkBatchSkippedTargetIDs.insert(item.id)
-        }
-        stoppedCheckIDs.insert(item.id)
-        checkBatchUnfinishedIDs.remove(item.id)
-        cancelCheckWork(item.id)
-        // Stopping ends this row's loading, so its
-        // place is judged by its recorded dates
-        // again from here.
-        releaseSiteSortOrder(ownerID: item.id)
-        if wasQueued {
+            checkBatchUnfinishedIDs.remove(item.id)
+            if let workID = bulkUpdateWorkIDs[item.id] {
+                finishUpdateWork(workID, siteID: item.id)
+            } else {
+                releaseSiteSortOrder(ownerID: item.id)
+            }
             refreshCheckBatchProgress()
+            attemptPriorityUpdates()
             startQueuedChecks()
+        }
+        let running = works.filter {
+            $0.stage == .running || $0.stage == .preparing
+        }
+        for work in running {
+            cancelUpdateWork(work)
         }
         if checkAllIDs.contains(item.id) {
             scheduleCheckBatchFinish(hapticOnFinish: true)
         }
-        // Stopping the last running update resolves a
-        // held surface rebuild here; stopping one of
-        // several leaves it held for the rest.
         flushDeferredSurfaceRebuildsIfSiteUpdateFinished()
     }
 
     private func stopAllChecking() {
+        let center = SiteUpdateActivityCenter.shared
+        // Queued bulk targets are counted 見送り
+        // once and their works end here.
         let queuedIDs = Set(checkBatchQueue.map(\.id))
         if !queuedIDs.isEmpty {
             checkBatchSkippedCount += queuedIDs.count
             checkBatchSkippedTargetIDs.formUnion(queuedIDs)
+            checkBatchUnfinishedIDs.subtract(queuedIDs)
             checkBatchQueue = []
+            let workIDs = queuedIDs.compactMap {
+                bulkUpdateWorkIDs[$0]
+            }
+            center.finishMany(workIDs)
+            for id in queuedIDs {
+                bulkUpdateWorkIDs[id] = nil
+                releaseSiteSortOrder(ownerID: id)
+            }
         }
-        // Every batch target counts as stopped, so
-        // sites already checked do not go on to
-        // prefetch and queued sites never start.
+        // Priority waits leave the queue.
+        for work in center.priorityQueuedWorks {
+            finishUpdateWork(work.id, siteID: work.siteID)
+        }
+        // Every visible screen unit's fetching
+        // stops: individual, bulk, automatic and
+        // display-entrance alike. Background work,
+        // HTML re-fetch, saved-page pending fetch,
+        // edit-screen contents fetch and extraction
+        // are outside this scope and continue.
+        let running = center.screenWorks.filter {
+            $0.stage == .running || $0.stage == .preparing
+        }
         stoppedCheckIDs.formUnion(queuedIDs)
         stoppedCheckIDs.formUnion(checkAllIDs)
-        stoppedCheckIDs.formUnion(browserSession.checkingIDs)
-        checkBatchUnfinishedIDs.subtract(checkAllIDs)
-        for id in Array(browserSession.checkingIDs) {
-            cancelCheckWork(id)
+        for work in running {
+            cancelUpdateWork(work)
         }
-        for id in checkAllIDs
-            .union(browserSession.checkingIDs) {
-            releaseSiteSortOrder(ownerID: id)
-        }
-        for task in novelUpdateCheckTasks.values {
-            task.cancel()
-        }
-        novelUpdateCheckTasks = [:]
-        // Prefetch items not reached yet are not in
-        // the coordinator's running set, so mark
-        // every batch target, not only running ones.
         for id in checkAllIDs {
             novelPrefetch.cancel(id)
         }
@@ -16299,11 +16507,6 @@ struct ContentView: View {
         if !checkAllIDs.isEmpty {
             scheduleCheckBatchFinish(hapticOnFinish: false)
         }
-        // Stopping everything resolves a held surface
-        // rebuild: at once when nothing is left
-        // running, otherwise at the batch / individual
-        // ending the cancellation leads to, which
-        // funnels through the same resolution point.
         flushDeferredSurfaceRebuildsIfSiteUpdateFinished()
     }
 
@@ -16361,6 +16564,7 @@ struct ContentView: View {
         var waited = 0
         while showingCheckAllAccessPrompt
             || !checkAllIDs.isEmpty
+            || !priorityUpdateItems.isEmpty
             || !browserSession.checkingIDs.isEmpty {
             if !showingCheckAllAccessPrompt {
                 waited += 1
@@ -16385,6 +16589,21 @@ struct ContentView: View {
     /// the caller shows it on its own screen.
     private func startAllSitesUpdate()
         -> SiteUpdateRequestOutcome {
+        reconcileUpdateLedgers()
+        // A bulk update already running, or the
+        // novel screen's priority update waiting
+        // at the head, is not overtaken by a later
+        // bulk press: it says 更新中です instead of
+        // ending silently.
+        if !checkAllIDs.isEmpty {
+            showAlreadyUpdating(reason: "一括更新中")
+            return .alreadyUpdating
+        }
+        if SiteUpdateActivityCenter.shared
+            .hasPriorityQueuedWork {
+            showAlreadyUpdating(reason: "優先更新待ち")
+            return .alreadyUpdating
+        }
         browserSession.refreshWiFiJudgement()
         pendingCheckAllIDs = nil
         let candidates = visibleItems
@@ -16396,8 +16615,8 @@ struct ContentView: View {
         if hasWiFiOnly && !browserSession.isWiFi {
             return .needsAccessConfirmation
         }
-        performCheckAll(includeWiFiOnly: true)
-        return .started
+        return performCheckAll(includeWiFiOnly: true)
+            ? .started : .alreadyUpdating
     }
 
     private func requestCheckAll() {
@@ -16408,9 +16627,18 @@ struct ContentView: View {
     }
 
     private func requestCheckUncheckedToday() {
-        browserSession.refreshWiFiJudgement()
+        reconcileUpdateLedgers()
         let targets = uncheckedTodayItems
+        // Zero targets stays silent, as chosen.
         guard !targets.isEmpty else { return }
+        if !checkAllIDs.isEmpty
+            || SiteUpdateActivityCenter.shared
+                .hasPriorityQueuedWork {
+            showAlreadyUpdating(
+                reason: "一括更新中または優先更新待ち")
+            return
+        }
+        browserSession.refreshWiFiJudgement()
         pendingCheckAllIDs = Set(targets.map(\.id))
         let timings = store.effectiveTimings(
             for: targets, global: globalCheckTiming)
@@ -16420,12 +16648,33 @@ struct ContentView: View {
         if hasWiFiOnly && !browserSession.isWiFi {
             showingCheckAllAccessPrompt = true
         } else {
-            performCheckAll(includeWiFiOnly: true)
+            _ = performCheckAll(includeWiFiOnly: true)
         }
     }
 
-    private func performCheckAll(includeWiFiOnly: Bool) {
-        guard checkAllIDs.isEmpty else { return }
+    /// The common bulk start judgement every
+    /// confirmation acceptance re-enters, so an
+    /// update that began while a dialog was up
+    /// is answered with 更新中です, never silence.
+    /// Zero targets with nothing skipped stays
+    /// silent, as chosen; skipped-only still
+    /// reports its 見送り count as before.
+    @discardableResult
+    private func performCheckAll(
+        includeWiFiOnly: Bool
+    ) -> Bool {
+        reconcileUpdateLedgers()
+        guard checkAllIDs.isEmpty else {
+            showAlreadyUpdating(reason: "一括更新中")
+            pendingCheckAllIDs = nil
+            return false
+        }
+        guard !SiteUpdateActivityCenter.shared
+            .hasPriorityQueuedWork else {
+            showAlreadyUpdating(reason: "優先更新待ち")
+            pendingCheckAllIDs = nil
+            return false
+        }
         let baseItems = pendingCheckAllIDs.map { ids in store.items.filter { ids.contains($0.id) } } ?? visibleItems
         pendingCheckAllIDs = nil
         let eligible = baseItems.filter { !$0.isUpdateExcludedSite }
@@ -16435,8 +16684,19 @@ struct ContentView: View {
             includeWiFiOnly || timings[item.id] != .wifiOnly
         }
         let skipped = eligible.count - targets.count
+        guard !targets.isEmpty || skipped > 0 else {
+            return false
+        }
         beginCheckBatch(
             targets: targets, skippedCount: skipped, manual: true)
+        return true
+    }
+
+    private func confirmAllSitesUpdate(
+        includeWiFiOnly: Bool
+    ) {
+        _ = performCheckAll(
+            includeWiFiOnly: includeWiFiOnly)
     }
 
     /// Episodes one update may newly fetch for
@@ -16531,6 +16791,24 @@ struct ContentView: View {
         }
         checkAllIDs = Set(targets.map(\.id))
         checkBatchUnfinishedIDs = checkAllIDs
+        // Every target registers in the common
+        // update state as queued before any unit
+        // claims its site mark: the clock mark,
+        // duplicate judgement and stopping all
+        // read these works.
+        let bulkWorkIDs = SiteUpdateActivityCenter.shared
+            .beginMany(targets.map { target in
+                (siteID: target.id,
+                 kind: manual
+                    ? SiteUpdateWorkKind.bulk
+                    : SiteUpdateWorkKind.automaticBulk,
+                 stage: SiteUpdateWorkStage.queued,
+                 hostKey: target.updateHostKey,
+                 visibleInList: true)
+            })
+        bulkUpdateWorkIDs = Dictionary(
+            uniqueKeysWithValues: zip(
+                targets.map(\.id), bulkWorkIDs))
         checkBatchSkippedTargetIDs = []
         checkBatchTargetCount = targets.count + skippedCount
         checkBatchSkippedCount = skippedCount
@@ -16626,17 +16904,16 @@ struct ContentView: View {
             // Overall limit reached: drop what has not started
             // and stop the rest; the next update retries them.
             dropQueuedCheckBatchTargets()
-            for id in Array(browserSession.checkingIDs
-                .intersection(checkAllIDs)) {
-                stoppedCheckIDs.insert(id)
-                checkBatchUnfinishedIDs.remove(id)
-                cancelCheckWork(id)
-                releaseSiteSortOrder(ownerID: id)
+            for work in SiteUpdateActivityCenter.shared
+                .screenWorks
+            where (work.kind == .bulk
+                    || work.kind == .automaticBulk)
+                && work.stage == .running {
+                checkBatchUnfinishedIDs.remove(work.siteID)
+                cancelUpdateWork(work)
             }
             refreshCheckBatchProgress()
-            if browserSession.checkingIDs.isDisjoint(with: checkAllIDs) {
-                finishCheckBatch()
-            }
+            _ = finishCheckBatchIfSettled()
             // The overall limit is an ending like any
             // other: a held rebuild resolves here when
             // nothing is left, or at the checking
@@ -16650,11 +16927,17 @@ struct ContentView: View {
     /// counted as 見送り and its spinner ends.
     private func dropQueuedCheckBatchTargets() {
         let queuedIDs = Set(checkBatchQueue.map(\.id))
+        guard !queuedIDs.isEmpty else { return }
         checkBatchSkippedCount += queuedIDs.count
         checkBatchSkippedTargetIDs.formUnion(queuedIDs)
         checkBatchUnfinishedIDs.subtract(queuedIDs)
         checkBatchQueue = []
+        let workIDs = queuedIDs.compactMap {
+            bulkUpdateWorkIDs[$0]
+        }
+        SiteUpdateActivityCenter.shared.finishMany(workIDs)
         for id in queuedIDs {
+            bulkUpdateWorkIDs[id] = nil
             releaseSiteSortOrder(ownerID: id)
         }
     }
@@ -16675,25 +16958,103 @@ struct ContentView: View {
             dropQueuedCheckBatchTargets()
             return
         }
+        // The novel screen's priority update is
+        // at the head: no later bulk unit starts
+        // ahead of it.
+        if SiteUpdateActivityCenter.shared
+            .hasPriorityQueuedWork {
+            refreshCheckBatchProgress()
+            return
+        }
         while !checkBatchQueue.isEmpty {
-            let runningIDs = browserSession.checkingIDs
-                .intersection(checkAllIDs)
-            guard runningIDs.count
+            let center = SiteUpdateActivityCenter.shared
+            // A queued target whose site is already
+            // moving under another entrance is
+            // counted 見送り once, never started
+            // beside it and never left queued.
+            if let duplicateIndex =
+                checkBatchQueue.firstIndex(where: { item in
+                    center.hasOtherMovingWork(
+                        for: item.id,
+                        excluding: bulkUpdateWorkIDs[item.id])
+                }) {
+                let item = checkBatchQueue
+                    .remove(at: duplicateIndex)
+                checkBatchSkippedCount += 1
+                checkBatchSkippedTargetIDs.insert(item.id)
+                checkBatchUnfinishedIDs.remove(item.id)
+                if let workID = bulkUpdateWorkIDs[item.id] {
+                    finishUpdateWork(workID, siteID: item.id)
+                } else {
+                    releaseSiteSortOrder(ownerID: item.id)
+                }
+                PageDiagnostic.record(
+                    "更新開始 一括対象は見送り 理由=同じサイト更新中")
+                continue
+            }
+            let runningBulk = center.screenWorks.filter {
+                ($0.kind == .bulk
+                    || $0.kind == .automaticBulk)
+                    && $0.stage == .running
+            }
+            guard runningBulk.count
                     < max(1, parameters.parallelCount)
             else { break }
-            let runningHosts = Set(runningIDs.compactMap {
-                checkBatchHostKeys[$0]
-            })
+            // One unit per host across every
+            // entrance, not only inside the batch.
+            let movingHosts = Set(center.works.values
+                .filter {
+                    $0.stage == .running
+                        || $0.stage == .preparing
+                }
+                .map(\.hostKey))
             guard let index = checkBatchQueue.firstIndex(
                 where: {
-                    !runningHosts.contains(
-                        checkBatchHostKeys[$0.id]
-                            ?? $0.updateHostKey)
+                    let host = checkBatchHostKeys[$0.id]
+                        ?? $0.updateHostKey
+                    return !movingHosts.contains(host)
+                        && PageProcessingTimeStore
+                            .canStart(
+                                host: host,
+                                deadline:
+                                    checkBatchDeadline)
                 })
             else { break }
             let item = checkBatchQueue.remove(at: index)
-            performCheck(
-                item, individual: false, manual: checkBatchManual)
+            _ = performCheck(
+                item, individual: false,
+                manual: checkBatchManual,
+                existingWorkID: bulkUpdateWorkIDs[item.id],
+                startQueuedAfterSkip: false)
+        }
+        if !checkBatchQueue.isEmpty,
+           !SiteUpdateActivityCenter.shared.screenWorks
+               .contains(where: {
+                   ($0.kind == .bulk
+                       || $0.kind == .automaticBulk)
+                       && $0.stage == .running
+               }),
+           !SiteUpdateActivityCenter.shared
+               .hasPriorityQueuedWork {
+            // Nothing running and nothing can start
+            // (host busy under another entrance is
+            // handled above as a duplicate only for
+            // the same site; a different site on a
+            // busy host waits for that unit's end,
+            // which re-enters here). Only a queue
+            // that cannot start for time reasons is
+            // dropped, by the deadline path.
+            let canStartLater = checkBatchQueue.contains {
+                PageProcessingTimeStore.canStart(
+                    host: checkBatchHostKeys[$0.id]
+                        ?? $0.updateHostKey,
+                    deadline: checkBatchDeadline)
+            }
+            if !canStartLater {
+                dropQueuedCheckBatchTargets()
+                scheduleCheckBatchFinish(
+                    hapticOnFinish: false)
+            }
         }
         refreshCheckBatchProgress()
     }
@@ -16873,6 +17234,9 @@ struct ContentView: View {
         for id in checkAllIDs {
             releaseSiteSortOrder(ownerID: id)
         }
+        SiteUpdateActivityCenter.shared.finishMany(
+            Array(bulkUpdateWorkIDs.values))
+        bulkUpdateWorkIDs = [:]
         checkBatchProgressID = nil
         checkBatchExpectedEpisodes = 0
         episodeProgressBox.batch = [:]
@@ -16907,6 +17271,9 @@ struct ContentView: View {
         // still running beside the batch, so the two
         // endings rebuild once between them.
         cardDidChange(origin: .deferrableDuringSiteUpdate)
+        // A priority update waiting behind this
+        // batch goes next, before any later bulk.
+        attemptPriorityUpdates()
     }
 
     /// The one entrance for turning health steps on or
@@ -18938,6 +19305,7 @@ struct ContentView: View {
         updateBadge()
         refreshUnlockNotice()
         refreshNotifications()
+        CleanupSummaryCenter.shared.markNeedsRecalculation()
         let completionMessage =
             (["リストアしました。"] + restoreNotices)
                 .joined(separator: "\n")
@@ -18979,22 +19347,45 @@ struct ContentView: View {
         }
     }
 
-    /// The one entrance for an individual site update:
-    /// the list's 最新確認 and the novel screen's
-    /// このサイトを更新 both come through here, so the
-    /// Wi-Fi judgement and the individual prefetch
-    /// count are the same wherever it is started. Only
-    /// where the mobile-data confirmation is shown
-    /// differs: the caller shows it on its own screen.
-    private func startSiteUpdate(_ item: LinkItem)
-        -> SiteUpdateRequestOutcome {
+    /// The one entrance for an individual site
+    /// update from the list: the common start
+    /// judgement. The same site already updating
+    /// (any entrance, background included), a
+    /// queued bulk target for it, or a priority
+    /// update waiting ahead all answer
+    /// 更新中です with the reason recorded; a
+    /// started update registers its common work
+    /// before claiming the site mark.
+    private func startSiteUpdate(
+        _ item: LinkItem, accessConfirmed: Bool = false
+    ) -> SiteUpdateRequestOutcome {
+        reconcileUpdateLedgers()
+        let center = SiteUpdateActivityCenter.shared
+        if center.movingWork(for: item.id) != nil
+            || center.priorityQueuedWork(for: item.id) != nil
+            || center.queuedWork(for: item.id) != nil {
+            showAlreadyUpdating(reason: "同じサイト更新中")
+            return .alreadyUpdating
+        }
+        if center.hasPriorityQueuedWork {
+            showAlreadyUpdating(reason: "優先更新待ち")
+            return .alreadyUpdating
+        }
         browserSession.refreshWiFiJudgement()
         let timing = store.effectiveTiming(for: item, global: globalCheckTiming)
-        if timing == .wifiOnly && !browserSession.isWiFi {
+        if timing == .wifiOnly && !browserSession.isWiFi
+            && !accessConfirmed {
             return .needsAccessConfirmation
         }
-        performCheck(item)
-        return .started
+        let workID = center.begin(
+            siteID: item.id, kind: .individual,
+            stage: .running, hostKey: item.updateHostKey,
+            visibleInList: true)
+        individualUpdateWorkIDs[item.id] = workID
+        return performCheck(
+            item, individual: true, manual: true,
+            existingWorkID: workID)
+            ? .started : .alreadyUpdating
     }
 
     private func requestCheck(_ item: LinkItem) {
@@ -19004,129 +19395,325 @@ struct ContentView: View {
         }
     }
 
-    /// Whether a site update started from a screen
-    /// (individual or bulk, prefetch included) is
-    /// still running. The automatic Wi-Fi prefetch
-    /// batch counts too: it holds checkAllIDs.
+    /// The list's mobile-data confirmation was
+    /// accepted: judge again through the common
+    /// entrance, because work may have started
+    /// while the dialog was up.
+    private func confirmSiteUpdateFromList(
+        _ item: LinkItem
+    ) {
+        _ = startSiteUpdate(item, accessConfirmed: true)
+    }
+
+    /// Whether a screen site update is moving or
+    /// accepted and waiting, from the common
+    /// works: individual, bulk, automatic and
+    /// display-entrance running units, queued
+    /// bulk targets and the priority wait.
+    /// Background work and a display check that
+    /// has not fetched yet do not hold rebuilds.
     private var isSiteUpdateRunning: Bool {
-        !checkAllIDs.isEmpty
-            || !pendingIndividualCheckIDs.isEmpty
+        SiteUpdateActivityCenter.shared.screenWorks
+            .contains {
+                $0.visibleInList
+                    && $0.stage != .preparing
+            }
     }
 
     /// Whether starting another bulk update must
-    /// wait: a batch or individual update is
-    /// running (queued targets included), or a
-    /// site is actually
-    /// being checked for another reason.
+    /// wait.
     private var isBulkUpdateStartBlocked: Bool {
         isSiteUpdateRunning
             || !browserSession.checkingIDs.isEmpty
     }
 
-    /// このサイトを更新 on the novel screen. While
-    /// another update is running (or this site is
-    /// already being checked, e.g. the check that
-    /// opening it started), nothing is started twice
-    /// and the novel screen says 更新中です instead.
-    /// Reading itself is not touched: the update
-    /// checks and prefetches behind the page being
-    /// read, and auto-advance is left as it is.
+    /// このサイトを更新 on the novel screen: the
+    /// user's own operation, highest priority.
+    /// The same site already updating answers
+    /// 更新中です and reserves no prefetch; the
+    /// same site only queued in a bulk update is
+    /// promoted out of that queue; anything else
+    /// communicating does not end the press —
+    /// the update waits at the head of the queue,
+    /// visibly updating, and starts before later
+    /// update confirmations and prefetches once
+    /// its host is free. Communication already in
+    /// progress is never cancelled for it.
     private func requestSiteUpdateFromNovelScreen(
         _ item: LinkItem
     ) -> SiteUpdateRequestOutcome {
-        guard !isSiteUpdateRunning,
-              !browserSession.checkingIDs
-                .contains(item.id)
-        else {
-            showCheckResult("更新中です")
-            return .alreadyUpdating
-        }
-        return startSiteUpdate(item)
+        novelScreenSiteUpdate(
+            item, accessConfirmed: false)
     }
 
-    /// The novel screen's mobile-data confirmation
-    /// was accepted. An update may have started
-    /// while the confirmation was up (the automatic
-    /// Wi-Fi prefetch batch), so judge again instead
-    /// of starting a second one.
     private func confirmSiteUpdateFromNovelScreen(
         _ item: LinkItem
     ) {
-        guard !isSiteUpdateRunning,
-              !browserSession.checkingIDs
-                .contains(item.id)
-        else {
-            showCheckResult("更新中です")
-            return
-        }
-        performCheck(item)
+        _ = novelScreenSiteUpdate(
+            item, accessConfirmed: true)
     }
 
-    /// 一覧のサイトを全部更新 on the novel screen:
-    /// the list's bulk update, started without
-    /// leaving the novel. While another update is
-    /// running, nothing is started twice and the
-    /// novel screen says 更新中です instead.
+    private func novelScreenSiteUpdate(
+        _ item: LinkItem, accessConfirmed: Bool
+    ) -> SiteUpdateRequestOutcome {
+        reconcileUpdateLedgers()
+        let center = SiteUpdateActivityCenter.shared
+        if center.movingWork(for: item.id) != nil
+            || center.priorityQueuedWork(for: item.id) != nil {
+            showAlreadyUpdating(reason: "同じサイト更新中")
+            return .alreadyUpdating
+        }
+        browserSession.refreshWiFiJudgement()
+        let timing = store.effectiveTiming(
+            for: item, global: globalCheckTiming)
+        if timing == .wifiOnly && !browserSession.isWiFi
+            && !accessConfirmed {
+            return .needsAccessConfirmation
+        }
+        if center.queuedWork(for: item.id) != nil {
+            promoteQueuedBulkTarget(item)
+        }
+        return enqueuePriorityUpdate(
+            item, accessConfirmed: accessConfirmed)
+    }
+
+    /// Removes a queued bulk target from the
+    /// batch so the user's press runs it as the
+    /// priority individual update instead: no
+    /// duplicate execution, and the batch result
+    /// neither counts it nor waits for it. The
+    /// individual prefetch count applies, as for
+    /// any このサイトを更新 press.
+    private func promoteQueuedBulkTarget(
+        _ item: LinkItem
+    ) {
+        guard checkBatchQueue.contains(where: {
+            $0.id == item.id
+        }) else { return }
+        checkBatchQueue.removeAll { $0.id == item.id }
+        checkAllIDs.remove(item.id)
+        checkBatchUnfinishedIDs.remove(item.id)
+        checkBatchItems.removeAll { $0.id == item.id }
+        checkBatchHostKeys[item.id] = nil
+        checkBatchTargetCount = max(
+            0, checkBatchTargetCount - 1)
+        checkBatchExpectedEpisodes = max(
+            0, checkBatchExpectedEpisodes
+                - expectedPrefetchEpisodes(
+                    [item], context: .bulk))
+        if let workID = bulkUpdateWorkIDs[item.id] {
+            // The sort hold carries over to the
+            // priority work without the row moving.
+            finishUpdateWork(
+                workID, siteID: item.id,
+                releaseSort: false)
+        }
+        refreshCheckBatchProgress()
+        PageDiagnostic.record(
+            "更新開始 一括順番待ちを優先更新へ繰り上げ")
+        if checkAllIDs.isEmpty
+            && checkBatchQueue.isEmpty {
+            finishCheckBatch()
+        }
+    }
+
+    private func enqueuePriorityUpdate(
+        _ item: LinkItem, accessConfirmed: Bool
+    ) -> SiteUpdateRequestOutcome {
+        let center = SiteUpdateActivityCenter.shared
+        let workID = center.begin(
+            siteID: item.id, kind: .individual,
+            stage: .priorityQueued,
+            hostKey: item.updateHostKey,
+            visibleInList: true)
+        priorityUpdateItems[workID] = item
+        if accessConfirmed {
+            priorityUpdateAccessConfirmed.insert(workID)
+        }
+        individualUpdateWorkIDs[item.id] = workID
+        freezeSiteSortOrder(for: item)
+        // Other sites' prefetch pauses between
+        // episodes while this press waits / runs.
+        novelPrefetch.beginPriorityUpdate(item.id)
+        showCheckResult("更新中です")
+        PageDiagnostic.record(
+            "更新開始 優先更新を受け付け")
+        attemptPriorityUpdates()
+        if center.work(id: workID)?.stage == .running {
+            return .started
+        }
+        return .queued
+    }
+
+    /// Starts priority waits whose host is free,
+    /// in press order. A wait whose host is busy
+    /// stays at the head: later bulk, list,
+    /// display and background starts yield to it,
+    /// and other prefetch pauses between
+    /// episodes. A claim that still fails (a mark
+    /// held outside the common works) returns
+    /// the press to the head instead of dropping
+    /// it, with a retry when that mark goes
+    /// stale.
+    private func attemptPriorityUpdates() {
+        let center = SiteUpdateActivityCenter.shared
+        for work in center.priorityQueuedWorks {
+            guard let item = priorityUpdateItems[work.id]
+            else {
+                finishUpdateWork(
+                    work.id, siteID: work.siteID)
+                continue
+            }
+            if center.hasOtherMovingWork(
+                for: item.id, excluding: work.id) {
+                continue
+            }
+            let hostBusy = center.works.values.contains {
+                $0.id != work.id
+                    && $0.hostKey == work.hostKey
+                    && ($0.stage == .running
+                        || $0.stage == .preparing)
+            }
+            if hostBusy { continue }
+            browserSession.refreshWiFiJudgement()
+            let timing = store.effectiveTiming(
+                for: item, global: globalCheckTiming)
+            if timing == .wifiOnly
+                && !browserSession.isWiFi
+                && !priorityUpdateAccessConfirmed
+                    .contains(work.id) {
+                continue
+            }
+            center.transition(
+                work.id, stage: .running,
+                visibleInList: true)
+            if !performCheck(
+                item, individual: true, manual: true,
+                priority: true, existingWorkID: work.id,
+                startQueuedAfterSkip: false) {
+                center.transition(
+                    work.id, stage: .priorityQueued,
+                    visibleInList: true)
+                schedulePriorityRetry()
+            }
+        }
+        if !center.hasPriorityQueuedWork {
+            priorityRetryTask?.cancel()
+            priorityRetryTask = nil
+        }
+    }
+
+    private func schedulePriorityRetry() {
+        guard priorityRetryTask == nil else { return }
+        priorityRetryTask = Task { @MainActor in
+            try? await Task.sleep(
+                for: .seconds(
+                    SiteCheckMarkStore.staleInterval))
+            priorityRetryTask = nil
+            attemptPriorityUpdates()
+        }
+    }
+
+    /// 一覧のサイトを全部更新 on the novel screen.
     private func requestAllSitesUpdateFromNovelScreen()
         -> SiteUpdateRequestOutcome {
-        guard !isSiteUpdateRunning else {
-            showCheckResult("更新中です")
+        reconcileUpdateLedgers()
+        if !checkAllIDs.isEmpty
+            || SiteUpdateActivityCenter.shared
+                .hasPriorityQueuedWork {
+            showAlreadyUpdating(
+                reason: "一括更新中または優先更新待ち")
             return .alreadyUpdating
         }
         return startAllSitesUpdate()
     }
 
-    /// The novel screen's mobile-data confirmation
-    /// for the bulk update was accepted; judged
-    /// again for the same reason as the individual
-    /// one above.
     private func confirmAllSitesUpdateFromNovelScreen(
         includeWiFiOnly: Bool
     ) {
-        guard !isSiteUpdateRunning else {
-            showCheckResult("更新中です")
-            return
-        }
-        performCheckAll(
+        _ = performCheckAll(
             includeWiFiOnly: includeWiFiOnly)
     }
 
+    /// One check-then-prefetch unit, registered
+    /// in the common update state before it
+    /// claims the site mark. Returns whether it
+    /// actually started. A unit that cannot start
+    /// is never silent: a bulk target counts
+    /// 見送り, an individual press answers
+    /// 更新中です, and a priority press returns to
+    /// the head of its queue (the caller
+    /// re-queues it).
+    @discardableResult
     private func performCheck(
         _ item: LinkItem, individual: Bool = true,
-        manual: Bool = true
-    ) {
-        stoppedCheckIDs.remove(item.id)
-        // An individual update holds its row from
-        // here; a batch target was already held
-        // when the batch began, and holding again
-        // keeps those first values.
+        manual: Bool = true, priority: Bool = false,
+        existingWorkID: UUID? = nil,
+        startQueuedAfterSkip: Bool = true
+    ) -> Bool {
+        let center = SiteUpdateActivityCenter.shared
+        let workID = existingWorkID ?? center.begin(
+            siteID: item.id,
+            kind: individual ? .individual : .bulk,
+            stage: .running,
+            hostKey: item.updateHostKey,
+            visibleInList: true)
+        center.transition(
+            workID, stage: .running, visibleInList: true)
+        if individual {
+            individualUpdateWorkIDs[item.id] = workID
+        }
         freezeSiteSortOrder(for: item)
-        // Shared with background checks: never check the same site
-        // twice at once. A stale mark (60s+) is ignored.
-        guard let markToken =
-            SiteCheckMarkStore.claimToken(item.id)
-        else {
-            // Nothing started for this row, so
-            // nothing holds its place either.
-            releaseSiteSortOrder(ownerID: item.id)
+
+        func cannotStart(reason: String) -> Bool {
+            if priority {
+                PageDiagnostic.record(
+                    "更新開始 優先更新は順番待ちへ戻る 理由="
+                        + reason)
+                return false
+            }
             if !individual {
                 checkBatchUnfinishedIDs.remove(item.id)
-                checkBatchSkippedTargetIDs.insert(item.id)
-                checkBatchSkippedCount += 1
-                startQueuedChecks()
-                // Settled without a checking
-                // removal to react to: finish
-                // like every other settled batch
-                // instead of leaving it open.
-                finishCheckBatchIfSettled()
+                if !checkBatchSkippedTargetIDs
+                    .contains(item.id) {
+                    checkBatchSkippedTargetIDs.insert(item.id)
+                    checkBatchSkippedCount += 1
+                }
+                finishUpdateWork(workID, siteID: item.id)
+                PageDiagnostic.record(
+                    "更新開始 一括対象は見送り 理由=" + reason)
+                if startQueuedAfterSkip {
+                    startQueuedChecks()
+                }
+                _ = finishCheckBatchIfSettled()
+            } else {
+                finishUpdateWork(workID, siteID: item.id)
+                showAlreadyUpdating(reason: reason)
             }
-            // Nothing started, so this attempt ends
-            // here: resolve a held rebuild if no
-            // other update is running.
             flushDeferredSurfaceRebuildsIfSiteUpdateFinished()
-            return
+            return false
         }
-        siteCheckMarkTokens[item.id] = markToken
+
+        if center.hasOtherMovingWork(
+            for: item.id, excluding: workID) {
+            return cannotStart(reason: "同じサイト更新中")
+        }
+        // Shared with background checks: never
+        // check the same site twice at once. A
+        // mark left by this process's finished
+        // work is recovered; a fresh mark held
+        // outside the common works stands.
+        guard let markToken = SiteCheckMarkStore
+            .claimTokenRecoveringOrphan(
+                item.id, hasRegisteredWork: false)
+        else {
+            return cannotStart(
+                reason: "同じサイト更新中")
+        }
+        siteCheckMarkTokens[workID] = markToken
+        stoppedCheckIDs.remove(item.id)
+        stoppedUpdateWorkIDs.remove(workID)
+        novelPrefetch.clearCancellation(item.id)
         if individual {
             pendingIndividualCheckIDs.insert(item.id)
             individualCheckKinds[item.id] = nil
@@ -19145,36 +19732,11 @@ struct ContentView: View {
             manualCheckSiteIDs.insert(item.id)
         }
         if novelStore.isNovel(item) {
-            // A novel is confirmed by the one unified
-            // check (changed-or-not and the next
-            // episode from a single fetch of the
-            // prefetch-basis page), never by a site
-            // check plus a separate next-episode
-            // check of the same page. The spinner is
-            // held until this site's check and its
-            // prefetch both end — the same unit for
-            // an individual update and for one site
-            // of a batch, differing only in the
-            // prefetch count context and in which
-            // prefetch run the site belongs to. The
-            // task is held so stopping the update
-            // stops this check too, without touching
-            // the page being read.
-            browserSession.retainChecking(item.id)
-            let generation =
-                (novelUpdateCheckGenerations[item.id]
-                    ?? 0) + 1
-            novelUpdateCheckGenerations[item.id] =
-                generation
+            browserSession.retainChecking(
+                item.id, token: workID)
+            novelUpdateCheckGenerations[workID] = 1
             let deadline = individual
                 ? nil : checkBatchDeadline
-            // The one budget for this site's unit:
-            // walking to an undetermined reading
-            // position and the prefetch after it
-            // together stay within the occasion's
-            // prefetch count, and the top progress
-            // bar follows the same count from the
-            // walk's first fetched episode.
             let context: NovelPrefetchContext =
                 individual ? .individual : .bulk
             let budget = NovelEpisodeFetchBudget(
@@ -19192,56 +19754,47 @@ struct ContentView: View {
                         refreshCheckBatchProgress()
                     }
                 })
-            novelUpdateCheckTasks[item.id] = Task {
+            let task = Task { @MainActor in
                 let outcome = await novelStore
                     .checkForUpdate(
                         item, mode: .screen,
                         deadline: deadline,
                         budget: budget,
+                        fetchPriority: priority
+                            ? .priorityUpdate : .update,
                         onSiteAccessFinished: {
-                            // Site access is over;
-                            // extraction continues in
-                            // its queue without holding
-                            // the site mark.
                             SiteCheckMarkStore.release(
                                 item.id, token: markToken)
                         })
-                if !Task.isCancelled,
-                   !stoppedCheckIDs.contains(item.id) {
+                let stopped = Task.isCancelled
+                    || stoppedUpdateWorkIDs.contains(workID)
+                if !stopped {
                     switch outcome.kind {
                     case .fresh:
                         handleChecked(
                             item.id, at: Date(),
-                            kind: .fresh)
+                            kind: .fresh,
+                            countsTowardBatch: !individual)
                     case .cache:
                         handleChecked(
                             item.id, at: Date(),
-                            kind: .cache)
+                            kind: .cache,
+                            countsTowardBatch: !individual)
                     case .queued:
-                        // Site access is over and
-                        // extraction continues in
-                        // its queue: count 判定待ち,
-                        // and prefetch below starts
-                        // without waiting for it.
                         if individual {
                             individualCheckKinds[item.id]
                                 = .queued
-                        }
-                        if checkAllIDs.contains(item.id) {
+                        } else if checkAllIDs
+                            .contains(item.id) {
                             checkBatchQueuedIDs
                                 .insert(item.id)
                         }
                     case .skipped:
-                        // The walk reached the
-                        // occasion's prefetch count
-                        // before deciding the page:
-                        // 見送り, never 失敗, and the
-                        // next update walks on.
                         if individual {
                             individualCheckKinds[item.id]
                                 = .skipped
-                        }
-                        if checkAllIDs.contains(item.id),
+                        } else if checkAllIDs
+                            .contains(item.id),
                            !checkBatchSkippedTargetIDs
                                .contains(item.id) {
                             checkBatchSkippedTargetIDs
@@ -19261,20 +19814,8 @@ struct ContentView: View {
                         }
                     }
                 }
-                // This site's prefetch, right after
-                // its check and without waiting for
-                // the extraction queue's judgement
-                // (a failed or 判定待ち check
-                // prefetches too, as before: the
-                // prefetch is also what refills
-                // cleared saved pages). A batch site
-                // prefetches inside the batch's one
-                // run; a site that only became
-                // eligible mid-batch, and an
-                // individual update, use the
-                // one-site entrance.
                 if !Task.isCancelled,
-                   !stoppedCheckIDs.contains(item.id),
+                   !stoppedUpdateWorkIDs.contains(workID),
                    prefetchEligible(item, context: context) {
                     if !individual,
                        let session =
@@ -19304,63 +19845,124 @@ struct ContentView: View {
                         prefetchBodyFailureIDs.formUnion(failed)
                     }
                 }
-                if novelUpdateCheckGenerations[item.id]
-                    == generation {
-                    novelUpdateCheckTasks[item.id] = nil
+                novelUpdateCheckTasks[workID] = nil
+                novelUpdateCheckGenerations[workID] = nil
+                SiteCheckMarkStore.release(
+                    item.id, token: markToken)
+                siteCheckMarkTokens[workID] = nil
+                finishUpdateWork(
+                    workID, siteID: item.id,
+                    releaseSort: false)
+                browserSession.releaseChecking(
+                    item.id, token: workID)
+                attemptPriorityUpdates()
+                if !checkAllIDs.isEmpty {
+                    startQueuedChecks()
                 }
-                browserSession.releaseChecking(item.id)
+                flushDeferredSurfaceRebuildsIfSiteUpdateFinished()
             }
-            return
+            novelUpdateCheckTasks[workID] = task
+            center.setCancelHandler(workID) {
+                task.cancel()
+                NovelPrefetchCoordinator.shared
+                    .cancel(item.id)
+            }
+            return true
         }
-        browserSession.check(
+        let generation = browserSession.check(
             item,
             timing: store.effectiveTiming(
                 for: item, global: globalCheckTiming),
+            deadline: individual
+                ? Date().addingTimeInterval(
+                    TimeInterval(
+                        TimeoutSettingsStore
+                            .parameters(for: .screen)
+                            .overallSeconds))
+                : checkBatchDeadline,
             onLinkBroken: { id, broken in
                 if let broken {
                     store.applyLinkBrokenResults(
                         [id: broken])
                 }
-            }
-        ) { id, date, kind in
-            handleChecked(id, at: date, kind: kind)
+            },
+            onChecked: { id, date, kind in
+                handleChecked(
+                    id, at: date, kind: kind,
+                    countsTowardBatch: !individual)
+            },
+            onFinished: {
+                SiteCheckMarkStore.release(
+                    item.id, token: markToken)
+                siteCheckMarkTokens[workID] = nil
+                finishUpdateWork(
+                    workID, siteID: item.id,
+                    releaseSort: false)
+                attemptPriorityUpdates()
+                if !checkAllIDs.isEmpty {
+                    startQueuedChecks()
+                }
+                flushDeferredSurfaceRebuildsIfSiteUpdateFinished()
+            })
+        center.setCancelHandler(workID) {
+            browserSession.cancelCheck(
+                item.id, generation: generation)
+            NovelPrefetchCoordinator.shared
+                .cancel(item.id)
         }
+        return true
     }
 
-    private func handleChecked(_ id: UUID, at date: Date, kind: CheckFetchKind) {
+    private func handleChecked(
+        _ id: UUID, at date: Date, kind: CheckFetchKind,
+        countsTowardBatch: Bool = true
+    ) {
         store.markChecked(id, at: date)
-        if pendingIndividualCheckIDs.contains(id) || checkAllIDs.contains(id) {
+        if pendingIndividualCheckIDs.contains(id)
+            || (countsTowardBatch
+                && checkAllIDs.contains(id)) {
             successfulCheckIDs.insert(id)
         }
         if pendingIndividualCheckIDs.contains(id) {
             individualCheckKinds[id] = kind
         }
-        if checkAllIDs.contains(id) {
+        if countsTowardBatch && checkAllIDs.contains(id) {
             checkBatchSuccessIDs.insert(id)
             switch kind {
             case .fresh: checkBatchFreshIDs.insert(id)
             case .cache: checkBatchCacheIDs.insert(id)
             case .queued: checkBatchQueuedIDs.insert(id)
             case .skipped:
-                // Recorded where the skipped outcome
-                // is received, never through here.
                 break
             }
         }
     }
 
-    /// Finishes a settled batch (nothing queued,
-    /// no unit actually running). Each site's
-    /// prefetch already ran inside its own unit,
-    /// so settling is the batch's end. Returns
-    /// whether it finished with at least one
-    /// success, for the caller's haptic.
+    /// Finishes a settled batch: nothing queued
+    /// and no bulk unit running in the common
+    /// works. Unfinished marks with no bulk work
+    /// behind them are residue and clear here.
     @discardableResult
     private func finishCheckBatchIfSettled() -> Bool {
         guard !checkAllIDs.isEmpty,
-              checkBatchQueue.isEmpty,
-              browserSession.checkingIDs
-                .isDisjoint(with: checkAllIDs)
+              checkBatchQueue.isEmpty
+        else { return false }
+        let runningBulk = SiteUpdateActivityCenter
+            .shared.screenWorks.contains {
+                ($0.kind == .bulk
+                    || $0.kind == .automaticBulk)
+                    && $0.stage == .running
+            }
+        guard !runningBulk else { return false }
+        let stale = checkBatchUnfinishedIDs.filter {
+            bulkUpdateWorkIDs[$0] == nil
+        }
+        checkBatchUnfinishedIDs.subtract(stale)
+        for id in stale {
+            releaseSiteSortOrder(ownerID: id)
+        }
+        guard checkBatchUnfinishedIDs
+            .intersection(checkAllIDs).isEmpty
         else { return false }
         let finishedWithSuccess =
             !checkBatchSuccessIDs
@@ -19369,13 +19971,6 @@ struct ContentView: View {
         return finishedWithSuccess
     }
 
-    /// Stopping a queued target can settle the
-    /// batch without any checking removal for
-    /// `handleCheckingFinished` to react to.
-    /// Finish on the next runloop
-    /// turn so a checking removal already in
-    /// flight is handled first; the generation
-    /// guard keeps a later batch out of it.
     private func scheduleCheckBatchFinish(
         hapticOnFinish: Bool
     ) {
@@ -19394,39 +19989,29 @@ struct ContentView: View {
     }
 
     private func handleCheckingFinished(removed: Set<UUID>) {
-        for id in removed {
-            if let token = siteCheckMarkTokens[id] {
-                SiteCheckMarkStore.release(
-                    id, token: token)
-                siteCheckMarkTokens[id] = nil
-            }
-        }
         guard !removed.isEmpty else { return }
-        // End the display spinner for batch
-        // targets whose unit is over: the checking
-        // removal is the end of that site's check
-        // and prefetch together. The held sort
-        // place ends at exactly the same moment,
-        // row by row; the list's filtering and
-        // sorting themselves rebuild once when
-        // the whole update ends, so the row's
-        // numbers and spinner update in place
-        // here and its place is judged again then.
         for id in removed
-        where checkAllIDs.contains(id) {
+        where checkAllIDs.contains(id)
+            && bulkUpdateWorkIDs[id] == nil {
             checkBatchUnfinishedIDs.remove(id)
             releaseSiteSortOrder(ownerID: id)
         }
         var shouldHaptic = false
-        let finishedIndividualIDs = removed.filter { pendingIndividualCheckIDs.contains($0) && !checkAllIDs.contains($0) }
-        for id in removed where pendingIndividualCheckIDs.contains(id) {
-            if successfulCheckIDs.contains(id) { shouldHaptic = true }
-            pendingIndividualCheckIDs.remove(id)
-            successfulCheckIDs.remove(id)
+        // An individual unit whose work is gone
+        // settles its own result even while a
+        // batch ledger for the same site stands
+        // (its bulk unit already finished, or was
+        // counted 見送り beside this unit).
+        let finishedIndividualIDs = removed.filter {
+            pendingIndividualCheckIDs.contains($0)
+                && individualUpdateWorkIDs[$0] == nil
         }
         for id in finishedIndividualIDs {
-            // Check and prefetch are both over for
-            // this row: it takes its new place now.
+            if successfulCheckIDs.contains(id) {
+                shouldHaptic = true
+            }
+            pendingIndividualCheckIDs.remove(id)
+            successfulCheckIDs.remove(id)
             releaseSiteSortOrder(ownerID: id)
             if let progressID = individualProgressIDs[id] {
                 if stoppedCheckIDs.contains(id) {
@@ -19440,8 +20025,6 @@ struct ContentView: View {
             episodeProgressBox.individual[id] = nil
         }
         if !finishedIndividualIDs.isEmpty {
-            // Prefetch that opened a page but could not
-            // keep it as the saved body counts as failed.
             let bodyFailed = prefetchBodyFailureIDs
                 .intersection(finishedIndividualIDs)
             let fresh = finishedIndividualIDs.filter {
@@ -19468,6 +20051,7 @@ struct ContentView: View {
                 .compactMap { updateFailureMessages[$0] }
             for id in finishedIndividualIDs {
                 updateFailureMessages[id] = nil
+                individualCheckKinds[id] = nil
             }
             showCheckResult(
                 "更新 対象\(finishedIndividualIDs.count)・取得\(fresh)・キャッシュ\(cache)・失敗\(failed)"
@@ -19479,27 +20063,17 @@ struct ContentView: View {
                     : " " + failureMessages
                         .joined(separator: " ")))
             Task { await updateWebsiteDataSize() }
-            // The list rebuilds once at this
-            // update's end, held while another
-            // update is still running.
             invalidateListSnapshotIfUpdateFinished()
-            // Individual update (check + prefetch) ended:
-            // one re-sync, held while a batch or another
-            // individual update is still running, so
-            // several endings rebuild once at the last.
             cardDidChange(
                 origin: .deferrableDuringSiteUpdate)
         }
-        for id in removed { individualCheckKinds[id] = nil }
-        // A manual update of a site is the opportunity for
-        // its 手動 saved-page pending entries (and any
-        // other condition's, as explicit access). A check
-        // the user stopped does not count.
         let manualFinishedIDs = removed.filter {
             manualCheckSiteIDs.contains($0)
                 && !stoppedCheckIDs.contains($0)
+                && individualUpdateWorkIDs[$0] == nil
+                && bulkUpdateWorkIDs[$0] == nil
         }
-        manualCheckSiteIDs.subtract(removed)
+        manualCheckSiteIDs.subtract(manualFinishedIDs)
         if !manualFinishedIDs.isEmpty {
             let isOnline = browserSession.isOnline
             let isWiFi = browserSession.isWiFi
@@ -19512,6 +20086,14 @@ struct ContentView: View {
                 }
             }
         }
+        for id in removed
+        where !SiteUpdateActivityCenter.shared
+            .screenWorks.contains(where: {
+                $0.siteID == id
+            }) {
+            releaseSiteSortOrder(ownerID: id)
+        }
+        attemptPriorityUpdates()
         if !checkAllIDs.isEmpty {
             startQueuedChecks()
         }
@@ -19522,11 +20104,7 @@ struct ContentView: View {
         if shouldHaptic {
             UINotificationFeedbackGenerator().notificationOccurred(.success)
         }
-        // Every checking removal is a possible last
-        // ending, including one that carried no
-        // re-sync of its own: a held rebuild resolves
-        // once nothing is running, and stays held
-        // while anything still is.
+        reconcileUpdateLedgers()
         flushDeferredSurfaceRebuildsIfSiteUpdateFinished()
     }
 
@@ -20041,11 +20619,17 @@ struct ContentView: View {
     }
 
     private func prefetchOnWiFi() async {
-        guard wifiPrefetch, checkAllIDs.isEmpty else { return }
+        guard wifiPrefetch, checkAllIDs.isEmpty,
+              !SiteUpdateActivityCenter.shared
+                  .hasPriorityQueuedWork
+        else { return }
         // Let the path monitor settle, then read its current paths
         // instead of trusting a judgement cached before foregrounding.
         try? await Task.sleep(for: .seconds(1))
-        guard wifiPrefetch, checkAllIDs.isEmpty else { return }
+        guard wifiPrefetch, checkAllIDs.isEmpty,
+              !SiteUpdateActivityCenter.shared
+                  .hasPriorityQueuedWork
+        else { return }
         browserSession.refreshWiFiJudgement()
         let eligible = store.items.filter { item in
             guard item.isArchived != true, !item.isUpdateExcludedSite
@@ -20087,9 +20671,13 @@ struct ContentView: View {
             return
         }
         let now = Date()
+        let center = SiteUpdateActivityCenter.shared
         let targets = eligible.filter { item in
-            guard !browserSession.checkingIDs.contains(item.id) else { return false }
-            return true
+            !browserSession.checkingIDs.contains(item.id)
+                && center.movingWork(for: item.id) == nil
+                && center.priorityQueuedWork(
+                    for: item.id) == nil
+                && center.queuedWork(for: item.id) == nil
         }
         guard !targets.isEmpty else { return }
         for item in targets { lastPrefetchAttempts[item.id] = now }
@@ -21110,6 +21698,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.141", ["『サイトを全更新する（裏）』を再開し、制限時間の中で進められる分だけ確認と先取りを行うようにしました。", "設定のデータ画面で、お掃除確認の計算中もスクロールできるようにしました。", "更新中のサイトを一覧で確認して止められるようにし、コンテンツ取得失敗の画面に取得した話数を表示するようにしました。"]),
         ("7.140", ["続き位置のURLが未確定の小説を辿る取得も、先取り件数の中で数えるようにしました。", "コンテンツ取得失敗の画面で更新中のとき、ぐるぐると『現在、コンテンツを更新しています。』を表示するようにしました。", "一括タグ付けで、選んだタグが付いているサイトを非表示にできるようにしました。"]),
         ("7.139", ["更新を途中で止めた場合でも、保存できたページがあれば行の最終確認日時に反映するようにしました。"]),
         ("7.138", ["一覧表示の計算をさらに軽くし、スクロールの診断記録を詳しくしました。"]),
@@ -26544,9 +27133,20 @@ final class BrowserSession: ObservableObject {
     @Published private(set) var openedIDs: [UUID] = [] { didSet { saveOpened() } }
     @Published var currentID: UUID? { didSet { saveOpened() } }
     @Published private(set) var checkingIDs: Set<UUID> = []
-    /// Extra work (the unified novel check, prefetch) that keeps the
-    /// checking spinner going until it finishes.
-    private var checkRetainCounts: [UUID: Int] = [:]
+    /// Extra work (the unified novel check,
+    /// prefetch, display entrance) that keeps
+    /// the checking spinner going until it
+    /// finishes, held by work ID so an old unit
+    /// ending cannot release a newer unit.
+    private var checkRetainTokens:
+        [UUID: Set<UUID>] = [:]
+    private var displayUpdateTasks:
+        [UUID: Task<Void, Never>] = [:]
+    /// Ordinary-site check endings by site and
+    /// generation, called exactly once when that
+    /// check finishes, times out or is stopped.
+    private var ordinaryCheckFinishHandlers:
+        [UUID: [Int: () -> Void]] = [:]
     private var pages: [UUID: WebPage] = [:]
     /// Pages opened from 「リンクで追加」 before
     /// registration. They are not opened sites:
@@ -26797,53 +27397,92 @@ final class BrowserSession: ObservableObject {
     func requestDisplayUpdateCheck(
         _ item: LinkItem, timing: CheckTiming
     ) {
-        // Only an opened (registered) site is
-        // checked: a page opened from
-        // 「リンクで追加」 before registration
-        // never enters `openedIDs`, so no entrance
-        // can start its update check early.
         guard openedIDs.contains(item.id),
               NovelStore.shared.isNovel(item),
               pages[item.id]?.isDisplayCovered != true
         else { return }
+        let center = SiteUpdateActivityCenter.shared
+        // One unit per site across every entrance,
+        // and no display fetch overtakes the
+        // priority wait. The page being read is
+        // untouched either way.
+        if center.movingWork(for: item.id) != nil
+            || center.priorityQueuedWork(for: item.id) != nil
+            || center.queuedWork(for: item.id) != nil
+            || center.hasPriorityQueuedWork {
+            PageDiagnostic.record(
+                "更新開始 表示入口は見送り 理由=更新中または優先更新待ち")
+            return
+        }
         refreshWiFiJudgement()
         let isWiFi = self.isWiFi
         let isOnline = self.isOnline
         let onChecked = checkedHandlers[item.id]
-        Task { @MainActor [weak self] in
-            guard let markToken =
-                SiteCheckMarkStore.claimToken(item.id)
-            else { return }
+        let workID = center.begin(
+            siteID: item.id, kind: .display,
+            stage: .preparing,
+            hostKey: item.updateHostKey,
+            visibleInList: false)
+        let task = Task { @MainActor [weak self] in
+            guard let self else {
+                center.finish(workID)
+                return
+            }
+            guard let markToken = SiteCheckMarkStore
+                .claimTokenRecoveringOrphan(
+                    item.id,
+                    hasRegisteredWork: center
+                        .hasOtherMovingWork(
+                            for: item.id,
+                            excluding: workID))
+            else {
+                PageDiagnostic.record(
+                    "更新開始 表示入口は見送り 理由=同じサイト更新中")
+                center.finish(workID)
+                displayUpdateTasks[workID] = nil
+                return
+            }
             defer {
                 SiteCheckMarkStore.release(
                     item.id, token: markToken)
             }
+            NovelPrefetchCoordinator.shared
+                .clearCancellation(item.id)
             let outcome = await NovelStore.shared
                 .checkForUpdate(
                     item, entrance: .display(
                         timing: timing, isWiFi: isWiFi,
                         isOnline: isOnline),
-                    // No budget on a display
-                    // entrance: opening the novel
-                    // walks to the reading episode
-                    // as before.
                     budget: nil,
+                    onFetchStarted: { [weak self] in
+                        // Fetching actually began:
+                        // the row shows its spinner
+                        // and can stop this unit. A
+                        // no-fetch round never
+                        // reaches here and never
+                        // flashes.
+                        center.transition(
+                            workID, stage: .running,
+                            visibleInList: true)
+                        self?.retainChecking(
+                            item.id, token: workID)
+                    },
                     onSiteAccessFinished: {
                         SiteCheckMarkStore.release(
                             item.id, token: markToken)
                     })
-            guard self != nil else { return }
+            // The moving work ends here, before any
+            // extraction-result wait: extraction-only
+            // waiting keeps no spinner and stopping
+            // never stops extraction.
+            center.finish(workID)
+            releaseChecking(item.id, token: workID)
             switch outcome.kind {
             case .fresh:
                 onChecked?(item.id, Date(), .fresh)
             case .cache:
                 onChecked?(item.id, Date(), .cache)
             case .queued:
-                // Site access is over; the final
-                // result is observed without
-                // holding the site mark. The queue
-                // completion stamps the
-                // last-checked date itself.
                 guard let jobID = outcome.queuedJobID
                 else { break }
                 let result = await NovelExtractionQueue
@@ -26860,88 +27499,131 @@ final class BrowserSession: ObservableObject {
             case .failed, .skipped:
                 break
             }
+            displayUpdateTasks[workID] = nil
+        }
+        displayUpdateTasks[workID] = task
+        center.setCancelHandler(workID) {
+            task.cancel()
+            NovelPrefetchCoordinator.shared
+                .cancel(item.id)
         }
     }
 
-    func retainChecking(_ id: UUID) {
-        checkRetainCounts[id, default: 0] += 1
+    func retainChecking(_ id: UUID, token: UUID) {
+        checkRetainTokens[id, default: []].insert(token)
         checkingIDs.insert(id)
     }
 
-    func releaseChecking(_ id: UUID) {
-        let remaining = (checkRetainCounts[id] ?? 0) - 1
-        if remaining > 0 {
-            checkRetainCounts[id] = remaining
-        } else {
-            checkRetainCounts[id] = nil
-            checkingIDs.remove(id)
+    func releaseChecking(_ id: UUID, token: UUID) {
+        checkRetainTokens[id]?.remove(token)
+        if checkRetainTokens[id]?.isEmpty == true {
+            checkRetainTokens[id] = nil
+            if ordinaryCheckFinishHandlers[id]?
+                .isEmpty != false {
+                checkingIDs.remove(id)
+            }
         }
     }
 
-    private func finishChecking(_ id: UUID) {
+    private func finishChecking(
+        _ id: UUID, generation: Int? = nil
+    ) {
+        if let generation,
+           checkGenerations[id] != generation {
+            return
+        }
+        // A page load ending beside a checking-
+        // page update is not that update's end.
+        if generation == nil,
+           ordinaryCheckFinishHandlers[id]?.isEmpty == false,
+           !openPageCheckIDs.contains(id) {
+            return
+        }
         pages[id]?.checkLinkBrokenHandler = nil
         checkingPages[id]?.checkLinkBrokenHandler = nil
         openPageCheckIDs.remove(id)
-        if (checkRetainCounts[id] ?? 0) <= 0 {
+        if checkRetainTokens[id]?.isEmpty != false {
             checkingIDs.remove(id)
+        }
+        if let generation,
+           let handler = ordinaryCheckFinishHandlers[id]?
+               .removeValue(forKey: generation) {
+            if ordinaryCheckFinishHandlers[id]?
+                .isEmpty == true {
+                ordinaryCheckFinishHandlers[id] = nil
+            }
+            handler()
+        } else if generation == nil,
+                  let handlers =
+                    ordinaryCheckFinishHandlers
+                        .removeValue(forKey: id) {
+            for handler in handlers.values {
+                handler()
+            }
         }
     }
 
-    /// Stops a check / prefetch spinner for one site.
-    func cancelCheck(_ id: UUID) {
-        pages[id]?.checkLinkBrokenHandler = nil
-        checkingPages[id]?.checkLinkBrokenHandler = nil
-        checkGenerations[id] = (checkGenerations[id] ?? 0) + 1
+    /// Stops one ordinary-site check by its
+    /// generation. A newer check for the same
+    /// site is never stopped by an old unit.
+    func cancelCheck(_ id: UUID, generation: Int) {
+        guard checkGenerations[id] == generation
+        else { return }
+        checkGenerations[id] = generation + 1
         checkingPages[id]?.webView.stopLoading()
         checkingPages[id] = nil
-        // Only a check that reloads the open page itself
-        // stops that page. A novel check runs on its
-        // checking-only page, so the page being read
-        // (and a manual load on it) is left alone.
         if openPageCheckIDs.remove(id) != nil {
             pages[id]?.cancelDisplayLoad()
         }
-        checkRetainCounts[id] = nil
-        checkingIDs.remove(id)
+        pages[id]?.checkLinkBrokenHandler = nil
+        if checkRetainTokens[id]?.isEmpty != false {
+            checkingIDs.remove(id)
+        }
+        if let handler = ordinaryCheckFinishHandlers[id]?
+            .removeValue(forKey: generation) {
+            if ordinaryCheckFinishHandlers[id]?
+                .isEmpty == true {
+                ordinaryCheckFinishHandlers[id] = nil
+            }
+            handler()
+        }
     }
 
-    /// Update check for an ordinary site. Novels
-    /// never come through here: their one unified
-    /// check (`NovelStore.checkForUpdate`) fetches
-    /// the prefetch-basis page off-screen and
-    /// answers changed-or-not and the next episode
-    /// together, so the page being read is never
-    /// reloaded by an update. An ordinary site the
-    /// user has open is reloaded in place without
-    /// saving over its held copy; a site that is
-    /// not open is loaded on a checking-only page
-    /// and saved, login-screen defence included.
-    /// `onLinkBroken` hears what the response says
-    /// about the broken-link mark when the check
-    /// fails (nil: the mark stays); a successful
-    /// check clears the mark through `onChecked`.
+    /// Update check for an ordinary site, as
+    /// before, now reporting its ending exactly
+    /// once (finish, timeout or stop) so the
+    /// common work ends with the loading itself.
+    @discardableResult
     func check(
         _ item: LinkItem, timing: CheckTiming,
+        deadline: Date? = nil,
         onLinkBroken: @escaping (UUID, Bool?) -> Void
             = { _, _ in },
-        onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void
-    ) {
+        onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void,
+        onFinished: @escaping () -> Void = {}
+    ) -> Int {
         refreshWiFiJudgement()
         checkingIDs.insert(item.id)
         let generation = (checkGenerations[item.id] ?? 0) + 1
         checkGenerations[item.id] = generation
+        ordinaryCheckFinishHandlers[item.id, default: [:]][generation] =
+            onFinished
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(
                 TimeoutSettingsStore.parameters(for: .screen)
                     .updateCheckSeconds))
-            guard let self, self.checkGenerations[item.id] == generation else { return }
-            self.finishChecking(item.id)
+            guard let self,
+                  self.checkGenerations[item.id] == generation
+            else { return }
+            self.checkingPages[item.id]?.webView.stopLoading()
             self.checkingPages[item.id] = nil
+            if self.openPageCheckIDs.contains(item.id) {
+                self.pages[item.id]?.cancelDisplayLoad()
+            }
+            self.finishChecking(
+                item.id, generation: generation)
         }
         if let page = pages[item.id] {
-            // Reloading a page the user has open for an update check
-            // is not a page they opened, so it must not overwrite
-            // the saved copy.
             openPageCheckIDs.insert(item.id)
             page.checkLinkBrokenHandler = {
                 [weak self] id, broken in
@@ -26949,20 +27631,18 @@ final class BrowserSession: ObservableObject {
                     == generation else { return }
                 onLinkBroken(id, broken)
             }
+            page.updateDeadline = deadline
             page.loadFromNetwork(saveArchive: false)
-            return
+            return generation
         }
-        // Checking pages load only once, directly from the network:
-        // the initial load is deferred so there is no first load to
-        // cancel (its cancellation used to end the second load).
         let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, initialURL: item.url, allowArchive: true, deferInitialLoad: true, onChecked: { [weak self] id, date, kind in
             onChecked(id, date, kind)
             guard self?.checkGenerations[id] == generation else { return }
-            self?.finishChecking(id)
+            self?.finishChecking(id, generation: generation)
             self?.checkingPages[id] = nil
         }, onCheckEnded: { [weak self] id in
             guard self?.checkGenerations[id] == generation else { return }
-            self?.finishChecking(id)
+            self?.finishChecking(id, generation: generation)
             self?.checkingPages[id] = nil
         })
         page.checkLinkBrokenHandler = {
@@ -26971,9 +27651,11 @@ final class BrowserSession: ObservableObject {
                 == generation else { return }
             onLinkBroken(id, broken)
         }
+        page.updateDeadline = deadline
         checkingPages[item.id] = page
         page.loadFromNetwork(
             saveArchive: true, targetURL: item.url)
+        return generation
     }
 
     func close(_ id: UUID) {
@@ -27250,6 +27932,11 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// Nil judgement (a login response, or no
     /// response) leaves the mark as it was.
     var checkLinkBrokenHandler: ((UUID, Bool?) -> Void)?
+    /// The whole update's deadline for the
+    /// check running on this page, set by
+    /// `BrowserSession.check`: the conditional
+    /// request's cookie waits end there.
+    var updateDeadline: Date?
     private var pendingNetworkCheck: Bool
     private var loadedFromArchive = false
     /// Stays on while a saved page is shown offline, including after
@@ -27431,7 +28118,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     private var communicationStartedAt: Date?
     private var displayTimeoutTask:
         Task<Void, Never>?
-    private var manualPauseActive = false
+    private var manualPauseToken: UUID?
     private var itemTitle: String
     /// How the page on screen was reached. Only a page
     /// the user opened themselves is re-saved when
@@ -27724,9 +28411,9 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             return
         }
         isLoading = true
-        if !manualPauseActive {
-            manualPauseActive = true
-            NovelPrefetchCoordinator.shared.beginManualOpen()
+        if manualPauseToken == nil {
+            manualPauseToken = NovelPrefetchCoordinator
+                .shared.beginManualOpen(siteID: itemID)
         }
         let replacementEpoch = beginPendingReplacement()
         let settings = NovelStore.shared
@@ -27938,9 +28625,10 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         }
         manualGateToken = nil
         manualGateHost = nil
-        if manualPauseActive {
-            manualPauseActive = false
-            NovelPrefetchCoordinator.shared.endManualOpen()
+        if let manualPauseToken {
+            self.manualPauseToken = nil
+            NovelPrefetchCoordinator.shared
+                .endManualOpen(token: manualPauseToken)
         }
     }
 
@@ -29233,14 +29921,27 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             }
             if shouldCheck {
                 if outcome == .kept {
-                    let kind: CheckFetchKind
+                    let kind: CheckFetchKind?
                     if let targetURL {
-                        kind = await CheckValidatorStore.check(itemID: itemID, url: targetURL)
+                        kind = await CheckValidatorStore.check(itemID: itemID, url: targetURL, deadline: self.updateDeadline)
                     } else {
                         kind = .fresh
                     }
-                    onChecked(itemID, Date(), kind)
+                    self.updateDeadline = nil
+                    if let kind {
+                        onChecked(itemID, Date(), kind)
+                    } else {
+                        // The cookie fetch waited to
+                        // the whole update's deadline:
+                        // this check failed and the
+                        // last-checked date does not
+                        // move.
+                        checkLinkBrokenHandler?(
+                            itemID, nil)
+                        onCheckEnded(itemID)
+                    }
                 } else {
+                    self.updateDeadline = nil
                     // The broken-link mark follows the
                     // update's own response: a "no
                     // such page" answer sets it, a
@@ -30414,6 +31115,7 @@ struct SequenceTaskView: View {
 /// shown site would not appear over it).
 enum SiteUpdateRequestOutcome: Equatable {
     case started
+    case queued
     case alreadyUpdating
     case needsAccessConfirmation
 }
@@ -30838,6 +31540,7 @@ struct BrowserView: View {
                 .overlay(alignment: .bottom) {
                     BrowserBottomMessageView(
                         page: page,
+                        itemID: currentItem.id,
                         bottomMessage: bottomMessage,
                         updateResultText:
                             isNovel
@@ -31219,6 +31922,9 @@ struct RegisteringPage: Identifiable {
 /// changes still come through `BrowserView`.
 private struct BrowserBottomMessageView: View {
     @ObservedObject var page: WebPage
+    @ObservedObject private var activity =
+        SiteUpdateActivityCenter.shared
+    let itemID: UUID
     let bottomMessage: String?
     let updateResultText: String?
 
@@ -31230,6 +31936,13 @@ private struct BrowserBottomMessageView: View {
         } else if let bottomMessage {
             BottomOneLineMessage(
                 text: bottomMessage)
+        } else if activity.visibleUpdatingWork(
+            for: itemID) != nil {
+            // The accepted priority wait and a
+            // running unit both read 更新中です for
+            // as long as they stand, not only for
+            // the result line's five seconds.
+            BottomOneLineMessage(text: "更新中です")
         } else if let updateResultText {
             BottomOneLineMessage(
                 text: updateResultText)
@@ -32160,42 +32873,51 @@ struct FailureUpdatingOverlay: View {
     @ObservedObject var page: WebPage
     @ObservedObject var session: BrowserSession
     @ObservedObject private var activity =
-        NovelStore.shared.updateActivity
+        SiteUpdateActivityCenter.shared
+    @ObservedObject private var episodeProgress =
+        SiteUpdateEpisodeProgressCenter.shared
     @ObservedObject private var settingsObservation =
         NovelStore.shared.settingsObservation
     let item: LinkItem
 
     var body: some View {
-        // Same-URL registrations share the saved
-        // pages and the decided position, so an
-        // update of any of them is this site
-        // updating, as the resolution that moves
-        // this screen already treats them.
+        // This exact registration only: a same-URL
+        // sibling updating does not make this
+        // screen updating, matching the list row
+        // and the stopping scope.
         let updating = page.showingFailureContent
-            && !NovelStore.shared
-                .sameURLRegistrations(for: item)
-                .map(\.id)
-                .filter {
-                    activity.siteIDs.contains($0)
-                        || session.checkingIDs
-                            .contains($0)
-                }
-                .isEmpty
+            && activity.visibleUpdatingWork(
+                for: item.id) != nil
         if updating, !page.isDisplayCovered {
             let hex = settingsObservation.settings
                 .backgroundHex
-            HStack(spacing: 8) {
-                if let hex {
-                    ProgressView()
-                        .tint(Color(hex: hex.foreground))
-                } else {
-                    ProgressView()
+            let completedEpisode = episodeProgress
+                .completedEpisodeBySite[item.id]
+            VStack(spacing: 4) {
+                HStack(spacing: 8) {
+                    if let hex {
+                        ProgressView()
+                            .tint(Color(hex: hex.foreground))
+                    } else {
+                        ProgressView()
+                    }
+                    Text("現在、コンテンツを更新しています。")
+                        .font(.subheadline.weight(.semibold))
+                        .fixedSize(
+                            horizontal: false,
+                            vertical: true)
                 }
-                Text("現在、コンテンツを更新しています。")
-                    .font(.subheadline.weight(.semibold))
-                    .fixedSize(
-                        horizontal: false,
-                        vertical: true)
+                if let completedEpisode {
+                    // One line whose episode number
+                    // is replaced as each acquisition
+                    // completes in this update, in
+                    // order; lines never accumulate.
+                    Text("\(completedEpisode)話を取得しました")
+                        .font(.subheadline.weight(.semibold))
+                        .fixedSize(
+                            horizontal: false,
+                            vertical: true)
+                }
             }
             .foregroundStyle(
                 hex.map { Color(hex: $0.foreground) }
@@ -32217,7 +32939,9 @@ struct FailureUpdatingOverlay: View {
                 maxWidth: .infinity,
                 maxHeight: .infinity)
             .accessibilityLabel(
-                "現在、コンテンツを更新しています。")
+                completedEpisode.map {
+                    "現在、コンテンツを更新しています。\($0)話を取得しました"
+                } ?? "現在、コンテンツを更新しています。")
         }
     }
 }

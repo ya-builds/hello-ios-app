@@ -45,7 +45,7 @@ struct UpdateParameters: Codable, Equatable {
     static let batchDefaults = UpdateParameters(
         updateCheckSeconds: 12,
         prefetchSeconds: 20, parallelCount: 4,
-        overallSeconds: 24, domainLeaseSeconds: 30,
+        overallSeconds: 20, domainLeaseSeconds: 30,
         weatherSeconds: 15)
 
     var normalized: UpdateParameters {
@@ -216,10 +216,97 @@ enum TimeoutSettingsStore {
 
     static func reset() {
         save(TimeoutSettings())
+        // The per-domain page processing times are
+        // derived measurements, not settings: they
+        // are not in the backup, and resetting the
+        // timeout settings clears them with it.
+        PageProcessingTimeStore.reset()
     }
 
     static func parameters(for mode: UpdateMode) -> UpdateParameters {
         load().parameters(for: mode)
+    }
+}
+
+/// The previous page processing time per domain,
+/// shared by the screen and the batch: one value
+/// per host, updated only by a page that finished
+/// normally before the whole update's deadline.
+/// A page cut off by the deadline never updates
+/// it, so one hung wait cannot make its domain
+/// unstartable forever. The next page starts only
+/// when the time left to the deadline covers the
+/// previous measured time; a domain with no
+/// measurement starts its first page. Derived
+/// measurements only: never in the backup, and
+/// cleared when the timeout settings reset.
+enum PageProcessingTimeStore {
+    private static let key =
+        "pocketLink.pageProcessingTimes.v1"
+    private static let lock = NSLock()
+
+    private static func normalizedHost(
+        _ host: String?
+    ) -> String? {
+        guard let host, !host.isEmpty else { return nil }
+        return host.lowercased()
+    }
+
+    static func previousSeconds(
+        host: String?
+    ) -> TimeInterval? {
+        guard let host = normalizedHost(host)
+        else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        let values = StoredJSON.load(
+            [String: Double].self, key: key,
+            defaults: .standard) ?? [:]
+        guard let seconds = values[host],
+              seconds > 0, seconds.isFinite
+        else { return nil }
+        return seconds
+    }
+
+    /// Whether the next page of this domain may
+    /// start: the time left to the whole update's
+    /// deadline covers the previous measured page
+    /// time. No measurement (or no deadline, an
+    /// entrance the overall limit does not govern)
+    /// starts, as before.
+    static func canStart(
+        host: String?, deadline: Date?,
+        now: Date = Date()
+    ) -> Bool {
+        guard let deadline else { return true }
+        let remaining = deadline.timeIntervalSince(now)
+        guard remaining > 0 else { return false }
+        guard let previous = previousSeconds(host: host)
+        else { return true }
+        return remaining >= previous
+    }
+
+    static func record(
+        host: String?, seconds: TimeInterval,
+        deadline: Date?
+    ) {
+        guard let host = normalizedHost(host),
+              seconds > 0, seconds.isFinite,
+              deadline.map({ Date() < $0 }) ?? true
+        else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        var values = StoredJSON.load(
+            [String: Double].self, key: key,
+            defaults: .standard) ?? [:]
+        values[host] = seconds
+        StoredJSON.save(values, key: key, defaults: .standard)
+    }
+
+    static func reset() {
+        lock.lock()
+        defer { lock.unlock() }
+        UserDefaults.standard.removeObject(forKey: key)
     }
 }
 
@@ -236,6 +323,10 @@ struct TimeoutSettingsView: View {
         var label: String
         var keyPath: WritableKeyPath<UpdateParameters, Int>
         var choices: [Int]
+        /// Batch-only choices when they differ
+        /// from the screen's (the batch overall
+        /// limit is at most 20 seconds).
+        var batchChoices: [Int]? = nil
         var unit: String
     }
 
@@ -253,7 +344,9 @@ struct TimeoutSettingsView: View {
                 choices: [1, 2, 3, 4, 6, 8, 12, 20], unit: ""),
             Row(id: "overall", label: "更新全体の制限",
                 keyPath: \.overallSeconds,
-                choices: secondChoices, unit: "秒"),
+                choices: secondChoices,
+                batchChoices: secondChoices.filter { $0 <= 20 },
+                unit: "秒"),
             Row(id: "lease", label: "ドメイン枠の期限",
                 keyPath: \.domainLeaseSeconds,
                 choices: secondChoices, unit: "秒"),
@@ -288,13 +381,26 @@ struct TimeoutSettingsView: View {
                         }
                     }
                 } footer: {
-                    SettingsExplanationView("制限時間：画面とバッチで値だけ変えられます。更新は同じ処理で、画面とバッチでこの値だけが変わります。制限時間を過ぎた取得は失敗として捨て、次回の更新で再試行します。ドメイン枠の期限を過ぎた取得結果も保存しません。")
+                    SettingsExplanationView("制限時間：画面とバッチで値だけ変えられます。更新は同じ処理で、画面とバッチでこの値だけが変わります。制限時間を過ぎた取得は失敗として捨て、次回の更新で再試行します。ドメイン枠の期限を過ぎた取得結果も保存しません。バッチの更新全体の制限は20秒以下だけ選べます。")
                 }
                 Section {
                     Button("初期値に戻す", role: .destructive) {
                         settings = TimeoutSettings()
                         TimeoutSettingsStore.save(settings)
+                        PageProcessingTimeStore.reset()
                     }
+                }
+            }
+            .onAppear {
+                // A stored batch overall limit over
+                // 20 seconds (the old initial value,
+                // a restored backup) is set back to
+                // 20 when this screen is shown, and
+                // saved; until then the stored value
+                // stands, as decided.
+                if settings.batch.overallSeconds > 20 {
+                    settings.batch.overallSeconds = 20
+                    TimeoutSettingsStore.save(settings)
                 }
             }
             .navigationTitle("タイムアウト")
@@ -323,8 +429,12 @@ struct TimeoutSettingsView: View {
                 TimeoutSettingsStore.save(settings)
             })
         // Keep the current value selectable even when it is not
-        // one of the standard choices (restored backup).
-        var choices = row.choices
+        // one of the standard choices (restored backup). The
+        // batch overall limit is clamped to 20 on display
+        // below, so no larger value is offered there.
+        var choices = mode == .batch
+            ? (row.batchChoices ?? row.choices)
+            : row.choices
         if !choices.contains(binding.wrappedValue) {
             choices.append(binding.wrappedValue)
             choices.sort()

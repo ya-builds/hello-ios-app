@@ -6702,21 +6702,40 @@ import WebKit
 /// instead of a hand-built Cookie header leaking to a redirect
 /// target. Cookies the server sets or deletes during the
 /// request are written back to the browser's store.
+/// A cookie wait that reached the whole update's
+/// deadline. The fetch side means no request was
+/// made at all (that site's check fails, and its
+/// last-checked date does not move); the
+/// write-back side never throws this — the
+/// response is already in hand and is used, with
+/// only the write-back skipped.
+enum BrowserCookieSessionError: Error {
+    case cookieFetchTimedOut
+}
+
 @MainActor
 enum BrowserCookieSession {
-    static func data(for request: URLRequest) async throws
-        -> (Data, URLResponse) {
+    /// `deadline` is the whole update's deadline
+    /// (更新全体の制限): the cookie fetch and the
+    /// write-back waits end at that moment, never
+    /// a fresh overall-length wait from whenever
+    /// they happened to start.
+    static func data(
+        for request: URLRequest, deadline: Date? = nil
+    ) async throws -> (Data, URLResponse) {
         // Counted once here, so site checks, novel checks,
         // prefetch validation and the background check all
         // light the indicator through this one entrance.
         try await NetworkActivityCenter.shared.withActivity {
-            try await performData(for: request)
+            try await performData(
+                for: request, deadline: deadline)
         }
     }
 
     private static func performData(
-        for request: URLRequest
+        for request: URLRequest, deadline: Date?
     ) async throws -> (Data, URLResponse) {
+        let startedAt = Date()
         guard let url = request.url,
               ShareSiteStore.isSupportedScheme(url) else {
             return try await URLSession.shared.data(for: request)
@@ -6725,12 +6744,20 @@ enum BrowserCookieSession {
         let diagnostic = BackgroundDiagnosticRun.current
         let cookieStore = WKWebsiteDataStore.default().httpCookieStore
         diagnostic?.stageStart("Cookie取得")
-        let browserCookies: [HTTPCookie] =
-            await withCheckedContinuation { continuation in
-                cookieStore.getAllCookies {
-                    continuation.resume(returning: $0)
-                }
-            }
+        let browserCookies: [HTTPCookie]
+        do {
+            browserCookies = try await allCookies(
+                from: cookieStore, deadline: deadline)
+        } catch {
+            diagnostic?.fail(
+                stage: "Cookie取得",
+                reason: "Cookie取得で更新全体の期限まで待った")
+            PageDiagnostic.record(
+                "Cookie取得 結果=期限切れ"
+                    + " 理由=Cookie取得で更新全体の期限まで待った")
+            throw BrowserCookieSessionError
+                .cookieFetchTimedOut
+        }
         diagnostic?.stageEnd(
             "Cookie取得",
             counts: "件数=\(browserCookies.count)")
@@ -6760,11 +6787,30 @@ enum BrowserCookieSession {
             diagnostic?.stageEnd("通信")
             session.finishTasksAndInvalidate()
             diagnostic?.stageStart("Cookie書き戻し")
-            await applyResponseCookies(
+            let writtenBack = await applyResponseCookies(
                 capture.cookies
                     + cookies(from: result.1),
-                to: cookieStore)
-            diagnostic?.stageEnd("Cookie書き戻し")
+                to: cookieStore, deadline: deadline)
+            if writtenBack {
+                diagnostic?.stageEnd("Cookie書き戻し")
+                // A page that finished normally
+                // before the deadline is this
+                // domain's previous measured time.
+                // A write-back cut off by the
+                // deadline records nothing.
+                PageProcessingTimeStore.record(
+                    host: url.host,
+                    seconds: Date()
+                        .timeIntervalSince(startedAt),
+                    deadline: deadline)
+            } else {
+                diagnostic?.skip(
+                    stage: "Cookie書き戻し",
+                    reason: "Cookie書き戻しで更新全体の期限まで待った")
+                PageDiagnostic.record(
+                    "Cookie書き戻し 結果=見送り"
+                        + " 理由=Cookie書き戻しで更新全体の期限まで待った")
+            }
             return result
         } catch {
             diagnostic?.fail(
@@ -6773,9 +6819,16 @@ enum BrowserCookieSession {
                     .reasonCode(for: error))
             session.finishTasksAndInvalidate()
             diagnostic?.stageStart("Cookie書き戻し")
-            await applyResponseCookies(
-                capture.cookies, to: cookieStore)
-            diagnostic?.stageEnd("Cookie書き戻し")
+            let writtenBack = await applyResponseCookies(
+                capture.cookies, to: cookieStore,
+                deadline: deadline)
+            if writtenBack {
+                diagnostic?.stageEnd("Cookie書き戻し")
+            } else {
+                diagnostic?.skip(
+                    stage: "Cookie書き戻し",
+                    reason: "Cookie書き戻しで更新全体の期限まで待った")
+            }
             throw error
         }
     }
@@ -6788,17 +6841,34 @@ enum BrowserCookieSession {
             from: http, fallbackURL: url)
     }
 
+    /// All browser cookies, waiting no later than
+    /// the whole update's deadline. The store's
+    /// callback may still arrive afterwards; it
+    /// resumes nothing then.
+    private static func allCookies(
+        from store: WKHTTPCookieStore, deadline: Date?
+    ) async throws -> [HTTPCookie] {
+        try await waitUntilDeadline(deadline) { resume in
+            store.getAllCookies { resume($0) }
+        }
+    }
+
+    /// Writes response cookies back, waiting no
+    /// later than the deadline. False when the
+    /// deadline cut the write-back short: the
+    /// caller keeps its response either way.
     private static func applyResponseCookies(
         _ cookies: [HTTPCookie],
-        to store: WKHTTPCookieStore
-    ) async {
-        guard !cookies.isEmpty else { return }
-        let current: [HTTPCookie] =
-            await withCheckedContinuation { continuation in
-                store.getAllCookies {
-                    continuation.resume(returning: $0)
-                }
-            }
+        to store: WKHTTPCookieStore, deadline: Date?
+    ) async -> Bool {
+        guard !cookies.isEmpty else { return true }
+        let current: [HTTPCookie]
+        do {
+            current = try await allCookies(
+                from: store, deadline: deadline)
+        } catch {
+            return false
+        }
         for cookie in cookies {
             if let expires = cookie.expiresDate,
                expires <= Date() {
@@ -6809,19 +6879,89 @@ enum BrowserCookieSession {
                     && normalizedDomain(existing.domain)
                         == normalizedDomain(cookie.domain)
                     && existing.path == cookie.path {
-                    await withCheckedContinuation { continuation in
-                        store.delete(existing) {
-                            continuation.resume()
+                    do {
+                        try await waitUntilDeadline(
+                            deadline
+                        ) { (resume: @escaping (Void) -> Void) in
+                            store.delete(existing) {
+                                resume(())
+                            }
                         }
+                    } catch {
+                        return false
                     }
                 }
             } else {
-                await withCheckedContinuation { continuation in
-                    store.setCookie(cookie) {
-                        continuation.resume()
+                do {
+                    try await waitUntilDeadline(
+                        deadline
+                    ) { (resume: @escaping (Void) -> Void) in
+                        store.setCookie(cookie) {
+                            resume(())
+                        }
                     }
+                } catch {
+                    return false
                 }
             }
+        }
+        return true
+    }
+
+    /// One callback wait bounded by the whole
+    /// update's deadline: whichever of the
+    /// callback and the deadline arrives first
+    /// resumes, exactly once. No deadline waits
+    /// for the callback as before.
+    private static func waitUntilDeadline<T>(
+        _ deadline: Date?,
+        _ start: (@escaping (T) -> Void) -> Void
+    ) async throws -> T {
+        guard let deadline else {
+            return await withCheckedContinuation {
+                continuation in
+                start { continuation.resume(returning: $0) }
+            }
+        }
+        let remaining = deadline.timeIntervalSinceNow
+        guard remaining > 0 else {
+            throw BrowserCookieSessionError
+                .cookieFetchTimedOut
+        }
+        let once = ResumeOnce<T>()
+        return try await withCheckedThrowingContinuation {
+            continuation in
+            once.continuation = continuation
+            start { once.resume(returning: $0) }
+            Task { @MainActor in
+                try? await Task.sleep(
+                    for: .seconds(remaining))
+                once.resume(
+                    throwing: BrowserCookieSessionError
+                        .cookieFetchTimedOut)
+            }
+        }
+    }
+
+    private final class ResumeOnce<T> {
+        private let lock = NSLock()
+        var continuation:
+            CheckedContinuation<T, Error>?
+
+        func resume(returning value: T) {
+            lock.lock()
+            let continuation = self.continuation
+            self.continuation = nil
+            lock.unlock()
+            continuation?.resume(returning: value)
+        }
+
+        func resume(throwing error: Error) {
+            lock.lock()
+            let continuation = self.continuation
+            self.continuation = nil
+            lock.unlock()
+            continuation?.resume(throwing: error)
         }
     }
 
@@ -7305,16 +7445,37 @@ enum PageSaver {
                      origin: PageArchiveStore.SaveOrigin = .autoUpdate,
                      itemOverride: LinkItem? = nil,
                      token: PageArchiveStore.SaveToken? = nil,
+                     deadline: Date? = nil,
                      acceptResult: @escaping () -> Bool = { true })
         async -> LoadedPage? {
         let loader = PageLoader(
             itemID: itemID, registeredURL: registeredURL,
             origin: origin, itemOverride: itemOverride,
             token: token)
-        return await loader.load(
+        let startedAt = Date()
+        let loaded = await loader.load(
             url: url, timeout: timeout, save: save,
             captureArchiveData: captureArchiveData,
             acceptResult: acceptResult)
+        // A page that loaded normally (no error
+        // status) before the whole update's
+        // deadline is this domain's previous
+        // measured page time, shared by the
+        // screen and the batch. A load cut off
+        // by its timeout or the deadline records
+        // nothing.
+        if let loaded,
+           loaded.statusCode.map({
+               !UpdateLinkBrokenJudgement
+                   .isErrorStatus($0)
+           }) ?? true {
+            PageProcessingTimeStore.record(
+                host: url.host,
+                seconds: Date()
+                    .timeIntervalSince(startedAt),
+                deadline: deadline)
+        }
+        return loaded
     }
 
     @MainActor

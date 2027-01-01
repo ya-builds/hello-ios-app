@@ -782,6 +782,7 @@ enum AutoPageFetcher {
         origin: PageArchiveStore.SaveOrigin = .autoUpdate,
         itemOverride: LinkItem? = nil,
         token: PageArchiveStore.SaveToken? = nil,
+        deadline: Date? = nil,
         acceptResult: @escaping () -> Bool = { true }
     ) async -> Outcome {
         let token = token ?? PageArchiveStore.saveToken()
@@ -795,6 +796,7 @@ enum AutoPageFetcher {
             origin: origin,
             itemOverride: itemOverride,
             token: token,
+            deadline: deadline,
             acceptResult: acceptResult)
         else { return .fetchFailed(statusCode: nil) }
         if let status = loaded.statusCode,
@@ -1487,6 +1489,17 @@ enum SavedPagePendingProcessor {
                 timedOut = true
                 return
             }
+            // The shared next-page judgement: a
+            // page whose domain's previous measured
+            // time does not fit in the time left is
+            // not started (見送り, never a failure);
+            // another domain's page may still fit.
+            guard PageProcessingTimeStore.canStart(
+                host: url.host, deadline: deadline)
+            else {
+                skippedCount += 1
+                continue
+            }
             attempted += 1
             inFlightIDs.insert(entry.id)
             let succeeded = await fetch(
@@ -1594,6 +1607,7 @@ enum SavedPagePendingProcessor {
             itemID: site.id, registeredURL: site.url,
             url: url, timeout: remainingTimeout, origin: .pending,
             token: token,
+            deadline: deadline,
             acceptResult: {
                 guard let gateHost else { return true }
                 return NovelDomainGate.isLeaseValid(

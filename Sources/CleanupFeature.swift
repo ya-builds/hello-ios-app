@@ -5,7 +5,7 @@ import WebKit
 
 /// One saved page inside an orphaned saved-page group, kept so the
 /// cleanup screen can show the page before it is deleted.
-struct CleanupSavedPage: Identifiable, Equatable {
+struct CleanupSavedPage: Identifiable, Equatable, Sendable {
     var url: URL
     var archiveURL: URL?
     var savedAt: Date?
@@ -20,8 +20,8 @@ struct CleanupSavedPage: Identifiable, Equatable {
 /// file no record references any more, or one registered
 /// site's extracted pages' HTML (page data) whose body text
 /// stays.
-struct CleanupItem: Identifiable, Equatable {
-    enum Kind: String, CaseIterable, Equatable {
+struct CleanupItem: Identifiable, Equatable, Sendable {
+    enum Kind: String, CaseIterable, Equatable, Sendable {
         case savedPages
         case extractedHTML
         case taskPhoto
@@ -91,7 +91,7 @@ struct CleanupItem: Identifiable, Equatable {
 /// nothing references is not listed here at all: the common
 /// save repair drops it automatically.
 enum OrphanCleanup {
-    struct Summary: Equatable {
+    struct Summary: Equatable, Sendable {
         var count: Int
         var totalBytes: Int64
 
@@ -175,6 +175,38 @@ enum OrphanCleanup {
             count: items.count
                 + SavedPagePendingStore.cleanupTargetCount(),
             totalBytes: items.reduce(0) { $0 + $1.bytes })
+    }
+
+    /// The one background path for the scan above, for
+    /// the entrances that show its result on screen
+    /// (the settings row and the cleanup screen). The
+    /// scan opens every registered site's saved-page
+    /// folder and reads each page's metadata, so
+    /// running it where the screen is drawn froze
+    /// scrolling in 設定→データ at the 「お掃除確認」
+    /// row. The judgement itself is unchanged: the
+    /// same `scan()` / `summary()` runs, only off the
+    /// screen's thread, the way the saved-page size
+    /// in the same settings screen is already counted
+    /// (`updateWebsiteDataSize`). Nothing the scan
+    /// calls needs the main thread: the database, the
+    /// saved-page store and the pending store each
+    /// guard their own state with a lock, and the
+    /// novel settings are read through the nonisolated
+    /// `NovelStore.storedSettings()`.
+    private static func inBackground<T: Sendable>(
+        _ work: @escaping @Sendable () -> T
+    ) async -> T {
+        await Task.detached(priority: .utility,
+                            operation: work).value
+    }
+
+    static func scanInBackground() async -> [CleanupItem] {
+        await inBackground { scan() }
+    }
+
+    static func summaryInBackground() async -> Summary {
+        await inBackground { summary() }
     }
 
     /// Whether anything counts as a cleanup target: an
@@ -305,7 +337,19 @@ enum OrphanCleanup {
         // Manual-only items (shared saved-page groups no
         // registration references) wait for the user's own
         // confirmed deletion on the cleanup screen.
-        return delete(items: scan().filter { !$0.manualOnly })
+        let deleted = delete(
+            items: scan().filter { !$0.manualOnly })
+        if deleted.count > 0 {
+            // The targets changed in a big way: set the
+            // recalculation flag for the settings row.
+            // A backup alone, or one whose automatic
+            // cleanup deleted nothing, does not set it.
+            Task { @MainActor in
+                CleanupSummaryCenter.shared
+                    .markNeedsRecalculation()
+            }
+        }
+        return deleted
     }
 
     // MARK: - Extracted HTML
@@ -756,6 +800,77 @@ enum OrphanCleanup {
     }
 }
 
+/// The one holder of the お掃除確認 count / size shown
+/// in 設定→データ, outside the screen so the result
+/// and the recalculation flag survive closing the
+/// settings. The flag starts at 1. Opening the data
+/// tab starts a background calculation only while the
+/// flag is 1 (clearing it first); scrolling the row
+/// in and out only checks the flag. Entrances that
+/// change the targets in a big way (automatic cleanup
+/// after a backup actually deleting, deletion or
+/// pending-cancel on the cleanup screen, clearing all
+/// saved pages, a restore) set the flag back to 1 and
+/// do nothing else: while the data tab is open the
+/// calculation starts at once, otherwise it waits
+/// until the data tab is opened again. A flag set
+/// while a calculation is running makes it calculate
+/// once more after finishing, so a result from before
+/// the change never stands. The scan itself runs off
+/// the main thread; only the result is written here,
+/// on the main actor, and the row redraws from it.
+@MainActor
+final class CleanupSummaryCenter: ObservableObject {
+    static let shared = CleanupSummaryCenter()
+
+    @Published private(set) var summary: OrphanCleanup.Summary?
+    @Published private(set) var isCalculating = false
+
+    private var needsRecalculation = true
+    private var isDataTabOpen = false
+
+    private init() {}
+
+    /// The data tab (or its お掃除確認 row) appeared:
+    /// watch the flag while it is open, and calculate
+    /// now if the flag is set.
+    func dataTabAppeared() {
+        isDataTabOpen = true
+        startIfNeeded()
+    }
+
+    /// The data tab closed, or the cleanup screen
+    /// opened over it: a flag set from here waits
+    /// until the data tab appears again, so the
+    /// cleanup screen's own scan is not doubled.
+    func dataTabDisappeared() {
+        isDataTabOpen = false
+    }
+
+    func markNeedsRecalculation() {
+        needsRecalculation = true
+        if isDataTabOpen {
+            startIfNeeded()
+        }
+    }
+
+    func startIfNeeded() {
+        guard needsRecalculation, !isCalculating
+        else { return }
+        needsRecalculation = false
+        isCalculating = true
+        Task { @MainActor in
+            let result = await OrphanCleanup
+                .summaryInBackground()
+            summary = result
+            isCalculating = false
+            // The flag may have been set again while
+            // this calculation ran.
+            startIfNeeded()
+        }
+    }
+}
+
 // MARK: - Cleanup screen
 
 /// お掃除確認: review orphaned saved pages and photos one by one
@@ -763,6 +878,13 @@ enum OrphanCleanup {
 /// restore warning is shown whatever kinds are listed.
 struct CleanupView: View {
     @State private var items: [CleanupItem] = []
+    /// True while the orphan scan runs in the
+    /// background. The list area shows 「確認中」
+    /// instead of the previous list (which a deletion
+    /// may just have made stale) and never the
+    /// 0-item wording, and the delete / re-check
+    /// entrances stay disabled until it finishes.
+    @State private var isScanning = false
     /// Saved-page pending entries, listed apart from the
     /// deletion targets: cancelling one is its own
     /// confirmed action, never part of まとめて削除/全削除.
@@ -839,12 +961,20 @@ struct CleanupView: View {
                 Button("古いポイント記録をまとめて消す") {
                     showingPointDeleteConfirm = true
                 }
-                .disabled(prunablePointCount == 0)
+                .disabled(prunablePointCount == 0 || isScanning)
             }
 
             pendingSection
 
-            if items.isEmpty {
+            if isScanning {
+                Section {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("確認中")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else if items.isEmpty {
                 Section {
                     Text("消せる保存ページや写真はありません。")
                         .foregroundStyle(.secondary)
@@ -856,12 +986,13 @@ struct CleanupView: View {
                             pendingDelete = .selected
                         }
                         .buttonStyle(.borderless)
-                        .disabled(selectedItems.isEmpty)
+                        .disabled(selectedItems.isEmpty || isScanning)
                         Spacer()
                         Button("全削除", role: .destructive) {
                             pendingDelete = .all
                         }
                         .buttonStyle(.borderless)
+                        .disabled(isScanning)
                     }
                 } footer: {
                     Text("全部で\(items.count)件・\(byteText(items.reduce(Int64(0)) { $0 + $1.bytes }))あります。")
@@ -883,9 +1014,17 @@ struct CleanupView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button("再確認") { reload() }
+                    .disabled(isScanning)
             }
         }
-        .onAppear { reload() }
+        .onAppear {
+            // While this screen is open, a recalculation
+            // flag set by a deletion here waits until
+            // the data tab appears again, so this
+            // screen's own scan is not doubled.
+            CleanupSummaryCenter.shared.dataTabDisappeared()
+            reload()
+        }
         .confirmationDialog(
             deleteConfirmationTitle,
             isPresented: Binding(
@@ -912,6 +1051,8 @@ struct CleanupView: View {
             Button("保存待ちをやめる", role: .destructive) {
                 if let entry = pendingCancelEntry {
                     SavedPagePendingStore.remove(id: entry.id)
+                    CleanupSummaryCenter.shared
+                        .markNeedsRecalculation()
                 }
                 pendingCancelEntry = nil
                 reload()
@@ -990,6 +1131,7 @@ struct CleanupView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
+            .disabled(isScanning)
         }
         .padding(.vertical, 2)
     }
@@ -1181,7 +1323,11 @@ struct CleanupView: View {
         }
         pendingDelete = nil
         guard !targets.isEmpty else { return }
-        _ = OrphanCleanup.delete(items: targets)
+        let deleted = OrphanCleanup.delete(items: targets)
+        if deleted.count > 0 {
+            CleanupSummaryCenter.shared
+                .markNeedsRecalculation()
+        }
         reload()
         // Cleanup targets changed, so reminder conditions are
         // judged again by the foreground refresh.
@@ -1191,6 +1337,14 @@ struct CleanupView: View {
     }
 
     private func reload() {
+        // The points counts stay on this thread:
+        // RewardPointsStore is main-actor state, and
+        // reading it is a database row, not a folder
+        // scan. The pending list and the site titles
+        // are likewise one stored value and one query.
+        // Only the orphan scan, which opens every
+        // site's saved-page folder, runs in the
+        // background.
         let points = RewardPointsStore()
         pointRecordCount = points.settledAwardCount
         prunablePointCount = points.prunableAwardKeys.count
@@ -1203,10 +1357,30 @@ struct CleanupView: View {
         // as having no site.
         pendingSiteTitles = CoreDatabase
             .cleanupSiteReferences()?.titles ?? [:]
-        items = OrphanCleanup.scan()
-        let currentIDs = Set(items.map(\.id))
-        selectedIDs.formIntersection(currentIDs)
-        expandedIDs.formIntersection(currentIDs)
+        // A scan already running is the newest one
+        // this screen asked for: the delete entrances
+        // are disabled while it runs, so nothing on
+        // this screen can make its result stale, and
+        // a second scan would only queue behind the
+        // same locks. Its result is the one applied.
+        guard !isScanning else { return }
+        isScanning = true
+        // The previous list goes away while scanning
+        // (the area shows 「確認中」), so a list a
+        // deletion just made stale is never shown as
+        // current. Selection and expansion survive
+        // and are intersected with the new list, as
+        // before.
+        items = []
+        Task { @MainActor in
+            let scanned = await OrphanCleanup
+                .scanInBackground()
+            items = scanned
+            let currentIDs = Set(items.map(\.id))
+            selectedIDs.formIntersection(currentIDs)
+            expandedIDs.formIntersection(currentIDs)
+            isScanning = false
+        }
     }
 
     // MARK: Preview

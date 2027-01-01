@@ -576,7 +576,7 @@ enum PocketLinkSiteCheckOrder: String, AppEnum {
 
 struct BackgroundRefreshPocketLinkIntent: AppIntent {
     static var title: LocalizedStringResource = "サイトを全更新する（裏）"
-    static var description = IntentDescription("何も行わないようになっています。")
+    static var description = IntentDescription("アプリを開かずに、登録サイトの更新確認と先取りを行います。更新全体の制限時間の中で進められる分だけ進み、残りは次回の実行で続けます。ロック中でも実行できます。")
     static var openAppWhenRun = false
 
     @Parameter(title: "タグ（空ならすべて）")

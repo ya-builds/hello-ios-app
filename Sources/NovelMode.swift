@@ -238,45 +238,6 @@ final class NovelEpisodeFetchBudget {
     }
 }
 
-/// Which novels an update check is actually
-/// fetching for right now, whichever entrance
-/// started it (display, individual, bulk,
-/// automatic, background): the one state the
-/// failure screen's updating line reads, so no
-/// entrance keeps its own copy. A site enters
-/// only when a fetch is about to run — never
-/// for a check the fetch condition, interval
-/// or a zero prefetch count skips without
-/// fetching, so the line does not flash for a
-/// round that fetched nothing — and leaves
-/// when that check ends. The prefetch after a
-/// screen update is covered by the screen's
-/// own checking state, which spans the whole
-/// check-then-prefetch unit. Held apart from
-/// `NovelStore`'s publishing, like the settings
-/// observation slice, so an update starting or
-/// ending redraws only the line that reads it.
-@MainActor
-final class NovelUpdateActivity: ObservableObject {
-    @Published private(set) var siteIDs: Set<UUID> = []
-    private var retainCounts: [UUID: Int] = [:]
-
-    func retain(_ id: UUID) {
-        retainCounts[id, default: 0] += 1
-        siteIDs.insert(id)
-    }
-
-    func release(_ id: UUID) {
-        let remaining = (retainCounts[id] ?? 0) - 1
-        if remaining > 0 {
-            retainCounts[id] = remaining
-        } else {
-            retainCounts[id] = nil
-            siteIDs.remove(id)
-        }
-    }
-}
-
 struct NovelDomainSettings: Codable, Equatable {
     var maxConcurrent: Int = 1
     var waitSeconds: Int = 1
@@ -1922,9 +1883,6 @@ final class NovelStore: ObservableObject {
     /// The settings-only observation slice (see
     /// `NovelSettingsObservation`).
     let settingsObservation: NovelSettingsObservation
-    /// Novels an update check is fetching for
-    /// now (see `NovelUpdateActivity`).
-    let updateActivity = NovelUpdateActivity()
     /// Reading positions. Not @Published, and a
     /// position change sends no objectWillChange
     /// either: while reading, the scroll position
@@ -2242,6 +2200,14 @@ final class NovelStore: ObservableObject {
         var id: UUID
         var generation: Int
         var task: Task<NovelUpdateCheckOutcome, Never>
+        var startedAt: Date
+        var deadline: Date?
+        /// Entrances sharing this one fetch. A
+        /// stopped entrance cancels the fetch only
+        /// when it is the last participant; while
+        /// another entrance still waits on the
+        /// same page, the fetch continues for it.
+        var participants: Set<UUID>
     }
     private var updateCheckTasks:
         [String: RunningUpdateCheck] = [:]
@@ -2312,12 +2278,24 @@ final class NovelStore: ObservableObject {
             + PageArchiveStore.normalizedURLKey(
                 pageURL)
         if let jobID = pendingUpdateJudgements[key] {
-            guard NovelExtractionQueueStore
-                .contains(jobID: jobID) else {
-                pendingUpdateJudgements[key] = nil
-                return nil
+            // The job file must still be readable,
+            // not merely present by name: an
+            // unreadable job can never decide this
+            // page, and joining it forever would
+            // make every later update end as
+            // 判定待ち without fetching. Dropping
+            // only this registration lets the next
+            // check fetch again; the unreadable
+            // file, saved page and body text stay.
+            if NovelExtractionQueueStore
+                .updateCheckJob(
+                    siteID: itemID, targetURL: pageURL)?
+                .id == jobID {
+                return jobID
             }
-            return jobID
+            pendingUpdateJudgements[key] = nil
+            PageDiagnostic.record(
+                "抽出キュー 判定待ち登録を自己回復 理由=ジョブを読めない")
         }
         // A judgement queued before this process
         // started (app exit, background run) is
@@ -2740,6 +2718,7 @@ final class NovelStore: ObservableObject {
                     item, contentsURL: contentsURL,
                     pageURL: contentsURL),
                 token: saveToken,
+                deadline: deadline,
                 acceptResult: acceptResult)
             else { return .failed }
             if let status = loaded.statusCode,
@@ -2770,7 +2749,8 @@ final class NovelStore: ObservableObject {
                 item, contentsURL: contentsURL,
                 pageURL: contentsURL),
             token: saveToken,
-            acceptResult: acceptResult)
+            deadline: deadline,
+                acceptResult: acceptResult)
         guard case .saved(let loaded) = outcome else {
             return .failed
         }
@@ -5347,6 +5327,18 @@ final class NovelStore: ObservableObject {
         return best
     }
 
+    /// The episode number the counted chain
+    /// decides for one page, or nil when the
+    /// chain does not decide it. Used to name an
+    /// episode whose acquisition just completed;
+    /// never guessed from the URL shape.
+    func episodeNumber(
+        for item: LinkItem, pageURL: URL
+    ) -> Int? {
+        connectedEpisodeNumbers(for: item)?[
+            PageArchiveStore.normalizedURLKey(pageURL)]
+    }
+
     /// Records the page walking reached as the
     /// reading position's page: only the URL and
     /// the anchor change, the episode, total and
@@ -7214,6 +7206,8 @@ final class NovelStore: ObservableObject {
         deadline: Date? = nil,
         entrance: UpdateCheckEntrance = .manual,
         budget: NovelEpisodeFetchBudget?,
+        fetchPriority: NovelFetchPriority = .update,
+        onFetchStarted: (() -> Void)? = nil,
         onSiteAccessFinished: (() -> Void)? = nil
     ) async -> NovelUpdateCheckOutcome {
         // The clear generation of the whole check,
@@ -7230,23 +7224,19 @@ final class NovelStore: ObservableObject {
                   updateCheckTargetURL(for: item),
               initialTargetURL.host != nil
         else { return failed }
-        // The updating line's state for this
-        // check, entered only when a fetch is
-        // about to run (contents resolution,
-        // the walk, or the checked page itself),
-        // so a round skipped without fetching
-        // never flashes it. Released however
-        // this check ends.
-        var activityRetained = false
+        // The common updating state's fetch
+        // signal for this check, sent only when
+        // a fetch is about to run (contents
+        // resolution, the walk, or the checked
+        // page itself), so a round skipped
+        // without fetching never flashes a
+        // spinner. The caller owns the registered
+        // work and its ending.
+        var fetchStarted = false
         func beginActivity() {
-            guard !activityRetained else { return }
-            activityRetained = true
-            updateActivity.retain(item.id)
-        }
-        defer {
-            if activityRetained {
-                updateActivity.release(item.id)
-            }
+            guard !fetchStarted else { return }
+            fetchStarted = true
+            onFetchStarted?()
         }
         // Whether this entrance may fetch at all.
         // A manual entrance always may, exactly as
@@ -7286,7 +7276,7 @@ final class NovelStore: ObservableObject {
                 await resolveContentsOnlyRegistration(
                     item, mode: mode,
                     deadline: deadline,
-                    priority: .update,
+                    priority: fetchPriority,
                     saveToken: saveToken,
                     onFetchStarted: beginActivity)
             if resolution.fetchFailed
@@ -7451,60 +7441,142 @@ final class NovelStore: ObservableObject {
                 kind: .queued, isLinkBroken: nil,
                 queuedJobID: jobID)
         }
-        if let running = updateCheckTasks[key] {
-            beginActivity()
-            // Join the running check. Cancelling
-            // this joined entrance cancels the
-            // original check's site access; an
-            // extraction job it already queued is
-            // not cancelled and still reflects its
-            // result. Whoever observes completion
-            // cleans the entry up, by identity, so
-            // a completed check is never joined
-            // again for a stale result.
-            let outcome = await withTaskCancellationHandler {
-                await running.task.value
-            } onCancel: {
-                running.task.cancel()
+        if var running = updateCheckTasks[key] {
+            // A running check past its own deadline
+            // (or, with no deadline, past the
+            // mode's existing overall limit) is no
+            // longer joined forever: this entrance
+            // supersedes it below, and the older
+            // generation's queued judgement cannot
+            // overwrite the newer result. The older
+            // fetch itself is not cancelled here;
+            // the domain gate still serialises the
+            // same host.
+            let staleAt = running.deadline
+                ?? running.startedAt
+                    .addingTimeInterval(
+                        TimeInterval(
+                            TimeoutSettingsStore
+                                .parameters(for: mode)
+                                .overallSeconds))
+            if Date() < staleAt {
+                beginActivity()
+                let participantID = UUID()
+                running.participants.insert(participantID)
+                updateCheckTasks[key] = running
+                // Join the running check. Stopping
+                // this entrance removes only its
+                // participation; the shared fetch
+                // is cancelled only when no
+                // entrance still waits on it. An
+                // extraction job already queued is
+                // never cancelled either way.
+                // Whoever observes completion cleans
+                // the entry up, by identity, so a
+                // completed check is never joined
+                // again for a stale result.
+                let outcome =
+                    await withTaskCancellationHandler {
+                        await running.task.value
+                    } onCancel: {
+                        Task { @MainActor [weak self] in
+                            self?.participantCancelled(
+                                key: key,
+                                runningID: running.id,
+                                participantID:
+                                    participantID)
+                        }
+                    }
+                leaveRunningUpdateCheck(
+                    key: key, runningID: running.id,
+                    participantID: participantID)
+                if updateCheckTasks[key]?.id
+                    == running.id {
+                    updateCheckTasks[key] = nil
+                }
+                onSiteAccessFinished?()
+                return outcome
             }
-            if updateCheckTasks[key]?.id == running.id {
-                updateCheckTasks[key] = nil
-            }
-            onSiteAccessFinished?()
-            return outcome
+            PageDiagnostic.record(
+                "更新確認 終わらない確認への合流を自己回復")
+            updateCheckTasks[key] = nil
         }
         beginActivity()
         let generation =
             (updateCheckGenerations[key] ?? 0) + 1
         updateCheckGenerations[key] = generation
         let runningID = UUID()
+        let participantID = UUID()
         let task = Task { @MainActor in
             await self.performCheckForUpdate(
                 item, targetURL: targetURL, key: key,
                 mode: mode, deadline: deadline,
                 generation: generation,
+                fetchPriority: fetchPriority,
                 saveToken: saveToken,
                 onSiteAccessFinished:
                     onSiteAccessFinished)
         }
         updateCheckTasks[key] = RunningUpdateCheck(
             id: runningID, generation: generation,
-            task: task)
+            task: task, startedAt: Date(),
+            deadline: deadline,
+            participants: [participantID])
         let outcome = await withTaskCancellationHandler {
             await task.value
         } onCancel: {
-            task.cancel()
+            Task { @MainActor [weak self] in
+                self?.participantCancelled(
+                    key: key, runningID: runningID,
+                    participantID: participantID)
+            }
         }
+        leaveRunningUpdateCheck(
+            key: key, runningID: runningID,
+            participantID: participantID)
         if updateCheckTasks[key]?.id == runningID {
             updateCheckTasks[key] = nil
         }
         return outcome
     }
 
+    /// One entrance sharing a running check was
+    /// stopped. The shared fetch is cancelled
+    /// only when that was its last participant.
+    private func participantCancelled(
+        key: String, runningID: UUID,
+        participantID: UUID
+    ) {
+        guard var running = updateCheckTasks[key],
+              running.id == runningID,
+              running.participants
+                .remove(participantID) != nil
+        else { return }
+        updateCheckTasks[key] = running
+        if running.participants.isEmpty {
+            running.task.cancel()
+        } else {
+            PageDiagnostic.record(
+                "更新確認 合流した入口だけ停止し取得は継続")
+        }
+    }
+
+    private func leaveRunningUpdateCheck(
+        key: String, runningID: UUID,
+        participantID: UUID
+    ) {
+        guard var running = updateCheckTasks[key],
+              running.id == runningID
+        else { return }
+        running.participants.remove(participantID)
+        updateCheckTasks[key] = running
+    }
+
     private func performCheckForUpdate(
         _ item: LinkItem, targetURL: URL, key: String,
         mode: UpdateMode, deadline: Date?,
         generation: Int,
+        fetchPriority: NovelFetchPriority,
         saveToken: PageArchiveStore.SaveToken,
         onSiteAccessFinished: (() -> Void)? = nil
     ) async -> NovelUpdateCheckOutcome {
@@ -7532,7 +7604,7 @@ final class NovelStore: ObservableObject {
         guard let gateToken = await NovelDomainGate
             .acquire(
                 host: gateHost, settings: gateSettings,
-                priority: .update, mode: mode,
+                priority: fetchPriority, mode: mode,
                 deadline: deadline, siteID: item.id,
                 accessKind: .update)
         else { return failed }
@@ -7719,7 +7791,8 @@ final class NovelStore: ObservableObject {
             save: false, captureArchiveData: true,
             origin: .autoUpdate,
             token: saveToken,
-            acceptResult: {
+            deadline: deadline,
+                acceptResult: {
                 NovelDomainGate.isLeaseValid(
                     host: gateHost, token: gateToken)
                     && !Task.isCancelled
@@ -7922,6 +7995,17 @@ final class NovelStore: ObservableObject {
                 readingURL: readingURL,
                 links: (previous: links.previous,
                         next: links.next))
+        }
+        // This episode's acquisition completed in
+        // this update (its save / judgement
+        // continues in the extraction queue): the
+        // failure screen's one line names it until
+        // the next completed episode replaces it.
+        if let episode = episodeNumber(
+            for: item, pageURL: loaded.finalURL) {
+            SiteUpdateEpisodeProgressCenter.shared
+                .noteCompletedEpisode(
+                    siteID: item.id, episode: episode)
         }
         return NovelUpdateCheckOutcome(
             kind: .queued, isLinkBroken: nil,
@@ -12952,8 +13036,15 @@ struct NovelBarView: View {
 
 // MARK: - Novel domain gate and prefetch
 
+/// Fetch priority at a domain slot. Manual
+/// display (the page being read) goes first,
+/// then the novel screen's user-operated
+/// update, then ordinary update confirmation,
+/// then prefetch. Communication already in
+/// progress is never cancelled for any of
+/// them; priority only orders the wait.
 enum NovelFetchPriority {
-    case manual, update, prefetch
+    case manual, priorityUpdate, update, prefetch
 }
 
 /// Per-host fetch slots shared through the App Group, so the
@@ -12967,6 +13058,9 @@ enum NovelDomainGate {
         var leases: [String: Double] = [:] // token -> expiry
         var lastFinishedAt: Double = 0
         var manualWaiting: [String: Double] = [:] // token -> expiry
+        // Optional so state written before this
+        // field existed still decodes.
+        var priorityWaiting: [String: Double]? = nil
     }
     private static let key = "novelDomainGate.v1"
     private static let lock = NSLock()
@@ -13024,6 +13118,8 @@ enum NovelDomainGate {
         let t = now.timeIntervalSince1970
         next.leases = next.leases.filter { $0.value > t }
         next.manualWaiting = next.manualWaiting.filter { $0.value > t }
+        next.priorityWaiting = (next.priorityWaiting ?? [:])
+            .filter { $0.value > t }
         return next
     }
 
@@ -13052,7 +13148,7 @@ enum NovelDomainGate {
         let kind = accessKind ?? {
             switch priority {
             case .manual: return .manual
-            case .update: return .update
+            case .priorityUpdate, .update: return .update
             case .prefetch: return .prefetch
             }
         }()
@@ -13069,23 +13165,38 @@ enum NovelDomainGate {
             TimeoutSettingsStore.parameters(for: mode).domainLeaseSeconds)
         let host = host.lowercased()
         let token = UUID().uuidString
-        if priority == .manual {
+        if priority == .manual
+            || priority == .priorityUpdate {
             lock.lock()
             var states = loadLocked()
             var state = pruned(states[host] ?? HostState(), now: Date())
-            state.manualWaiting[token] =
-                Date().timeIntervalSince1970
+            let expiry = Date().timeIntervalSince1970
                 + manualMarkerSeconds
+            if priority == .manual {
+                state.manualWaiting[token] = expiry
+            } else {
+                state.priorityWaiting = state.priorityWaiting ?? [:]
+                state.priorityWaiting?[token] = expiry
+            }
             states[host] = state
             saveLocked(states)
             lock.unlock()
         }
         defer {
-            if priority == .manual {
+            if priority == .manual
+                || priority == .priorityUpdate {
                 lock.lock()
                 var states = loadLocked()
+                var changed = false
                 if states[host]?.manualWaiting
                     .removeValue(forKey: token) != nil {
+                    changed = true
+                }
+                if states[host]?.priorityWaiting?
+                    .removeValue(forKey: token) != nil {
+                    changed = true
+                }
+                if changed {
                     saveLocked(states)
                 }
                 lock.unlock()
@@ -13103,13 +13214,22 @@ enum NovelDomainGate {
             let stored = states[host]
             var state = pruned(stored ?? HostState(), now: now)
             let waitUntil = state.lastFinishedAt + Double(settings.waitSeconds)
-            // Manual display goes before update
-            // confirmation, prefetch and pending-save
-            // fetch for the next slot. Communication
-            // already in progress is never stopped.
+            // Manual display goes before the
+            // priority update, update confirmation,
+            // prefetch and pending-save fetch for
+            // the next slot; the priority update
+            // goes before ordinary update
+            // confirmation and prefetch.
+            // Communication already in progress is
+            // never stopped.
             let manualAhead = priority != .manual && !state.manualWaiting.isEmpty
+            let priorityAhead =
+                (priority == .update
+                    || priority == .prefetch)
+                && !(state.priorityWaiting ?? [:]).isEmpty
             if state.leases.count < settings.maxConcurrent,
-               now.timeIntervalSince1970 >= waitUntil, !manualAhead {
+               now.timeIntervalSince1970 >= waitUntil,
+               !manualAhead, !priorityAhead {
                 state.leases[token] = now.timeIntervalSince1970 + leaseSeconds
                 // The manual marker ends with the
                 // wait, in this same write: the
@@ -13119,13 +13239,15 @@ enum NovelDomainGate {
                 // not two. Other manual waiters'
                 // markers stand.
                 state.manualWaiting[token] = nil
+                state.priorityWaiting?[token] = nil
                 states[host] = state
                 saveLocked(states)
                 lock.unlock()
                 recordWait(acquired: true)
                 return token
             }
-            if priority == .manual {
+            if priority == .manual
+                || priority == .priorityUpdate {
                 // Renew while waiting, so a long
                 // communication ahead cannot expire
                 // the manual priority marker — but
@@ -13140,13 +13262,22 @@ enum NovelDomainGate {
                 // itself continues, so the half-life
                 // renewal still lands long before
                 // expiry.
-                let expiry = state.manualWaiting[token]
-                    ?? 0
+                let expiry = priority == .manual
+                    ? (state.manualWaiting[token] ?? 0)
+                    : (state.priorityWaiting?[token] ?? 0)
                 if expiry - now.timeIntervalSince1970
                     <= manualMarkerSeconds / 2 {
-                    state.manualWaiting[token] =
+                    let renewed =
                         now.timeIntervalSince1970
                         + manualMarkerSeconds
+                    if priority == .manual {
+                        state.manualWaiting[token] = renewed
+                    } else {
+                        state.priorityWaiting =
+                            state.priorityWaiting ?? [:]
+                        state.priorityWaiting?[token] =
+                            renewed
+                    }
                 }
             }
             saveIfChangedLocked(
@@ -13218,8 +13349,22 @@ final class NovelPrefetchCoordinator: ObservableObject {
         progressChangedSubject.send(itemID)
     }
     private var cancelledIDs: Set<UUID> = []
-    private var runningIDs: Set<UUID> = []
-    private var manualPauseCount = 0
+    /// Running prefetch units by site, counted:
+    /// an earlier unit finishing must not clear
+    /// a later unit's running mark.
+    private var runningCounts: [UUID: Int] = [:]
+    /// Manual display loads pausing prefetch,
+    /// held by token so one load ending cannot
+    /// lift another's pause and a missed ending
+    /// can be cleared by site when its page
+    /// closes.
+    private var manualPauseSiteByToken:
+        [UUID: UUID] = [:]
+    /// Novel-screen user-operated updates now
+    /// running at highest priority. Other sites'
+    /// prefetch waits between episodes while one
+    /// stands; its own prefetch does not wait.
+    private var priorityUpdateIDs: Set<UUID> = []
     /// Sites whose prefetch opened a page but could not
     /// keep it as the saved body (save failed, or a login
     /// screen was fetched instead) in the latest run.
@@ -13236,12 +13381,60 @@ final class NovelPrefetchCoordinator: ObservableObject {
     private var plannedProgressTotal: [UUID: Int] = [:]
 
     func cancel(_ id: UUID) { cancelledIDs.insert(id) }
-    func isPrefetching(itemID: UUID) -> Bool {
-        runningIDs.contains(itemID)
+    /// A newly pressed / started update clears a
+    /// stop mark left by the previous unit, so
+    /// stopping once cannot make every later
+    /// walk or prefetch end immediately.
+    func clearCancellation(_ id: UUID) {
+        cancelledIDs.remove(id)
     }
-    func cancelAll() { cancelledIDs.formUnion(runningIDs) }
-    func beginManualOpen() { manualPauseCount += 1 }
-    func endManualOpen() { manualPauseCount = max(0, manualPauseCount - 1) }
+    func isPrefetching(itemID: UUID) -> Bool {
+        (runningCounts[itemID] ?? 0) > 0
+    }
+    func cancelAll() {
+        cancelledIDs.formUnion(runningCounts.keys)
+    }
+    @discardableResult
+    func beginManualOpen(siteID: UUID) -> UUID {
+        let token = UUID()
+        manualPauseSiteByToken[token] = siteID
+        return token
+    }
+    func endManualOpen(token: UUID?) {
+        guard let token else { return }
+        manualPauseSiteByToken[token] = nil
+    }
+    func endManualOpen(siteID: UUID) {
+        manualPauseSiteByToken =
+            manualPauseSiteByToken.filter {
+                $0.value != siteID
+            }
+    }
+    func beginPriorityUpdate(_ id: UUID) {
+        priorityUpdateIDs.insert(id)
+    }
+    func endPriorityUpdate(_ id: UUID) {
+        priorityUpdateIDs.remove(id)
+    }
+    func isPriorityUpdate(_ id: UUID) -> Bool {
+        priorityUpdateIDs.contains(id)
+    }
+    /// Whether this site's prefetch must wait
+    /// between episodes: a manual display load
+    /// is waiting / loading, or another site's
+    /// priority update is running. Communication
+    /// already in progress is never cut; the
+    /// wait is only between episodes.
+    private func shouldPausePrefetch(
+        for itemID: UUID
+    ) -> Bool {
+        if !manualPauseSiteByToken.isEmpty {
+            return true
+        }
+        return priorityUpdateIDs.contains {
+            $0 != itemID
+        }
+    }
 
     /// One prefetch run's held state, from
     /// `beginRun` to `finishRun`: the works, the
@@ -13254,8 +13447,14 @@ final class NovelPrefetchCoordinator: ObservableObject {
     /// cancellation marks and saved-page clear
     /// generation span the update exactly as
     /// they spanned the old prefetch-only phase.
-    struct RunSession {
-        fileprivate let novels: [LinkItem]
+    final class RunSession {
+        /// Works registered so far. A deferred
+        /// run (the batch) registers each work
+        /// only when its own unit starts, so
+        /// preparation never scales with every
+        /// target; a screen run registers all of
+        /// them when it opens, as before.
+        fileprivate var novels: [LinkItem]
         fileprivate let mode: UpdateMode
         fileprivate let context: NovelPrefetchContext
         fileprivate let deadline: Date
@@ -13263,14 +13462,43 @@ final class NovelPrefetchCoordinator: ObservableObject {
             PageArchiveStore.SaveToken
         fileprivate let diagnostic:
             BackgroundDiagnosticRun?
-        fileprivate let ownSessionID: UUID?
-        /// Novel works in this run.
+        fileprivate var ownSessionID: UUID?
+        fileprivate let deferredRegistration: Bool
+        /// Novel works the run was opened over,
+        /// registered or not yet.
+        fileprivate let plannedTargetCount: Int
+        fileprivate var plannedTotal = 0
+        fileprivate var standaloneDone: [UUID: Int] = [:]
+        fileprivate var reporter:
+            ((UUID, Int, Int) -> Void)?
+        /// Novel works registered in this run.
         var targetCount: Int { novels.count }
         /// Whether this site's prefetch belongs
-        /// to this run (it was a novel work when
-        /// the run opened).
+        /// to this run (registered when the run
+        /// opened, or when its unit started in a
+        /// deferred run).
         func contains(_ itemID: UUID) -> Bool {
             novels.contains { $0.id == itemID }
+        }
+        fileprivate init(
+            novels: [LinkItem], mode: UpdateMode,
+            context: NovelPrefetchContext,
+            deadline: Date,
+            saveToken: PageArchiveStore.SaveToken,
+            diagnostic: BackgroundDiagnosticRun?,
+            deferredRegistration: Bool,
+            plannedTargetCount: Int
+        ) {
+            self.novels = novels
+            self.mode = mode
+            self.context = context
+            self.deadline = deadline
+            self.saveToken = saveToken
+            self.diagnostic = diagnostic
+            self.deferredRegistration =
+                deferredRegistration
+            self.plannedTargetCount =
+                plannedTargetCount
         }
     }
 
@@ -13287,7 +13515,8 @@ final class NovelPrefetchCoordinator: ObservableObject {
         context: NovelPrefetchContext,
         deadline: Date? = nil,
         diagnostic: BackgroundDiagnosticRun? = nil,
-        onProgress: ((UUID, Int, Int) -> Void)? = nil
+        onProgress: ((UUID, Int, Int) -> Void)? = nil,
+        deferredRegistration: Bool = false
     ) -> RunSession? {
         // The clear generation of the whole run,
         // captured as it begins: clearing saved
@@ -13309,53 +13538,81 @@ final class NovelPrefetchCoordinator: ObservableObject {
         // caller completing its session covers that.
         // Without a caller session (Wi-Fi / background
         // prefetch), this run owns a progress session.
-        let plannedTotal = novels.reduce(0) {
-            $0 + max(0, NovelStore.shared
-                .domainSettings(for: $1)
-                .prefetchCount(for: context))
+        let session = RunSession(
+            novels: [],
+            mode: mode, context: context,
+            deadline: deadline, saveToken: saveToken,
+            diagnostic: diagnostic,
+            deferredRegistration: deferredRegistration,
+            plannedTargetCount: novels.count)
+        if onProgress == nil {
+            session.ownSessionID =
+                UpdateProgressCenter.shared.begin(total: 0)
         }
-        let ownSessionID: UUID? = onProgress == nil
-            ? UpdateProgressCenter.shared.begin(total: plannedTotal)
-            : nil
-        var standaloneDone: [UUID: Int] = [:]
-        let reporter: (UUID, Int, Int) -> Void = onProgress
-            ?? { itemID, done, _ in
-                standaloneDone[itemID] = done
-                if let ownSessionID {
+        session.reporter = onProgress
+            ?? { [weak session] itemID, done, _ in
+                guard let session else { return }
+                session.standaloneDone[itemID] = done
+                if let ownSessionID =
+                    session.ownSessionID {
                     UpdateProgressCenter.shared.update(
                         ownSessionID,
-                        completed: standaloneDone.values
+                        completed: session
+                            .standaloneDone.values
                             .reduce(0, +),
-                        total: plannedTotal)
+                        total: session.plannedTotal)
                 }
             }
-        for item in novels {
-            progressReporters[item.id] = reporter
-            finishedProgressDone[item.id] = 0
-            plannedProgressTotal[item.id] = max(
-                0, NovelStore.shared
-                    .domainSettings(for: item)
-                    .prefetchCount(for: context))
-        }
         PageDiagnostic.record(
             "一括開始 種別=先取り 機会=\(mode == .batch ? "裏処理" : "画面")"
                 + " 対象=\(novels.count)")
         diagnostic?.stage(
             "先取り", result: "開始",
             counts: "対象=\(novels.count)")
-        bodyFailureIDs.subtract(novels.map(\.id))
-        // Cancellation marks from an earlier run do
-        // not carry into this one. A mark set during
-        // this run stays until the run ends, so
-        // stopping a site whose prefetch has not
-        // been reached yet still stops it.
-        cancelledIDs.subtract(novels.map(\.id))
-        return RunSession(
-            novels: novels, mode: mode,
-            context: context, deadline: deadline,
-            saveToken: saveToken,
-            diagnostic: diagnostic,
-            ownSessionID: ownSessionID)
+        if !deferredRegistration {
+            for item in novels {
+                register(item, in: session)
+            }
+        }
+        return session
+    }
+
+    /// Registers one work in a run: progress
+    /// reporting, the planned episode total, and
+    /// clearing stale cancellation / body-failure
+    /// marks. A screen run registers every work
+    /// when it opens; a deferred run registers a
+    /// work only when its unit starts, so the
+    /// preparation is only for work actually
+    /// started. Cancellation marks from an
+    /// earlier run do not carry in; a mark set
+    /// during this run stays until it ends.
+    @discardableResult
+    func register(
+        _ item: LinkItem, in session: RunSession
+    ) -> Bool {
+        guard !session.contains(item.id),
+              NovelStore.shared.isNovel(item)
+        else { return session.contains(item.id) }
+        session.novels.append(item)
+        let planned = max(
+            0, NovelStore.shared
+                .domainSettings(for: item)
+                .prefetchCount(for: session.context))
+        session.plannedTotal += planned
+        progressReporters[item.id] = session.reporter
+        finishedProgressDone[item.id] = 0
+        plannedProgressTotal[item.id] = planned
+        bodyFailureIDs.remove(item.id)
+        cancelledIDs.remove(item.id)
+        if let ownSessionID = session.ownSessionID {
+            UpdateProgressCenter.shared.update(
+                ownSessionID,
+                completed: session.standaloneDone
+                    .values.reduce(0, +),
+                total: session.plannedTotal)
+        }
+        return true
     }
 
     /// Prefetches one site inside a run opened
@@ -13369,6 +13626,11 @@ final class NovelPrefetchCoordinator: ObservableObject {
         _ item: LinkItem, in session: RunSession,
         budget: NovelEpisodeFetchBudget? = nil
     ) async {
+        // A deferred run prepares this work
+        // only now, when its unit starts.
+        if session.deferredRegistration {
+            register(item, in: session)
+        }
         await prefetchOne(
             item, mode: session.mode,
             context: session.context,
@@ -13396,7 +13658,8 @@ final class NovelPrefetchCoordinator: ObservableObject {
         let failures = bodyFailureIDs.intersection(novels.map(\.id))
         PageDiagnostic.record(
             "一括終了 種別=先取り 機会=\(session.mode == .batch ? "裏処理" : "画面")"
-                + " 対象=\(novels.count) 失敗=\(failures.count)")
+                + " 対象=\(session.plannedTargetCount)"
+                + " 開始対象=\(novels.count) 失敗=\(failures.count)")
         let timedOut = Date() >= session.deadline
         session.diagnostic?.stage(
             "先取り",
@@ -13406,7 +13669,8 @@ final class NovelPrefetchCoordinator: ObservableObject {
             reason: timedOut
                 ? "全体期限超過"
                 : (failures.isEmpty ? nil : "取得失敗"),
-            counts: "対象=\(novels.count) 失敗=\(failures.count)")
+            counts: "対象=\(session.plannedTargetCount)"
+                + " 開始対象=\(novels.count) 失敗=\(failures.count)")
         return failures
     }
 
@@ -13517,7 +13781,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
                     .prefetchCount(for: context))
         let count = budget.limit
         guard count > 0, item.url?.host != nil else { return }
-        runningIDs.insert(item.id)
+        runningCounts[item.id, default: 0] += 1
         setProgress(
             NovelPrefetchProgress(
                 done: budget.done, total: count),
@@ -13547,7 +13811,15 @@ final class NovelPrefetchCoordinator: ObservableObject {
             store.noteSavedPagesChanged(
                 for: item, refreshNumbers: false)
             store.flushPendingEpisodeNumbers(for: item.id)
-            runningIDs.remove(item.id)
+            if let remaining =
+                runningCounts[item.id] {
+                if remaining > 1 {
+                    runningCounts[item.id] =
+                        remaining - 1
+                } else {
+                    runningCounts[item.id] = nil
+                }
+            }
             finishedProgressDone[item.id] = max(
                 finishedProgressDone[item.id] ?? 0,
                 progress[item.id]?.done ?? 0)
@@ -13573,7 +13845,8 @@ final class NovelPrefetchCoordinator: ObservableObject {
             resolution =
                 await store.resolveContentsOnlyRegistration(
                     item, mode: mode, deadline: deadline,
-                    priority: .prefetch,
+                    priority: isPriorityUpdate(item.id)
+                        ? .priorityUpdate : .prefetch,
                     saveToken: saveToken)
         }
         if resolution.fetchFailed
@@ -13620,6 +13893,16 @@ final class NovelPrefetchCoordinator: ObservableObject {
         } else {
             fetchCursorURL = progressURL ?? baseURL
         }
+        // The episode the cursor stands on, when
+        // the chain decides it, carried forward
+        // one by one so each completed acquisition
+        // can be named in order without recounting
+        // the whole chain per episode.
+        var fetchCursorEpisode = fetchCursorURL
+            .flatMap {
+                store.episodeNumber(
+                    for: item, pageURL: $0)
+            }
         // The judgement of the page the cursor
         // stands on, carried into the next step so
         // its next link is not judged again from
@@ -13663,6 +13946,10 @@ final class NovelPrefetchCoordinator: ObservableObject {
                    store.furthestSavedEpisodeURL(
                        for: item) {
                 fetchCursorURL = furthestSaved
+                fetchCursorEpisode = store
+                    .episodeNumber(
+                        for: item,
+                        pageURL: furthestSaved)
                 basisNeedsSaveCounting = false
             }
         }
@@ -13674,6 +13961,8 @@ final class NovelPrefetchCoordinator: ObservableObject {
         // this refill does not consume the prefetch count.
         if let basis = fetchCursorURL,
            Date() < deadline,
+           PageProcessingTimeStore.canStart(
+               host: host, deadline: deadline),
            !cancelledIDs.contains(item.id),
            !PageArchiveStore.hasSavedPage(
                itemID: item.id, registeredURL: item.url,
@@ -13701,6 +13990,16 @@ final class NovelPrefetchCoordinator: ObservableObject {
             fetchCursorURL = refilled.finalURL
             store.noteRememberedTotal(for: item)
             store.noteSavedPagesChanged(for: item)
+            fetchCursorEpisode = store.episodeNumber(
+                for: item, pageURL: refilled.finalURL)
+                ?? fetchCursorEpisode
+            if refilled.statusCode != 304,
+               let episode = fetchCursorEpisode {
+                SiteUpdateEpisodeProgressCenter.shared
+                    .noteCompletedEpisode(
+                        siteID: item.id,
+                        episode: episode)
+            }
             if basisNeedsSaveCounting,
                budget.recordFetched(
                    statusCode: refilled.statusCode) {
@@ -13733,7 +14032,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
             }
             if cancelledIDs.contains(item.id) || Task.isCancelled { return }
             if Date() >= deadline { return }
-            while manualPauseCount > 0 {
+            while shouldPausePrefetch(for: item.id) {
                 if cancelledIDs.contains(item.id) { return }
                 if Date() >= deadline { return }
                 try? await Task.sleep(for: .milliseconds(250))
@@ -13762,8 +14061,15 @@ final class NovelPrefetchCoordinator: ObservableObject {
                 store.recordEpisodeRelation(
                     itemID: item.id, from: base, to: next)
                 fetchCursorURL = next
+                if let episode = fetchCursorEpisode {
+                    fetchCursorEpisode = episode + 1
+                }
                 carriedJudgement = nil
                 continue
+            }
+            guard PageProcessingTimeStore.canStart(
+                host: host, deadline: deadline) else {
+                return
             }
             guard let loaded = await fetchAndSave(
                 next, item: item, host: host, settings: settings,
@@ -13788,6 +14094,16 @@ final class NovelPrefetchCoordinator: ObservableObject {
             fetchCursorURL = loaded.finalURL
             store.noteRememberedTotal(for: item)
             store.noteSavedPagesChanged(for: item)
+            fetchCursorEpisode = store.episodeNumber(
+                for: item, pageURL: loaded.finalURL)
+                ?? fetchCursorEpisode.map { $0 + 1 }
+            if loaded.statusCode != 304,
+               let episode = fetchCursorEpisode {
+                SiteUpdateEpisodeProgressCenter.shared
+                    .noteCompletedEpisode(
+                        siteID: item.id,
+                        episode: episode)
+            }
             // An unchanged page (304) was already saved:
             // it does not consume the count either.
             guard budget.recordFetched(
@@ -13992,6 +14308,10 @@ final class NovelPrefetchCoordinator: ObservableObject {
                 store.endEpisodeNumbersBatch(
                     itemID: item.id)
             }
+            guard PageProcessingTimeStore.canStart(
+                host: host, deadline: deadline) else {
+                return .needsFetch(walked: walked())
+            }
             onFetchStarted?()
             let result = await fetchAndSave(
                 cursor, item: item, host: host,
@@ -14022,6 +14342,12 @@ final class NovelPrefetchCoordinator: ObservableObject {
             cursor = loaded.finalURL
             store.noteRememberedTotal(for: item)
             store.noteSavedPagesChanged(for: item)
+            if loaded.statusCode != 304 {
+                SiteUpdateEpisodeProgressCenter.shared
+                    .noteCompletedEpisode(
+                        siteID: item.id,
+                        episode: cursorEpisode)
+            }
             recordFetched(
                 statusCode: loaded.statusCode)
         }
@@ -14106,6 +14432,10 @@ final class NovelPrefetchCoordinator: ObservableObject {
                 return .budgetReached(
                     fetched: fetched, walked: walked())
             }
+            guard PageProcessingTimeStore.canStart(
+                host: host, deadline: deadline) else {
+                return .needsFetch(walked: walked())
+            }
             onFetchStarted?()
             let result = await fetchAndSave(
                 next, item: item, host: host,
@@ -14140,6 +14470,12 @@ final class NovelPrefetchCoordinator: ObservableObject {
             cursorEpisode += 1
             store.noteRememberedTotal(for: item)
             store.noteSavedPagesChanged(for: item)
+            if loaded.statusCode != 304 {
+                SiteUpdateEpisodeProgressCenter.shared
+                    .noteCompletedEpisode(
+                        siteID: item.id,
+                        episode: cursorEpisode)
+            }
             recordFetched(
                 statusCode: loaded.statusCode)
         }
@@ -14243,6 +14579,16 @@ final class NovelPrefetchCoordinator: ObservableObject {
             return (next: nil, statusCode: nil,
                     needsFetch: true)
         }
+        // The shared next-page judgement: when
+        // the time left does not cover this
+        // domain's previous measured page time,
+        // the re-read is not started; the caller
+        // leaves the page unstarted, not failed.
+        guard PageProcessingTimeStore.canStart(
+            host: host, deadline: deadline) else {
+            return (next: nil, statusCode: nil,
+                    needsFetch: true)
+        }
         onFetchStarted?()
         let fetched = await fetchPage(
             base, item: item, host: host, settings: settings,
@@ -14343,7 +14689,9 @@ final class NovelPrefetchCoordinator: ObservableObject {
         }
         let parameters = TimeoutSettingsStore.parameters(for: mode)
         guard let token = await NovelDomainGate.acquire(
-            host: host, settings: settings, priority: .prefetch,
+            host: host, settings: settings,
+            priority: isPriorityUpdate(item.id)
+                ? .priorityUpdate : .prefetch,
             mode: mode, deadline: deadline,
             siteID: item.id, accessKind: .prefetch)
         else { return GatedFetchResult(loaded: nil) }
@@ -14362,6 +14710,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
                 itemID: item.id, registeredURL: item.url,
                 url: url, timeout: timeout, origin: .prefetch,
                 token: saveToken,
+                deadline: deadline,
                 acceptResult: {
                     NovelDomainGate.isLeaseValid(
                         host: host, token: token)
@@ -14382,7 +14731,8 @@ final class NovelPrefetchCoordinator: ObservableObject {
             url: url, timeout: timeout,
             save: false, origin: .prefetch,
             token: saveToken,
-            acceptResult: {
+            deadline: deadline,
+                acceptResult: {
                 NovelDomainGate.isLeaseValid(host: host, token: token)
             }) else { return GatedFetchResult(loaded: nil) }
         // An error response is not a page: its
@@ -14439,8 +14789,28 @@ enum ConditionalPageRequest {
     static func conditionalResponse(
         url: URL, etag: String?,
         lastModified: String?, includeETag: Bool,
-        timeout: TimeInterval
+        timeout: TimeInterval, deadline: Date? = nil
     ) async -> HTTPURLResponse? {
+        await conditionalOutcome(
+            url: url, etag: etag,
+            lastModified: lastModified,
+            includeETag: includeETag,
+            timeout: timeout, deadline: deadline)
+            .response
+    }
+
+    /// The conditional response, with a cookie
+    /// fetch that waited to the whole update's
+    /// deadline told apart: no request was made,
+    /// so the caller records that site's check
+    /// as failed instead of reading a fresh page
+    /// into it.
+    static func conditionalOutcome(
+        url: URL, etag: String?,
+        lastModified: String?, includeETag: Bool,
+        timeout: TimeInterval, deadline: Date? = nil
+    ) async -> (response: HTTPURLResponse?,
+                cookieFetchTimedOut: Bool) {
         func request(method: String) -> URLRequest {
             var request = URLRequest(
                 url: url, timeoutInterval: timeout)
@@ -14459,23 +14829,33 @@ enum ConditionalPageRequest {
             }
             return request
         }
-        var httpResponse = await response(
-            for: request(method: "HEAD"))
-        if httpResponse?.statusCode == 405
-            || httpResponse?.statusCode == 501 {
-            httpResponse = await response(
-                for: request(method: "GET"))
+        var outcome = await response(
+            for: request(method: "HEAD"),
+            deadline: deadline)
+        if outcome.response?.statusCode == 405
+            || outcome.response?.statusCode == 501 {
+            outcome = await response(
+                for: request(method: "GET"),
+                deadline: deadline)
         }
-        return httpResponse
+        return outcome
     }
 
     private static func response(
-        for request: URLRequest
-    ) async -> HTTPURLResponse? {
-        guard let (_, response) = try? await
-            BrowserCookieSession.data(for: request)
-        else { return nil }
-        return response as? HTTPURLResponse
+        for request: URLRequest, deadline: Date?
+    ) async -> (response: HTTPURLResponse?,
+                cookieFetchTimedOut: Bool) {
+        do {
+            let (_, response) = try await
+                BrowserCookieSession.data(
+                    for: request, deadline: deadline)
+            return (response as? HTTPURLResponse, false)
+        } catch BrowserCookieSessionError
+            .cookieFetchTimedOut {
+            return (nil, true)
+        } catch {
+            return (nil, false)
+        }
     }
 
 }
