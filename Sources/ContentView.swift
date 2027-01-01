@@ -1317,6 +1317,12 @@ struct ScheduleTimeline: Equatable {
     var end: Date?
     var startIsLate: Bool = false
     var endIsLate: Bool = false
+    /// Whether this row's shown interval overlaps
+    /// another displayed row's interval. The row's
+    /// vertical line turns red for it; the red start
+    /// and end texts and dots keep meaning late, so
+    /// only the line carries the overlap.
+    var overlapsAnother: Bool = false
     /// The start / end clock texts and the spoken
     /// form, formatted once when the timeline is
     /// stacked, so drawing a row formats no dates.
@@ -1341,6 +1347,18 @@ struct ScheduleTimeline: Equatable {
             parts.append("終了 \(endText)")
         }
         self.accessibilityText = parts.joined(separator: "、")
+    }
+
+    /// Marks the overlap once the whole displayed
+    /// list is known, keeping the spoken form in
+    /// step so the overlap is not colour alone.
+    mutating func markOverlapping() {
+        guard !overlapsAnother else { return }
+        overlapsAnother = true
+        accessibilityText = accessibilityText.isEmpty
+            ? "ほかの予定と重なっています"
+            : accessibilityText
+                + "、ほかの予定と重なっています"
     }
 }
 
@@ -1560,7 +1578,57 @@ enum ScheduleTimelineCalculator {
                 freeTimes.append(freeTime)
             }
         }
+        markOverlaps(inputs: inputs, timelines: &timelines)
         return (timelines, freeTimes)
+    }
+
+    /// Marks every displayed interval that overlaps
+    /// another displayed interval, so both rows'
+    /// lines turn red. Only unstarted, running and
+    /// completed rows showing both a start and an
+    /// end take part: a single point has no line to
+    /// colour and never makes another row overlap,
+    /// and 今日はやらない・期限切れ show a scheduled
+    /// interval that never ran. Touching at an end
+    /// point, and a zero-length completion, overlap
+    /// nothing. The inputs are the displayed rows
+    /// only, so a finished row hidden by the display
+    /// setting takes no part.
+    private static func markOverlaps(
+        inputs: [ScheduleTimingInput],
+        timelines: inout [ScheduleTimeline?]
+    ) {
+        let intervals = inputs.indices.compactMap {
+            index -> (index: Int, start: Date, end: Date)? in
+            guard inputs[index].state != .skipped,
+                  let timeline = timelines[index],
+                  let start = timeline.start,
+                  let end = timeline.end,
+                  end > start
+            else { return nil }
+            return (index: index, start: start, end: end)
+        }.sorted {
+            $0.start != $1.start
+                ? $0.start < $1.start
+                : $0.index < $1.index
+        }
+        // Sweeping in start order, an interval
+        // overlaps an earlier one exactly when it
+        // starts before the latest end seen so far;
+        // that latest interval overlaps it too, and
+        // every earlier interval overlapping it was
+        // already marked against that latest end.
+        var latest: (index: Int, end: Date)?
+        for interval in intervals {
+            if let latest, interval.start < latest.end {
+                timelines[interval.index]?.markOverlapping()
+                timelines[latest.index]?.markOverlapping()
+            }
+            if latest == nil || interval.end > latest!.end {
+                latest = (index: interval.index,
+                          end: interval.end)
+            }
+        }
     }
 
     /// The summary line for the schedule list, from
@@ -6644,10 +6712,15 @@ struct ContentView: View {
             // finished entry is a near candidate by that
             // moment, so 混ざった表示 and そのまま place it
             // among the unfinished instead of behind them.
-            // Started entries come first in their current
-            // order in the other forms; in the schedule
-            // list (forceNear) they take their actual
-            // start's place like everything else. Entries
+            // Started entries come first in every form:
+            // in their current order in the other forms,
+            // and in the schedule list (forceNear) by
+            // their actual start, earliest first, so the
+            // timeline's start times read top to bottom
+            // whatever their scheduled starts were.
+            // Entries started in the same minute keep
+            // their current order; the order they were
+            // started in is not recorded. Entries
             // with no position time (an estimate-only or
             // dateless unstarted entry) are not near
             // candidates and keep their current order
@@ -6696,11 +6769,25 @@ struct ContentView: View {
                     ? (deadline ?? input.scheduledStart)
                     : deadline
             }
+            let startedEntries = entries.filter(\.isStarted)
             let started = forceNear
-                ? [] : entries.filter(\.isStarted)
-            let waiting = forceNear
-                ? entries
-                : entries.filter { !$0.isStarted }
+                ? startedEntries.enumerated().sorted {
+                    // A started entry always carries its
+                    // actual start; the distant past only
+                    // keeps a missing one first instead
+                    // of dropping the entry.
+                    let left = input(of: $0.element)
+                        .values.runningStartedAt
+                        ?? .distantPast
+                    let right = input(of: $1.element)
+                        .values.runningStartedAt
+                        ?? .distantPast
+                    return left != right
+                        ? left < right
+                        : $0.offset < $1.offset
+                }.map(\.element)
+                : startedEntries
+            let waiting = entries.filter { !$0.isStarted }
             entries = started + NearOrdering.ordered(
                 waiting,
                 rangeMinutes: settings.remainingNearMinutes,
@@ -21807,6 +21894,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.143", ["予定一覧では、開始中のものを一番上に実際の開始時刻順で表示するようにしました。", "予定一覧で時間帯が重なっているものは、右端の縦線を赤く表示するようにしました。"]),
         ("7.142", ["小説の登録直後や画面を開き直したときも、選んだ表示方法で表示するようにしました。", "診断記録に、先取りで新しく保存できたページ数を出すようにしました。", "診断記録に、更新に失敗した理由の内訳を出すようにしました。"]),
         ("7.141", ["『サイトを全更新する（裏）』を再開し、制限時間の中で進められる分だけ確認と先取りを行うようにしました。", "設定のデータ画面で、お掃除確認の計算中もスクロールできるようにしました。", "更新中のサイトを一覧で確認して止められるようにし、コンテンツ取得失敗の画面に取得した話数を表示するようにしました。"]),
         ("7.140", ["続き位置のURLが未確定の小説を辿る取得も、先取り件数の中で数えるようにしました。", "コンテンツ取得失敗の画面で更新中のとき、ぐるぐると『現在、コンテンツを更新しています。』を表示するようにしました。", "一括タグ付けで、選んだタグが付いているサイトを非表示にできるようにしました。"]),
@@ -24151,7 +24239,9 @@ struct ScheduleRow: View, Equatable {
                     if timeline.start != nil,
                        timeline.end != nil {
                         Rectangle()
-                            .fill(palette.secondary)
+                            .fill(timeline.overlapsAnother
+                                ? Color.red
+                                : palette.secondary)
                             .frame(width: 1)
                             .frame(maxHeight: .infinity)
                     }
