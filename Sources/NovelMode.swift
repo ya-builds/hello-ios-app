@@ -1236,8 +1236,23 @@ struct NovelProgress: Codable, Equatable {
     /// separate handling. Nil in older data.
     var anchorURLString: String? = nil
     var anchorEpisode: Int? = nil
+    /// 続き位置のURLは未確定: the reading
+    /// episode is known (imported by episode
+    /// number alone) but its page URL is not.
+    /// `urlString` then holds the base page URL
+    /// as a placeholder — a known page to walk
+    /// from — and no anchor is recorded. The
+    /// update check walks from a known page to
+    /// the episode and replaces `urlString` and
+    /// the anchor with the page it reaches.
+    /// Rides inside the progress record like the
+    /// anchor, so the database payload, backup /
+    /// restore and the settings reset carry it
+    /// with no separate handling. Nil in older
+    /// data and once the URL is decided.
+    var readingURLUndetermined: Bool? = nil
 
-    init(urlString: String, scrollY: Double = 0, scrollRatio: Double = 0, hasNext: Bool? = nil, updatedAt: Date? = nil, currentEpisode: Int? = nil, maxEpisode: Int? = nil, rememberedTotalEpisodes: Int? = nil, anchorURLString: String? = nil, anchorEpisode: Int? = nil) {
+    init(urlString: String, scrollY: Double = 0, scrollRatio: Double = 0, hasNext: Bool? = nil, updatedAt: Date? = nil, currentEpisode: Int? = nil, maxEpisode: Int? = nil, rememberedTotalEpisodes: Int? = nil, anchorURLString: String? = nil, anchorEpisode: Int? = nil, readingURLUndetermined: Bool? = nil) {
         self.urlString = urlString
         self.scrollY = scrollY
         self.scrollRatio = scrollRatio
@@ -1248,10 +1263,12 @@ struct NovelProgress: Codable, Equatable {
         self.rememberedTotalEpisodes = rememberedTotalEpisodes
         self.anchorURLString = anchorURLString
         self.anchorEpisode = anchorEpisode
+        self.readingURLUndetermined =
+            readingURLUndetermined
     }
 
     enum CodingKeys: String, CodingKey {
-        case urlString, scrollY, scrollRatio, hasNext, updatedAt, currentEpisode, maxEpisode, rememberedTotalEpisodes, anchorURLString, anchorEpisode
+        case urlString, scrollY, scrollRatio, hasNext, updatedAt, currentEpisode, maxEpisode, rememberedTotalEpisodes, anchorURLString, anchorEpisode, readingURLUndetermined
     }
 
     init(from decoder: Decoder) throws {
@@ -1266,6 +1283,7 @@ struct NovelProgress: Codable, Equatable {
         rememberedTotalEpisodes = try container.decodeIfPresent(Int.self, forKey: .rememberedTotalEpisodes)
         anchorURLString = try container.decodeIfPresent(String.self, forKey: .anchorURLString)
         anchorEpisode = try container.decodeIfPresent(Int.self, forKey: .anchorEpisode)
+        readingURLUndetermined = try container.decodeIfPresent(Bool.self, forKey: .readingURLUndetermined)
     }
 }
 
@@ -1405,7 +1423,384 @@ struct NovelReadDeletionResult: Equatable {
     var succeeded: Bool { failureReason == nil }
 }
 
+/// Diagnostic counters for the novel update /
+/// prefetch work, so a slow full update can be
+/// judged by how much judgement work it actually
+/// did instead of by feel. Plain counts since the
+/// last `reset()` (or launch); nothing here is
+/// stored, shown to the user, or used to decide
+/// behaviour. Thread-safe: judgements and
+/// fingerprints are counted from off-main work
+/// too, and other files may read a snapshot or
+/// record their own share (for example the
+/// pages an import traces back to the reading
+/// position, through `recordTracedPages`) so the
+/// counts cover the whole common update path,
+/// not only this file.
+enum NovelPerformanceCounters {
+    struct Snapshot: Equatable {
+        /// Previous/next judgements actually run
+        /// (the one judgement body in
+        /// `NovelLinkDetector`), cache hits aside.
+        var previousNextJudgements = 0
+        /// HTML judgements answered from the
+        /// remembered judgement instead of
+        /// judging the same HTML again.
+        var judgementCacheHits = 0
+        /// Login-screen judgements recorded
+        /// through `recordLoginJudgement()` by
+        /// the entrances wired to count (this
+        /// file, the extraction preparation and
+        /// the archive save entrance). This is a
+        /// subset of every assessment:
+        /// `LoginPageDetector.assessmentCount`
+        /// counts each `assess` itself, including
+        /// entrances that never record here, and
+        /// is the count the full-update
+        /// diagnostic line shows.
+        var loginJudgements = 0
+        /// HTML strings taken out of a web
+        /// archive, recorded by whichever file
+        /// takes them out (this file, the
+        /// extraction preparation, the archive
+        /// store's counted entrances).
+        var htmlExtractions = 0
+        /// Size/hash fingerprints calculated
+        /// (page HTML and extracted text),
+        /// recorded by whichever file calculates
+        /// them, the archive store's counted
+        /// entrances included.
+        var fingerprintCalculations = 0
+        /// Held episode-number countings run
+        /// (one per same-URL group counted), and
+        /// the registrations they covered.
+        var episodeNumbersRecalculations = 0
+        var episodeNumbersRecalculatedSites = 0
+        /// Connected episode-number derivations
+        /// (chain numbering) run.
+        var connectedEpisodeNumbersCalculations = 0
+        /// Pages traced while following relations
+        /// back to the reading position. The
+        /// tracing fetch itself is not part of
+        /// this file; whoever traces records each
+        /// page it follows here, so a full update
+        /// diagnostic can show the traced count
+        /// beside the judgement counts.
+        var tracedPages = 0
+        /// Domain-gate waits polled and gate
+        /// states written back, so a wait that
+        /// writes nothing while nothing changed
+        /// is visible as polls without writes.
+        var domainGatePolls = 0
+        var domainGateWrites = 0
+        /// Registration-list reloads attempted
+        /// during the counted span, by entrance,
+        /// and how many of them actually replaced
+        /// the in-memory list (the rest read the
+        /// database, found it unchanged, and
+        /// returned). A reload that runs every
+        /// few seconds during a bulk update
+        /// shows here instead of being guessed
+        /// at from the elapsed time.
+        var registrationReloadsForeground = 0
+        var registrationReloadsNotification = 0
+        var registrationReloadsDeletionFinalize = 0
+        var registrationReloadsOther = 0
+        var registrationReloadsApplied = 0
+        /// Database write entrances called, by
+        /// kind, plus the outermost transactions
+        /// actually committed. The kinds are the
+        /// entrances a site update uses: the
+        /// whole registration-list save, the
+        /// targeted check-metadata (timestamps)
+        /// write with the rows it really changed,
+        /// novel data (whole-store and named-site
+        /// forms), held episode numbers, the
+        /// saved-page catalogue, and contents
+        /// records. A kind called far more often
+        /// than the sites or pages it serves is
+        /// the duplicated write made visible;
+        /// committed transactions beyond the
+        /// named kinds are other domains' saves
+        /// (day records and the like) in the
+        /// same span.
+        var databaseTransactions = 0
+        var databaseLinkDataSaves = 0
+        var databaseCheckMetadataWrites = 0
+        var databaseCheckMetadataChangedRows = 0
+        var databaseNovelWholeSaves = 0
+        var databaseNovelSiteSaves = 0
+        var databaseNovelSiteSaveTargets = 0
+        var databaseEpisodeNumberSaves = 0
+        var databaseCatalogWrites = 0
+        var databaseCatalogWriteSuccesses = 0
+        var databaseContentsRecordWrites = 0
+        var databaseContentsRecords = 0
+        /// Domain-gate acquisitions: how many
+        /// waits there were, how long they took
+        /// in total and at most, and how many
+        /// ended without a slot (cancelled or
+        /// past the deadline). The wait runs
+        /// from entering `acquire` to taking
+        /// the slot, so an immediate slot counts
+        /// near zero and the one-second domain
+        /// interval shows in the total.
+        var domainGateAcquires = 0
+        var domainGateWaitSeconds = 0.0
+        var domainGateMaxWaitSeconds = 0.0
+        var domainGateAcquireFailures = 0
+        /// Domain-gated accesses by kind and by
+        /// site, counted when the slot is taken
+        /// (one gated fetch follows). The site
+        /// map is what makes accesses per site
+        /// readable: how many sites were entered
+        /// once, twice, or more, across check
+        /// and prefetch together. Ordinary-site
+        /// checks load outside the gate and are
+        /// not counted here.
+        var updateAccesses = 0
+        var prefetchAccesses = 0
+        var manualAccesses = 0
+        var contentsAccesses = 0
+        var pendingAccesses = 0
+        var refetchAccesses = 0
+        var titleAccesses = 0
+        var accessesBySite: [UUID: Int] = [:]
+    }
+
+    /// Which entrance re-read the registration
+    /// list. Diagnostic only; the reload itself
+    /// is the same one entrance whatever this
+    /// says.
+    enum RegistrationReloadSource {
+        case foreground, notification
+        case deletionFinalize, other
+    }
+
+    /// What a domain-gated access was for.
+    /// Diagnostic only, beside the fetch
+    /// priority that decides the order: the
+    /// priority alone cannot tell a contents
+    /// fetch from the check that asked for it.
+    enum SiteAccessKind {
+        case update, prefetch, manual
+        case contents, pending, refetch, title
+    }
+
+    private static let lock = NSLock()
+    private static var counts = Snapshot()
+
+    static func snapshot() -> Snapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return counts
+    }
+
+    static func reset() {
+        lock.lock()
+        counts = Snapshot()
+        lock.unlock()
+    }
+
+    private static func add(
+        _ change: (inout Snapshot) -> Void
+    ) {
+        lock.lock()
+        change(&counts)
+        lock.unlock()
+    }
+
+    static func recordPreviousNextJudgement() {
+        add { $0.previousNextJudgements += 1 }
+    }
+
+    static func recordJudgementCacheHit() {
+        add { $0.judgementCacheHits += 1 }
+    }
+
+    static func recordLoginJudgement() {
+        add { $0.loginJudgements += 1 }
+    }
+
+    static func recordHTMLExtraction() {
+        add { $0.htmlExtractions += 1 }
+    }
+
+    static func recordFingerprintCalculation() {
+        add { $0.fingerprintCalculations += 1 }
+    }
+
+    static func recordEpisodeNumbersRecalculation(
+        sites: Int
+    ) {
+        add {
+            $0.episodeNumbersRecalculations += 1
+            $0.episodeNumbersRecalculatedSites += sites
+        }
+    }
+
+    static func recordConnectedEpisodeNumbersCalculation() {
+        add {
+            $0.connectedEpisodeNumbersCalculations += 1
+        }
+    }
+
+    /// Records pages followed while tracing
+    /// relations back to the reading position:
+    /// one per page traced, however the tracing
+    /// entrance is entered. This only counts;
+    /// the tracing itself stays in the common
+    /// update processing, never in a bulk-only
+    /// path.
+    static func recordTracedPages(_ count: Int = 1) {
+        guard count > 0 else { return }
+        add { $0.tracedPages += count }
+    }
+
+    static func recordDomainGatePoll() {
+        add { $0.domainGatePolls += 1 }
+    }
+
+    static func recordDomainGateWrite() {
+        add { $0.domainGateWrites += 1 }
+    }
+
+    static func recordRegistrationReload(
+        source: RegistrationReloadSource,
+        applied: Bool
+    ) {
+        add {
+            switch source {
+            case .foreground:
+                $0.registrationReloadsForeground += 1
+            case .notification:
+                $0.registrationReloadsNotification += 1
+            case .deletionFinalize:
+                $0.registrationReloadsDeletionFinalize += 1
+            case .other:
+                $0.registrationReloadsOther += 1
+            }
+            if applied {
+                $0.registrationReloadsApplied += 1
+            }
+        }
+    }
+
+    static func recordDatabaseTransaction() {
+        add { $0.databaseTransactions += 1 }
+    }
+
+    static func recordDatabaseLinkDataSave() {
+        add { $0.databaseLinkDataSaves += 1 }
+    }
+
+    static func recordDatabaseCheckMetadataWrite(
+        changedRows: Int
+    ) {
+        add {
+            $0.databaseCheckMetadataWrites += 1
+            $0.databaseCheckMetadataChangedRows +=
+                changedRows
+        }
+    }
+
+    static func recordDatabaseNovelWholeSave() {
+        add { $0.databaseNovelWholeSaves += 1 }
+    }
+
+    static func recordDatabaseNovelSiteSave(
+        targets: Int
+    ) {
+        add {
+            $0.databaseNovelSiteSaves += 1
+            $0.databaseNovelSiteSaveTargets += targets
+        }
+    }
+
+    static func recordDatabaseEpisodeNumberSave() {
+        add { $0.databaseEpisodeNumberSaves += 1 }
+    }
+
+    static func recordDatabaseCatalogWrite(
+        succeeded: Bool
+    ) {
+        add {
+            $0.databaseCatalogWrites += 1
+            if succeeded {
+                $0.databaseCatalogWriteSuccesses += 1
+            }
+        }
+    }
+
+    static func recordDatabaseContentsRecordWrite(
+        records: Int
+    ) {
+        add {
+            $0.databaseContentsRecordWrites += 1
+            $0.databaseContentsRecords += records
+        }
+    }
+
+    /// One domain-gate wait ending, with the
+    /// site and kind it was for when the slot
+    /// was taken. A wait that ends without a
+    /// slot counts as a failure and no access:
+    /// nothing was fetched.
+    static func recordDomainGateAcquire(
+        waitSeconds: Double, acquired: Bool,
+        siteID: UUID?, kind: SiteAccessKind
+    ) {
+        add {
+            $0.domainGateAcquires += 1
+            $0.domainGateWaitSeconds += waitSeconds
+            $0.domainGateMaxWaitSeconds = max(
+                $0.domainGateMaxWaitSeconds,
+                waitSeconds)
+            guard acquired else {
+                $0.domainGateAcquireFailures += 1
+                return
+            }
+            switch kind {
+            case .update: $0.updateAccesses += 1
+            case .prefetch: $0.prefetchAccesses += 1
+            case .manual: $0.manualAccesses += 1
+            case .contents: $0.contentsAccesses += 1
+            case .pending: $0.pendingAccesses += 1
+            case .refetch: $0.refetchAccesses += 1
+            case .title: $0.titleAccesses += 1
+            }
+            if let siteID {
+                $0.accessesBySite[siteID, default: 0] += 1
+            }
+        }
+    }
+}
+
 // MARK: - Novel store
+
+/// The novel settings alone, as an observable
+/// slice of `NovelStore`: the novel bar and the
+/// settings screens read only the settings, so
+/// they observe this instead of the whole store
+/// and a full update changing hundreds of other
+/// sites' episode numbers no longer redraws
+/// them. Updated only when the settings value
+/// actually changes (see `NovelStore.settings`).
+@MainActor
+final class NovelSettingsObservation:
+    ObservableObject {
+    @Published private(set) var settings: NovelSettings
+
+    init(_ settings: NovelSettings) {
+        self.settings = settings
+    }
+
+    func update(_ settings: NovelSettings) {
+        if self.settings != settings {
+            self.settings = settings
+        }
+    }
+}
 
 @MainActor
 final class NovelStore: ObservableObject {
@@ -1414,106 +1809,146 @@ final class NovelStore: ObservableObject {
     @Published private(set) var settings: NovelSettings {
         didSet {
             saveSettings()
-            judgementStateVersion += 1
+            // Only an actual settings change moves
+            // the version a remembered judgement is
+            // keyed by; assigning the same value
+            // (a reset landing on the initial
+            // value) must not throw the remembered
+            // judgement away.
+            if settings != oldValue {
+                settingsVersion += 1
+                settingsObservation.update(settings)
+            }
         }
     }
-    /// Reading positions. Not @Published: while
-    /// reading, the scroll position is saved every
-    /// few seconds, and publishing each save
-    /// redrew the whole reading screen (toolbar
-    /// menu included) under the reader. A change
-    /// that moves a position (page, episode,
-    /// has-next, totals, added/removed site) still
-    /// publishes through objectWillChange; a
-    /// scroll-only save (scrollY / ratio / time)
-    /// is written to storage silently.
+    /// Bumped when the settings value actually
+    /// changes. The HTML judgement cache keys on
+    /// this instead of comparing the whole
+    /// settings value (every domain's wordings
+    /// and markers) on every judgement, and
+    /// instead of a version that also moved
+    /// whenever any site's position, chains or
+    /// saved pages changed mid-work, which made
+    /// the cache miss exactly between the steps
+    /// of one page's processing.
+    private(set) var settingsVersion = 0
+    /// The settings-only observation slice (see
+    /// `NovelSettingsObservation`).
+    let settingsObservation: NovelSettingsObservation
+    /// Reading positions. Not @Published, and a
+    /// position change sends no objectWillChange
+    /// either: while reading, the scroll position
+    /// is saved every few seconds, and publishing
+    /// each save redrew the whole reading screen
+    /// (toolbar menu included) under the reader.
+    /// No screen reads the position itself live:
+    /// the list and the novel bar read the held
+    /// episode numbers (published when they
+    /// change), the bar's episode and links come
+    /// from the reading controller, and the
+    /// settings screens read the settings. A
+    /// position change during a full update
+    /// therefore redraws neither the list nor
+    /// the reading screen; the numbers it moves
+    /// still publish through
+    /// `episodeNumbersByItem`.
     private var progressStorage:
         [String: NovelProgress] = [:] {
         didSet {
             noteNovelDataChanged(
+                kind: .progress,
                 old: oldValue, new: progressStorage)
         }
     }
     private(set) var progressByItem:
         [String: NovelProgress] {
         get { progressStorage }
-        set {
-            if Self.progressChangeIsVisible(
-                from: progressStorage, to: newValue) {
-                objectWillChange.send()
-            }
-            progressStorage = newValue
-        }
+        set { progressStorage = newValue }
     }
-    private static func progressChangeIsVisible(
-        from old: [String: NovelProgress],
-        to new: [String: NovelProgress]
-    ) -> Bool {
-        guard old.count == new.count else { return true }
-        for (key, value) in new {
-            guard let before = old[key] else {
-                return true
-            }
-            if before.urlString != value.urlString
-                || before.hasNext != value.hasNext
-                || before.currentEpisode
-                    != value.currentEpisode
-                || before.maxEpisode
-                    != value.maxEpisode
-                || before.rememberedTotalEpisodes
-                    != value.rememberedTotalEpisodes
-                || before.anchorURLString
-                    != value.anchorURLString
-                || before.anchorEpisode
-                    != value.anchorEpisode {
-                return true
-            }
-        }
-        return false
-    }
-    @Published private(set) var episodeListsByItem: [String: [String]] {
+    /// Remembered episode lists. Not @Published:
+    /// no screen reads the lists live (episode
+    /// jumps ask `episodeList(for:)` when they
+    /// open), so a list change during an update
+    /// must not redraw the site list or the
+    /// reading screen.
+    private(set) var episodeListsByItem: [String: [String]] {
         didSet {
             if !noteNovelDataChanged(
+                kind: .episodeLists,
                 old: oldValue, new: episodeListsByItem
             ).isEmpty {
                 parsedEpisodeListCache = [:]
+                parsedEpisodeListKeysCache = [:]
             }
         }
     }
     /// Previous/next relations as ordered segments, with
     /// the pages known to have no previous / no next.
     /// Saved together with position and episode lists.
-    @Published private(set) var episodeChainsByItem:
+    /// Not @Published: the site list never reads
+    /// the relations (its numbers come from
+    /// `episodeNumbersByItem`), and the one live
+    /// reader, the reading controller adopting a
+    /// newly recorded next link for the page being
+    /// read, is told through
+    /// `episodeChainsChangedSubject` with the
+    /// registrations that actually changed, so a
+    /// relation recorded for another site during
+    /// a full update neither redraws the list
+    /// nor wakes the reading screen.
+    private(set) var episodeChainsByItem:
         [String: [[String]]] {
         didSet {
-            noteNovelDataChanged(
+            let changed = noteNovelDataChanged(
+                kind: .chains,
                 old: oldValue, new: episodeChainsByItem)
+            if !changed.isEmpty {
+                episodeChainsChangedSubject.send(changed)
+            }
         }
     }
-    @Published private(set) var episodeChainStartsByItem:
+    private(set) var episodeChainStartsByItem:
         [String: [String]] {
         didSet {
             noteNovelDataChanged(
+                kind: .chainStarts,
                 old: oldValue,
                 new: episodeChainStartsByItem)
         }
     }
-    @Published private(set) var episodeChainEndsByItem:
+    private(set) var episodeChainEndsByItem:
         [String: [String]] {
         didSet {
             noteNovelDataChanged(
+                kind: .chainEnds,
                 old: oldValue,
                 new: episodeChainEndsByItem)
         }
     }
+    /// Registrations whose previous/next chains
+    /// actually changed, by dictionary key. The
+    /// reading controller listens and adopts the
+    /// recorded links only when its own work (or
+    /// a same-URL registration of it) is named.
+    let episodeChainsChangedSubject =
+        PassthroughSubject<Set<String>, Never>()
     /// Bumped whenever saved episode pages change through
-    /// fetching (prefetch), so list / card rows recompute
-    /// the episode numbers right away. The numbers are
-    /// derived from the saved pages on disk, which are
-    /// not themselves @Published, so without this the
-    /// rows kept showing the pre-fetch numbers until the
-    /// list was rebuilt for another reason.
-    @Published private(set) var savedPagesVersion = 0
+    /// fetching (prefetch). Not @Published: the
+    /// list / card rows read the held episode
+    /// numbers, which publish when they change,
+    /// so publishing this version only redrew
+    /// the whole list (and the reading screen)
+    /// once per fetched page for a value no row
+    /// reads. The one live reader, the reading
+    /// controller switching to body text that
+    /// arrived behind the shown page, is told
+    /// through `savedPagesChangedSubject` with
+    /// the registrations that changed (nil when
+    /// every site may have changed), and ignores
+    /// changes for other works.
+    private(set) var savedPagesVersion = 0
+    let savedPagesChangedSubject =
+        PassthroughSubject<Set<UUID>?, Never>()
     /// Episode numbers held in the database
     /// (`novel_episode_numbers`), by registration ID.
     /// The list / card rows read only this: no folder
@@ -1527,6 +1962,31 @@ final class NovelStore: ObservableObject {
     /// until its next save or read writes one.
     @Published private(set) var episodeNumbersByItem:
         [String: NovelEpisodeNumbersRecord] = [:]
+    /// Registrations whose held episode numbers
+    /// actually changed (nil when every site may
+    /// have changed: a reload, an import clear).
+    /// The reading controller listens and follows
+    /// only its own work's numbers, so another
+    /// site's numbers changing during a full
+    /// update neither redraws the novel bar nor
+    /// replaces the page being shown; the bar's
+    /// own total still follows its site.
+    let episodeNumbersChangedSubject =
+        PassthroughSubject<Set<UUID>?, Never>()
+    /// A reading position whose URL was
+    /// undetermined has just been decided by
+    /// walking from a known page, naming the
+    /// registration. The reading controller
+    /// listens and, only when its screen still
+    /// shows the fixed failure content for a
+    /// different page, returns that screen to
+    /// the ordinary display processing. This
+    /// is not a general progress change signal:
+    /// the progress record itself stays
+    /// unpublished, so scroll saving never
+    /// redraws the reading screen.
+    let readingURLResolvedSubject =
+        PassthroughSubject<UUID, Never>()
     /// How many times the user themselves moved the
     /// reading position (opening / scrolling an episode
     /// page), per item. Update processing snapshots the
@@ -1534,14 +1994,57 @@ final class NovelStore: ObservableObject {
     /// this has not moved, so a manual move during an
     /// update is never overwritten by the restore.
     private var manualPositionRevisionByItem: [String: Int] = [:]
-    /// Bumped whenever the material a previous/next
-    /// judgement reads besides the page itself and
-    /// the settings changes (reading position,
-    /// episode list, previous/next chains and their
-    /// start/end marks). The HTML judgement cache
-    /// keys on it, so a cached judgement is only
-    /// reused while that material stands still.
-    private(set) var judgementStateVersion = 0
+    /// Which novel-data dictionary a change
+    /// belongs to, for the per-registration
+    /// versions below.
+    enum NovelDataKind: String {
+        case progress
+        case episodeLists
+        case chains
+        case chainStarts
+        case chainEnds
+    }
+    /// The registrations one in-flight mutation
+    /// is about to touch, named by the mutating
+    /// entrance through `mutateNovelData`. The
+    /// dictionaries' didSet then compares only
+    /// those registrations instead of every
+    /// registration's value (hundreds of sites,
+    /// each chain a whole work's episode URLs)
+    /// on every single page's relation record.
+    /// Nil for a whole-dictionary replacement
+    /// (reload, import), which compares whole,
+    /// as before.
+    private var novelDataChangeHint: Set<String>?
+    /// Version per registration and dictionary,
+    /// bumped only when that registration's
+    /// value in that dictionary actually
+    /// changes. Caches over one site's chains
+    /// key on its chain version, so another
+    /// site's change (or this site's position
+    /// change) does not throw them away.
+    private var novelDataVersionByKey: [String: Int] = [:]
+
+    func novelDataVersion(
+        kind: NovelDataKind, key: String
+    ) -> Int {
+        novelDataVersionByKey[
+            kind.rawValue + "|" + key] ?? 0
+    }
+
+    /// Runs one mutation that touches only the
+    /// named registrations, so the changed-key
+    /// judgement in didSet compares those alone.
+    /// The hint is restored afterwards, so
+    /// nested mutations keep their own scope.
+    func mutateNovelData(
+        keys: Set<String>, _ change: () -> Void
+    ) {
+        let previous = novelDataChangeHint
+        novelDataChangeHint = keys
+        change()
+        novelDataChangeHint = previous
+    }
     /// Episode-numbers refresh requests not yet
     /// counted, by registration ID. Requests for
     /// one site coalesce here and are counted once
@@ -1604,6 +2107,41 @@ final class NovelStore: ObservableObject {
     /// registration snapshot is reloaded.
     private var parsedEpisodeListCache:
         [String: [URL]] = [:]
+    /// Normalised page keys of the parsed
+    /// episode lists above, beside them, so
+    /// asking whether a page is in the list
+    /// (judgement material) does not
+    /// re-normalise every episode URL of the
+    /// work on every judgement. Cleared with
+    /// the parsed lists.
+    private var parsedEpisodeListKeysCache:
+        [String: [String]] = [:]
+    /// Normalised page keys of one site's held
+    /// chains, remembered against that site's
+    /// chain version: recording a relation
+    /// merges into the chains without
+    /// re-normalising every episode URL the
+    /// work already holds, and a relation that
+    /// already stands is recognised from the
+    /// remembered keys alone. One entry per
+    /// site, replaced when its chains change
+    /// through an entrance that did not carry
+    /// the keys with it.
+    private struct ChainKeysCacheEntry {
+        var version: Int
+        /// Whether the held chains already stand
+        /// in merged form, so a segment that
+        /// already stands adjacently in them
+        /// changes nothing and the merge itself
+        /// can be skipped.
+        var isMergedForm: Bool
+        var keysBySegment: [[String]]
+        /// Page key -> (segment, position) of its
+        /// first standing place in the chains.
+        var positionByKey: [String: (Int, Int)]
+    }
+    private var chainKeysCache:
+        [String: ChainKeysCacheEntry] = [:]
     /// Running unified update checks by site and
     /// checked page, so the same episode is never
     /// checked twice at once: a second entrance
@@ -1626,6 +2164,30 @@ final class NovelStore: ObservableObject {
     /// 判定待ち.
     private var pendingUpdateJudgements:
         [String: UUID] = [:]
+    /// What is carried from the update check's
+    /// fetch to its queued half, by extraction
+    /// job: only the page HTML's fingerprint
+    /// already calculated there, so the queued
+    /// half does not hash the HTML again for
+    /// the changed-or-not judgement or the
+    /// changed page's save. The HTML itself
+    /// and the login judgement over it are
+    /// not carried: retaining the HTML would
+    /// hold a page body in memory for every
+    /// queued job, so the queued half's
+    /// preparation still takes the HTML out
+    /// of the staged archive and judges login
+    /// over it, as it does for a job that
+    /// outlived the process (which simply
+    /// calculates the fingerprint there too).
+    /// Memory only.
+    struct CarriedFetchedPageJudgement {
+        var pageURL: URL
+        var htmlFingerprint:
+            PageArchiveStore.ContentFingerprint
+    }
+    private var carriedFetchedPageJudgements:
+        [UUID: CarriedFetchedPageJudgement] = [:]
     /// Generation per site and checked page,
     /// bumped when a check for that page starts:
     /// an older check that finishes late must not
@@ -1642,6 +2204,10 @@ final class NovelStore: ObservableObject {
         pendingUpdateJudgements =
             pendingUpdateJudgements.filter {
                 presentJobIDs.contains($0.value)
+            }
+        carriedFetchedPageJudgements =
+            carriedFetchedPageJudgements.filter {
+                presentJobIDs.contains($0.key)
             }
     }
 
@@ -1726,6 +2292,81 @@ final class NovelStore: ObservableObject {
     /// means the first episode.
     func baseEpisode(for item: LinkItem) -> Int {
         max(1, item.baseEpisode ?? 1)
+    }
+
+    /// 続き位置のURLは未確定かどうか, the one
+    /// judgement every entrance shares: the
+    /// episode is known but its page URL is not.
+    /// True when the progress record carries the
+    /// undetermined mark, and also for a record
+    /// imported before the mark existed whose
+    /// reading URL (or anchor) is the base page
+    /// URL while its episode differs from the
+    /// base page's episode — one URL cannot be
+    /// two episodes, so that record names no
+    /// page. Such records are never rewritten by
+    /// a conversion; they are only judged here,
+    /// and the update check walking from a known
+    /// page is what decides the URL.
+    func readingURLUndetermined(
+        for item: LinkItem
+    ) -> Bool {
+        guard let progress = progress(for: item)
+        else { return false }
+        return readingURLUndetermined(
+            progress: progress, for: item)
+    }
+
+    func readingURLUndetermined(
+        progress: NovelProgress, for item: LinkItem
+    ) -> Bool {
+        if progress.readingURLUndetermined == true {
+            return true
+        }
+        guard let base = baseURL(for: item) else {
+            return false
+        }
+        let baseKey = PageArchiveStore
+            .normalizedURLKey(base)
+        let baseEpisode = baseEpisode(for: item)
+        if let episode = progress.currentEpisode,
+           episode != baseEpisode,
+           let url = URL(string: progress.urlString),
+           PageArchiveStore.normalizedURLKey(url)
+               == baseKey {
+            return true
+        }
+        if let anchorEpisode = progress.anchorEpisode,
+           anchorEpisode != baseEpisode,
+           let anchorURLString =
+               progress.anchorURLString,
+           let anchorURL = URL(
+               string: anchorURLString),
+           PageArchiveStore.normalizedURLKey(
+               anchorURL) == baseKey {
+            return true
+        }
+        return false
+    }
+
+    /// Whether an anchor record may seed episode
+    /// numbering / name its episode: never when
+    /// the reading URL is undetermined, because
+    /// the anchor then either does not exist or
+    /// is the contradictory base-page record.
+    private func usableAnchor(
+        progress: NovelProgress, for item: LinkItem
+    ) -> (url: URL, episode: Int)? {
+        guard !readingURLUndetermined(
+            progress: progress, for: item),
+            let anchorURLString =
+                progress.anchorURLString,
+            let anchorEpisode = progress.anchorEpisode,
+            anchorEpisode >= 1,
+            let anchorURL = URL(
+                string: anchorURLString)
+        else { return nil }
+        return (anchorURL, anchorEpisode)
     }
 
     /// The contents pages, registered separately (in
@@ -1961,7 +2602,8 @@ final class NovelStore: ObservableObject {
         guard let token = await NovelDomainGate.acquire(
             host: host, settings: settings,
             priority: priority, mode: mode,
-            deadline: deadline)
+            deadline: deadline, siteID: item.id,
+            accessKind: .contents)
         else { return .failed }
         defer {
             NovelDomainGate.release(
@@ -2015,9 +2657,14 @@ final class NovelStore: ObservableObject {
                    .isErrorStatus(status) {
                 return .failed
             }
-            if LoginPageDetector.assess(
-                url: loaded.finalURL,
-                html: loaded.html).isLikelyLoginPage {
+            let loginAssessment = await Task.detached(
+                priority: .userInitiated
+            ) {
+                NovelLinkDetector.loginAssessment(
+                    url: loaded.finalURL,
+                    html: loaded.html)
+            }.value
+            if loginAssessment.isLikelyLoginPage {
                 return .failed
             }
             return .saved(
@@ -2420,6 +3067,7 @@ final class NovelStore: ObservableObject {
     /// registration to another (duplication). Saved
     /// pages are shared, so they are not copied.
     func duplicateProgress(from sourceID: UUID, to targetID: UUID) {
+        mutateNovelData(keys: [targetID.uuidString]) {
         updateNovelData(siteIDs: [targetID]) {
             progressByItem[targetID.uuidString] =
                 progressByItem[sourceID.uuidString]
@@ -2431,6 +3079,7 @@ final class NovelStore: ObservableObject {
                 episodeChainStartsByItem[sourceID.uuidString]
             episodeChainEndsByItem[targetID.uuidString] =
                 episodeChainEndsByItem[sourceID.uuidString]
+        }
         }
         CoreDatabase.copyNovelContentsRecords(
             from: sourceID, to: targetID)
@@ -2504,9 +3153,14 @@ final class NovelStore: ObservableObject {
         var requestedAt: Date
     }
 
-    func noteSavedPagesChanged(for item: LinkItem? = nil) {
+    func noteSavedPagesChanged(
+        for item: LinkItem? = nil,
+        refreshNumbers: Bool = true
+    ) {
         savedPagesVersion += 1
-        if let item {
+        savedPagesChangedSubject.send(
+            item.map { [$0.id] })
+        if let item, refreshNumbers {
             refreshEpisodeNumbers(for: item)
         }
     }
@@ -2801,6 +3455,7 @@ final class NovelStore: ObservableObject {
         recordsPageIncrease: Bool = true
     ) {
         savedPagesVersion += 1
+        savedPagesChangedSubject.send(ids)
         guard let ids else {
             refreshAllEpisodeNumbers()
             return
@@ -3061,6 +3716,9 @@ final class NovelStore: ObservableObject {
         requestedAt: Date
     ) {
         guard !group.isEmpty else { return }
+        NovelPerformanceCounters
+            .recordEpisodeNumbersRecalculation(
+                sites: group.count)
         let (contentsKeys, entryByKey) =
             catalogueEntries(group: group)
         let savedKeys = Set(entryByKey.keys)
@@ -3087,7 +3745,16 @@ final class NovelStore: ObservableObject {
                     $0 == baseEpisode(for: target)
                 })
                 : nil
-            let current = progress
+            // An undetermined reading URL names no
+            // page: the placeholder is the base
+            // page, whose chain number must not
+            // stand for the reading episode. The
+            // list shows the recorded episode.
+            let current = progress.flatMap {
+                readingURLUndetermined(
+                    progress: $0, for: target)
+                    ? $0.currentEpisode : nil
+            } ?? progress
                 .flatMap { URL(string: $0.urlString) }
                 .flatMap {
                     numbers?[PageArchiveStore
@@ -3118,7 +3785,11 @@ final class NovelStore: ObservableObject {
                knownReached
                    > (held.rememberedTotalEpisodes ?? 0) {
                 held.rememberedTotalEpisodes = knownReached
-                progressByItem[target.id.uuidString] = held
+                mutateNovelData(
+                    keys: [target.id.uuidString]) {
+                    progressByItem[
+                        target.id.uuidString] = held
+                }
                 progress = held
             }
             let remembered =
@@ -3308,6 +3979,7 @@ final class NovelStore: ObservableObject {
         }
         pendingEpisodeNumberWrites.updateValue(
             record, forKey: id)
+        episodeNumbersChangedSubject.send([id])
         schedulePendingWorkFlush()
     }
 
@@ -3345,13 +4017,12 @@ final class NovelStore: ObservableObject {
     private init() {
         // Settings stay in UserDefaults; reading position and
         // episode lists are centre data in the database.
-        if let decoded = StoredJSON.load(
+        let loadedSettings = StoredJSON.load(
             NovelSettings.self, key: Self.settingsKey,
-            defaults: .standard) {
-            settings = decoded
-        } else {
-            settings = NovelSettings()
-        }
+            defaults: .standard) ?? NovelSettings()
+        settings = loadedSettings
+        settingsObservation =
+            NovelSettingsObservation(loadedSettings)
         let novel = CoreDatabase.loadNovelData()
         progressStorage = novel.progressByItem
         episodeListsByItem = novel.episodeListsByItem
@@ -3522,6 +4193,7 @@ final class NovelStore: ObservableObject {
             CoreDatabase.loadNovelEpisodeNumbers()
         if episodeNumbersByItem != numbers {
             episodeNumbersByItem = numbers
+            episodeNumbersChangedSubject.send(nil)
         }
     }
 
@@ -3532,17 +4204,31 @@ final class NovelStore: ObservableObject {
     /// whose merged chain already stood, a scroll
     /// save landing on the same values) writes
     /// nothing at all. Returns the changed keys.
+    /// When the mutating entrance named the
+    /// registrations it touched
+    /// (`mutateNovelData`), only those are
+    /// compared: a single page's relation record
+    /// no longer compares every registration's
+    /// chains (each a whole work's episode URLs)
+    /// to learn that one site changed. A
+    /// whole-dictionary replacement names no
+    /// hint and compares whole, as before.
     @discardableResult
     private func noteNovelDataChanged<Value: Equatable>(
+        kind: NovelDataKind,
         old: [String: Value], new: [String: Value]
     ) -> Set<String> {
         var changed: Set<String> = []
-        for key in Set(old.keys).union(new.keys)
-        where old[key] != new[key] {
+        let keys = novelDataChangeHint
+            ?? Set(old.keys).union(new.keys)
+        for key in keys where old[key] != new[key] {
             changed.insert(key)
         }
         guard !changed.isEmpty else { return changed }
-        judgementStateVersion += 1
+        for key in changed {
+            novelDataVersionByKey[
+                kind.rawValue + "|" + key, default: 0] += 1
+        }
         novelDataDirtyKeys.formUnion(changed)
         if !suppressNovelSave {
             schedulePendingWorkFlush()
@@ -3620,7 +4306,12 @@ final class NovelStore: ObservableObject {
         // deleted registrations goes with them, so a
         // later flush cannot write their numbers or
         // stamp back.
+        let numbersRemoved = ids.filter {
+            episodeNumbersByItem[$0.uuidString] != nil
+        }
         suppressNovelSave = true
+        mutateNovelData(
+            keys: Set(ids.map(\.uuidString))) {
         for id in ids {
             progressByItem.removeValue(forKey: id.uuidString)
             episodeListsByItem.removeValue(forKey: id.uuidString)
@@ -3637,8 +4328,16 @@ final class NovelStore: ObservableObject {
             pendingOrdinaryPageIncreaseStamps[id] = nil
             pendingEpisodeNumberWrites[id] = nil
             parsedEpisodeListCache[id.uuidString] = nil
+            parsedEpisodeListKeysCache[
+                id.uuidString] = nil
+            chainKeysCache[id.uuidString] = nil
+        }
         }
         suppressNovelSave = false
+        if !numbersRemoved.isEmpty {
+            episodeNumbersChangedSubject
+                .send(numbersRemoved)
+        }
     }
 
     /// Applies a change to both halves, then saves
@@ -3704,6 +4403,7 @@ final class NovelStore: ObservableObject {
         groupCache = (now, items)
         rebuildRegistrationIndex(items: items, at: now)
         parsedEpisodeListCache = [:]
+        parsedEpisodeListKeysCache = [:]
         return items
     }
 
@@ -3778,7 +4478,10 @@ final class NovelStore: ObservableObject {
         guard urls.count >= episodeList(for: itemID).count else { return }
         let strings = urls.map(\.absoluteString)
         if episodeListsByItem[itemID.uuidString] != strings {
-            episodeListsByItem[itemID.uuidString] = strings
+            mutateNovelData(keys: [itemID.uuidString]) {
+                episodeListsByItem[
+                    itemID.uuidString] = strings
+            }
         }
     }
 
@@ -3793,21 +4496,44 @@ final class NovelStore: ObservableObject {
     /// keep the first-seen link for storage; ordering
     /// judgements detect the conflict separately and
     /// answer "unknown" instead of guessing.
+    static func chainKey(of string: String) -> String {
+        URL(string: string).map(
+            PageArchiveStore.normalizedPageKey) ?? string
+    }
+
     static func mergedChains(
         _ segments: [[String]]
     ) -> [[String]] {
+        mergedChainsWithKeys(
+            segments,
+            keysBySegment: segments.map {
+                $0.map(chainKey(of:))
+            }).chains
+    }
+
+    /// The same merge, with the segments' page
+    /// keys already known and the merged
+    /// segments' keys returned beside them, so
+    /// recording one relation into a work's
+    /// held chains neither re-normalises every
+    /// episode URL the work holds nor loses the
+    /// keys for the next record. One merge body
+    /// either way, so the two entrances cannot
+    /// drift apart.
+    static func mergedChainsWithKeys(
+        _ segments: [[String]],
+        keysBySegment: [[String]]
+    ) -> (chains: [[String]],
+          keysBySegment: [[String]]) {
         var order: [String] = []
         var display: [String: String] = [:]
         var nextByKey: [String: String] = [:]
         var previousByKey: [String: String] = [:]
-        func key(of string: String) -> String {
-            URL(string: string).map(
-                PageArchiveStore.normalizedPageKey) ?? string
-        }
-        for segment in segments {
+        for (segment, segmentKeys) in zip(
+            segments, keysBySegment) {
             var previousKey: String?
-            for string in segment {
-                let pageKey = key(of: string)
+            for (string, pageKey) in zip(
+                segment, segmentKeys) {
                 if display[pageKey] == nil {
                     display[pageKey] = string
                     order.append(pageKey)
@@ -3825,18 +4551,24 @@ final class NovelStore: ObservableObject {
         }
         var visited: Set<String> = []
         var result: [[String]] = []
+        var resultKeys: [[String]] = []
         func walk(from start: String) {
             var segment: [String] = []
+            var segmentKeys: [String] = []
             var current: String? = start
             while let pageKey = current,
                   !visited.contains(pageKey) {
                 visited.insert(pageKey)
                 if let string = display[pageKey] {
                     segment.append(string)
+                    segmentKeys.append(pageKey)
                 }
                 current = nextByKey[pageKey]
             }
-            if !segment.isEmpty { result.append(segment) }
+            if !segment.isEmpty {
+                result.append(segment)
+                resultKeys.append(segmentKeys)
+            }
         }
         for pageKey in order where previousByKey[pageKey] == nil {
             walk(from: pageKey)
@@ -3847,7 +4579,52 @@ final class NovelStore: ObservableObject {
         for pageKey in order where !visited.contains(pageKey) {
             walk(from: pageKey)
         }
-        return result
+        return (result, resultKeys)
+    }
+
+    /// The remembered page keys of one site's
+    /// held chains, built once per chain version
+    /// and reused by every relation record until
+    /// the chains change through another
+    /// entrance.
+    private func chainKeysEntry(
+        key: String, chains: [[String]]
+    ) -> ChainKeysCacheEntry {
+        let version = novelDataVersion(
+            kind: .chains, key: key)
+        if let cached = chainKeysCache[key],
+           cached.version == version {
+            return cached
+        }
+        let keysBySegment = chains.map {
+            $0.map(Self.chainKey(of:))
+        }
+        let entry = ChainKeysCacheEntry(
+            version: version,
+            isMergedForm: Self.mergedChainsWithKeys(
+                chains, keysBySegment: keysBySegment
+            ).chains == chains,
+            keysBySegment: keysBySegment,
+            positionByKey: Self.chainPositions(
+                keysBySegment: keysBySegment))
+        chainKeysCache[key] = entry
+        return entry
+    }
+
+    private static func chainPositions(
+        keysBySegment: [[String]]
+    ) -> [String: (Int, Int)] {
+        var positions: [String: (Int, Int)] = [:]
+        for (segmentIndex, segmentKeys)
+            in keysBySegment.enumerated() {
+            for (position, pageKey)
+                in segmentKeys.enumerated()
+            where positions[pageKey] == nil {
+                positions[pageKey] =
+                    (segmentIndex, position)
+            }
+        }
+        return positions
     }
 
     /// Records the previous/next relations of an episode
@@ -3859,10 +4636,17 @@ final class NovelStore: ObservableObject {
     /// have missed it (wordings not registered yet), so
     /// it is judged again next time. Finding a link
     /// clears any old mark.
+    /// Returns whether the held chains actually
+    /// changed, so a caller holding judgement
+    /// material captured before the record (the
+    /// shown page's chained episode number) can
+    /// tell whether that material still stands
+    /// or the number must be counted again.
+    @discardableResult
     func recordEpisodeLinks(
         itemID: UUID, current: URL,
         previous: URL?, next: URL?
-    ) {
+    ) -> Bool {
         let item = registration(for: itemID)
         func usable(_ url: URL?) -> URL? {
             guard let url,
@@ -3873,7 +4657,7 @@ final class NovelStore: ObservableObject {
             }
             return url
         }
-        guard usable(current) != nil else { return }
+        guard usable(current) != nil else { return false }
         let previous = usable(previous).flatMap {
             NovelLinkDetector.isSamePage($0, current)
                 ? nil : $0
@@ -3886,7 +4670,7 @@ final class NovelStore: ObservableObject {
         if let previous { segment.append(previous.absoluteString) }
         segment.append(current.absoluteString)
         if let next { segment.append(next.absoluteString) }
-        recordChainSegment(
+        return recordChainSegment(
             itemID: itemID, item: item, segment: segment,
             clearStartMarksFor: previous == nil
                 ? [] : [current],
@@ -3934,16 +4718,43 @@ final class NovelStore: ObservableObject {
     /// so a changed chain asks for a recount,
     /// coalesced with the rest of that episode's
     /// work.
+    @discardableResult
     private func recordChainSegment(
         itemID: UUID, item: LinkItem?,
         segment: [String],
         clearStartMarksFor: [URL],
         clearEndMarksFor: [URL]
-    ) {
+    ) -> Bool {
         let key = itemID.uuidString
         let chainsBefore = episodeChainsByItem[key]
-        let merged = Self.mergedChains(
-            (chainsBefore ?? []) + [segment])
+        let entry = chainKeysEntry(
+            key: key, chains: chainsBefore ?? [])
+        let segmentKeys = segment.map(Self.chainKey(of:))
+        // The segment already stands in the held
+        // chains, adjacently and in order: the
+        // merge would return the chains exactly
+        // as they stand, so it is skipped whole.
+        // This is the usual prefetch step, which
+        // follows relations it already knows and
+        // records them again at every page.
+        let segmentAlreadyStands =
+            entry.isMergedForm
+            && !segmentKeys.isEmpty
+            && segmentKeys.allSatisfy {
+                entry.positionByKey[$0] != nil
+            }
+            && zip(segmentKeys, segmentKeys.dropFirst())
+                .allSatisfy { before, after in
+                    guard let beforePosition =
+                            entry.positionByKey[before],
+                          let afterPosition =
+                            entry.positionByKey[after]
+                    else { return false }
+                    return beforePosition.0
+                        == afterPosition.0
+                        && afterPosition.1
+                            == beforePosition.1 + 1
+                }
         func cleared(
             _ values: [String]?, removing urls: [URL]
         ) -> [String]? {
@@ -3964,23 +4775,68 @@ final class NovelStore: ObservableObject {
         let endsBefore = episodeChainEndsByItem[key]
         let endsAfter = cleared(
             endsBefore, removing: clearEndMarksFor)
-        guard merged != chainsBefore
+        if segmentAlreadyStands,
+           startsAfter == startsBefore,
+           endsAfter == endsBefore {
+            return false
+        }
+        let mergedResult = segmentAlreadyStands
+            ? (chains: chainsBefore ?? [],
+               keysBySegment: entry.keysBySegment)
+            : Self.mergedChainsWithKeys(
+                (chainsBefore ?? []) + [segment],
+                keysBySegment: entry.keysBySegment
+                    + [segmentKeys])
+        let merged = mergedResult.chains
+        // The merged keys decide whether the
+        // chains changed: the display spelling of
+        // a page already held stands (the held
+        // chains are scanned first), so equal
+        // keys mean equal chains, without
+        // comparing every episode URL string.
+        let chainsChanged =
+            mergedResult.keysBySegment
+                != entry.keysBySegment
+            || (chainsBefore == nil && !merged.isEmpty)
+        guard chainsChanged
             || startsAfter != startsBefore
-            || endsAfter != endsBefore else { return }
-        updateNovelData(siteIDs: [itemID]) {
-            if merged != chainsBefore {
-                episodeChainsByItem[key] = merged
-            }
-            if startsAfter != startsBefore {
-                episodeChainStartsByItem[key] = startsAfter
-            }
-            if endsAfter != endsBefore {
-                episodeChainEndsByItem[key] = endsAfter
+            || endsAfter != endsBefore else {
+            return false
+        }
+        mutateNovelData(keys: [key]) {
+            updateNovelData(siteIDs: [itemID]) {
+                if chainsChanged {
+                    episodeChainsByItem[key] = merged
+                }
+                if startsAfter != startsBefore {
+                    episodeChainStartsByItem[key] =
+                        startsAfter
+                }
+                if endsAfter != endsBefore {
+                    episodeChainEndsByItem[key] =
+                        endsAfter
+                }
             }
         }
-        if merged != chainsBefore, let item {
+        if chainsChanged {
+            // The keys the merge already worked
+            // out stand for the new chains, so the
+            // next record reuses them instead of
+            // normalising the whole work again.
+            chainKeysCache[key] = ChainKeysCacheEntry(
+                version: novelDataVersion(
+                    kind: .chains, key: key),
+                isMergedForm: true,
+                keysBySegment:
+                    mergedResult.keysBySegment,
+                positionByKey: Self.chainPositions(
+                    keysBySegment:
+                        mergedResult.keysBySegment))
+        }
+        if chainsChanged, let item {
             refreshEpisodeNumbers(for: item)
         }
+        return chainsChanged
     }
 
     /// All relation segments for this work: every
@@ -4108,6 +4964,8 @@ final class NovelStore: ObservableObject {
     func connectedEpisodeNumbers(
         for item: LinkItem, rawSegments: [[String]]
     ) -> [String: Int]? {
+        NovelPerformanceCounters
+            .recordConnectedEpisodeNumbersCalculation()
         guard let base = baseURL(for: item) else { return [:] }
         let baseKey = PageArchiveStore.normalizedURLKey(base)
         var nextByKey: [String: Set<String>] = [:]
@@ -4165,17 +5023,14 @@ final class NovelStore: ObservableObject {
             for: item) {
             guard let progress = progress(
                 for: registration),
-                  let anchorURLString =
-                    progress.anchorURLString,
-                  let anchorEpisode =
-                    progress.anchorEpisode,
-                  let anchorURL = URL(
-                    string: anchorURLString)
+                  let anchor = usableAnchor(
+                    progress: progress,
+                    for: registration)
             else { continue }
             guard seed(
                 PageArchiveStore.normalizedURLKey(
-                    anchorURL),
-                anchorEpisode, backward: true)
+                    anchor.url),
+                anchor.episode, backward: true)
             else { return nil }
         }
         var visitedBackward: Set<String> = []
@@ -4257,13 +5112,12 @@ final class NovelStore: ObservableObject {
             for: item) {
             guard let progress = progress(
                 for: registration),
-                  progress.anchorEpisode == episode,
-                  let anchorURLString =
-                    progress.anchorURLString,
-                  let anchorURL = URL(
-                    string: anchorURLString)
+                  let anchor = usableAnchor(
+                    progress: progress,
+                    for: registration),
+                  anchor.episode == episode
             else { continue }
-            return anchorURL
+            return anchor.url
         }
         guard let numbers = connectedEpisodeNumbers(
             for: item) else { return nil }
@@ -4275,6 +5129,82 @@ final class NovelStore: ObservableObject {
             }
         }
         return nil
+    }
+
+    /// The known page nearest to `episode` in the
+    /// base page's episode direction: among the
+    /// pages whose episode the chain decides, the
+    /// furthest one not past `episode`. Walking
+    /// to an undetermined reading position starts
+    /// here, or at the base page when the chain
+    /// decides nothing nearer (including when
+    /// the relations conflict and numbering is
+    /// undecided). Nil only when there is no base
+    /// page at or before `episode`.
+    func knownEpisodePage(
+        for item: LinkItem, atOrBefore episode: Int
+    ) -> (url: URL, episode: Int)? {
+        guard let base = baseURL(for: item),
+              baseEpisode(for: item) <= episode
+        else { return nil }
+        var best: (url: URL, episode: Int) = (
+            base, baseEpisode(for: item))
+        guard let numbers = connectedEpisodeNumbers(
+            for: item) else { return best }
+        var urlByKey: [String: URL] = [
+            PageArchiveStore.normalizedURLKey(base):
+                base
+        ]
+        for segment in chainSegments(for: item) {
+            for url in segment {
+                let key = PageArchiveStore
+                    .normalizedURLKey(url)
+                if urlByKey[key] == nil {
+                    urlByKey[key] = url
+                }
+            }
+        }
+        for (key, number) in numbers
+        where number <= episode
+            && number > best.episode {
+            if let url = urlByKey[key] {
+                best = (url, number)
+            }
+        }
+        return best
+    }
+
+    /// Records the page walking reached as the
+    /// reading position's page: only the URL and
+    /// the anchor change, the episode, total and
+    /// scroll stay. A position the reader has
+    /// since decided by hand is never
+    /// overwritten.
+    func applyResolvedReadingURL(
+        for item: LinkItem, url: URL, episode: Int
+    ) {
+        let key = item.id.uuidString
+        guard var progress = progressByItem[key],
+              readingURLUndetermined(
+                progress: progress, for: item),
+              progress.currentEpisode == episode
+        else { return }
+        progress.urlString = url.absoluteString
+        progress.anchorURLString = url.absoluteString
+        progress.anchorEpisode = episode
+        progress.readingURLUndetermined = nil
+        progress.updatedAt = Date()
+        mutateNovelData(keys: [key]) {
+            progressByItem[key] = progress
+        }
+        refreshEpisodeNumbers(for: item)
+        // The one place a walked-to page becomes
+        // the reading position, whatever entrance
+        // walked (display, individual, bulk): the
+        // open screen is told from here alone, so
+        // no entrance carries its own copy of the
+        // failure-display judgement.
+        readingURLResolvedSubject.send(item.id)
     }
 
     /// Saved pages connected to the base page, in
@@ -4423,16 +5353,12 @@ final class NovelStore: ObservableObject {
         for registration in group {
             guard let progress = progress(
                 for: registration),
-                  let anchorEpisode =
-                    progress.anchorEpisode,
-                  anchorEpisode >= 1,
-                  urlByEpisode[anchorEpisode] == nil,
-                  let anchorURLString =
-                    progress.anchorURLString,
-                  let anchorURL = URL(
-                    string: anchorURLString)
+                  let anchor = usableAnchor(
+                    progress: progress,
+                    for: registration),
+                  urlByEpisode[anchor.episode] == nil
             else { continue }
-            urlByEpisode[anchorEpisode] = anchorURL
+            urlByEpisode[anchor.episode] = anchor.url
         }
         let total = [
             episodeNumbers(for: item).total ?? 0,
@@ -4504,6 +5430,129 @@ final class NovelStore: ObservableObject {
     ) -> Int? {
         connectedEpisodeNumbers(for: item)?[
             PageArchiveStore.normalizedURLKey(url)]
+    }
+
+    /// Where the page being shown stands: its
+    /// episode number, or unknown (the bar's
+    /// "?/total", jumps disabled) when the chain
+    /// cannot place it and no number recorded for
+    /// this same page stands. A page that is not
+    /// an episode page is neither.
+    struct ShownEpisodePlacement: Equatable {
+        var episode: Int?
+        var unknown: Bool
+    }
+
+    /// The one placement judgement for the shown
+    /// page, for this site only. `carriedPosition`
+    /// is the chained number captured with the
+    /// judgement material for this same page
+    /// before its relations were recorded; it is
+    /// used only when the caller knows the chains
+    /// and the base page did not move since the
+    /// capture, so the whole chain is not counted
+    /// again to learn the same number. Nil (no
+    /// capture, or the chains / base moved)
+    /// counts from the chain as before.
+    func shownEpisodePlacement(
+        for item: LinkItem, url: URL?,
+        isEpisodePage: Bool,
+        carriedPosition: Int?? = nil
+    ) -> ShownEpisodePlacement {
+        guard let url, isEpisodePage else {
+            return ShownEpisodePlacement(
+                episode: nil, unknown: false)
+        }
+        let position: Int?
+        if let carriedPosition {
+            position = carriedPosition
+        } else {
+            position = episodePosition(
+                for: item, url: url)
+        }
+        if let position {
+            return ShownEpisodePlacement(
+                episode: position, unknown: false)
+        }
+        // When the chain cannot place this page, a
+        // number recorded for this same page
+        // earlier still stands; otherwise the
+        // position is unknown rather than guessed
+        // from the episode list or URL shape.
+        if let progress = progress(for: item),
+           !readingURLUndetermined(
+               progress: progress, for: item),
+           let progressURL = URL(
+               string: progress.urlString),
+           NovelLinkDetector.isSamePage(
+               progressURL, url),
+           let stored = progress.currentEpisode {
+            return ShownEpisodePlacement(
+                episode: stored, unknown: false)
+        }
+        return ShownEpisodePlacement(
+            episode: nil, unknown: true)
+    }
+
+    /// Records the shown episode page in one
+    /// place, for every entrance that shows one
+    /// (a scan, a delayed rescan whose links
+    /// changed, recording after registration):
+    /// the relation record, the placement, and
+    /// the reading-position record settle
+    /// together inside this site's episode-numbers
+    /// batch, so its numbers count and write once
+    /// at the end. `afterRecordingLinks` runs
+    /// between the relation record and the
+    /// placement — the scan's base-page shift
+    /// belongs there, and the placement must see
+    /// the shifted base — and returns the
+    /// registration as it then stands.
+    /// `carriedPosition` is the judgement
+    /// material's chained number for this page
+    /// (see `shownEpisodePlacement`); it stands
+    /// only when the relation record changed no
+    /// chain and the base page did not move, and
+    /// is counted again otherwise.
+    /// `recordPosition` is false when this
+    /// showing must not move the reading position
+    /// (an update check reloading the open page);
+    /// the relations and the placement still run.
+    @discardableResult
+    func recordShownEpisode(
+        item: LinkItem, url: URL,
+        previous: URL?, next: URL?,
+        isEpisodePage: Bool,
+        recordPosition: Bool,
+        carriedPosition: Int?? = nil,
+        afterRecordingLinks: () -> LinkItem
+    ) -> (item: LinkItem,
+          placement: ShownEpisodePlacement) {
+        beginEpisodeNumbersBatch(itemID: item.id)
+        defer { endEpisodeNumbersBatch(itemID: item.id) }
+        var chainsChanged = false
+        if isEpisodePage {
+            chainsChanged = recordEpisodeLinks(
+                itemID: item.id, current: url,
+                previous: previous, next: next)
+        }
+        let effectiveItem = afterRecordingLinks()
+        let baseMoved =
+            effectiveItem.urlString != item.urlString
+            || effectiveItem.baseEpisode
+                != item.baseEpisode
+        let placement = shownEpisodePlacement(
+            for: effectiveItem, url: url,
+            isEpisodePage: isEpisodePage,
+            carriedPosition: chainsChanged || baseMoved
+                ? nil : carriedPosition)
+        if isEpisodePage, recordPosition {
+            recordEpisode(
+                itemID: effectiveItem.id, url: url,
+                episode: placement.episode,
+                hasNext: next != nil ? true : nil)
+        }
+        return (effectiveItem, placement)
     }
 
     /// Whether a page is part of this
@@ -4715,7 +5764,10 @@ final class NovelStore: ObservableObject {
                     next[mapped] = value
                 }
             }
-            progressByItem = next
+            mutateNovelData(keys: Set(
+                backupProgress.keys.map(mappedKey))) {
+                progressByItem = next
+            }
         }
         if let backupEpisodeLists {
             var next = episodeListsByItem
@@ -4725,13 +5777,22 @@ final class NovelStore: ObservableObject {
                     next[mapped] = value
                 }
             }
-            episodeListsByItem = next
+            mutateNovelData(keys: Set(
+                backupEpisodeLists.keys.map(mappedKey))) {
+                episodeListsByItem = next
+            }
         }
         // Adding chains merges them into the relations
         // already held (segments join where they overlap),
         // unless conflicts are overwritten, in which case
         // the file's chains replace that site's.
         if let backupEpisodeChains {
+            mutateNovelData(keys: Set(
+                backupEpisodeChains.keys.map(mappedKey)
+                + (backupChainStarts?.keys
+                    .map(mappedKey) ?? [])
+                + (backupChainEnds?.keys
+                    .map(mappedKey) ?? []))) {
             updateNovelData {
                 for (key, chains) in backupEpisodeChains {
                     let mapped = mappedKey(key)
@@ -4767,6 +5828,7 @@ final class NovelStore: ObservableObject {
                     }
                 }
             }
+            }
         }
         if let backupContentsRecords {
             for (key, records)
@@ -4801,7 +5863,10 @@ final class NovelStore: ObservableObject {
         saveNovelData()
         pendingEpisodeNumberWrites = [:]
         CoreDatabase.clearNovelEpisodeNumbers()
-        episodeNumbersByItem = [:]
+        if !episodeNumbersByItem.isEmpty {
+            episodeNumbersByItem = [:]
+            episodeNumbersChangedSubject.send(nil)
+        }
         refreshAllEpisodeNumbers()
     }
 
@@ -5010,9 +6075,24 @@ final class NovelStore: ObservableObject {
     func derivedEpisode(itemID: UUID, url: URL) -> Int? {
         let key = PageArchiveStore.normalizedURLKey(url)
         let list = episodeList(for: itemID)
-        if let index = list.firstIndex(where: {
-            PageArchiveStore.normalizedURLKey($0) == key
-        }) {
+        // The list's normalised keys stand beside
+        // the parsed list, in list order, so this
+        // judgement material does not
+        // re-normalise every episode URL of the
+        // work until it finds the page. First
+        // position wins, as the scan before did.
+        let keys: [String]
+        if let cached = parsedEpisodeListKeysCache[
+            itemID.uuidString],
+           cached.count == list.count {
+            keys = cached
+        } else {
+            keys = list.map(
+                PageArchiveStore.normalizedURLKey)
+            parsedEpisodeListKeysCache[
+                itemID.uuidString] = keys
+        }
+        if let index = keys.firstIndex(of: key) {
             return index + 1
         }
         return nil
@@ -5438,6 +6518,25 @@ final class NovelStore: ObservableObject {
         manualPositionRevisionByItem[key, default: 0] += 1
         let old = progressByItem[key]
         let current = episode ?? old?.currentEpisode
+        // An undetermined reading URL is decided
+        // by the reader moving to a page by hand:
+        // a different URL clears the mark (and a
+        // contradictory anchor with it), while
+        // re-saving the placeholder page itself
+        // decides nothing.
+        let wasUndetermined = old.map { old in
+            registration(for: itemID).map {
+                readingURLUndetermined(
+                    progress: old, for: $0)
+            } ?? (old.readingURLUndetermined == true)
+        } ?? false
+        let movedFromPlaceholder = wasUndetermined
+            && old.map {
+                PageArchiveStore.normalizedURLKey(url)
+                    != (URL(string: $0.urlString).map(
+                        PageArchiveStore
+                            .normalizedURLKey) ?? "")
+            } ?? false
         let next = NovelProgress(
             urlString: url.absoluteString,
             scrollY: scrollY,
@@ -5447,8 +6546,14 @@ final class NovelStore: ObservableObject {
             currentEpisode: current,
             maxEpisode: [old?.maxEpisode, current].compactMap { $0 }.max(),
             rememberedTotalEpisodes: old?.rememberedTotalEpisodes,
-            anchorURLString: old?.anchorURLString,
-            anchorEpisode: old?.anchorEpisode
+            anchorURLString: movedFromPlaceholder
+                ? nil : old?.anchorURLString,
+            anchorEpisode: movedFromPlaceholder
+                ? nil : old?.anchorEpisode,
+            readingURLUndetermined:
+                wasUndetermined
+                    && !movedFromPlaceholder
+                ? true : nil
         )
         if old?.urlString == next.urlString,
            old?.hasNext == next.hasNext,
@@ -5459,7 +6564,9 @@ final class NovelStore: ObservableObject {
            abs((old?.scrollY ?? 0) - next.scrollY) < 1 {
             return
         }
-        progressByItem[key] = next
+        mutateNovelData(keys: [key]) {
+            progressByItem[key] = next
+        }
         // Scroll-only saves do not move the numbers;
         // a moved position does.
         if old?.urlString != next.urlString
@@ -5485,6 +6592,20 @@ final class NovelStore: ObservableObject {
         manualPositionRevisionByItem[key, default: 0] += 1
         var progress = progressByItem[key] ?? NovelProgress(urlString: url.absoluteString)
         if progress.urlString != url.absoluteString {
+            // Moving by hand to another page decides
+            // an undetermined reading URL; the mark
+            // and a contradictory anchor go with it.
+            let wasUndetermined =
+                registration(for: itemID).map {
+                    readingURLUndetermined(
+                        progress: progress, for: $0)
+                } ?? (progress
+                    .readingURLUndetermined == true)
+            if wasUndetermined {
+                progress.readingURLUndetermined = nil
+                progress.anchorURLString = nil
+                progress.anchorEpisode = nil
+            }
             progress.urlString = url.absoluteString
             progress.scrollY = 0
             progress.scrollRatio = 0
@@ -5502,7 +6623,9 @@ final class NovelStore: ObservableObject {
         progress.updatedAt = Date()
         let before = progressByItem[key]
         if before != progress {
-            progressByItem[key] = progress
+            mutateNovelData(keys: [key]) {
+                progressByItem[key] = progress
+            }
             if before?.urlString != progress.urlString
                 || before?.currentEpisode
                     != progress.currentEpisode,
@@ -5517,9 +6640,16 @@ final class NovelStore: ObservableObject {
     /// the total known at import time.
     struct ImportedReadingPosition {
         var itemID: UUID
+        /// The page being read, or the base page
+        /// URL as a placeholder when
+        /// `urlUndetermined` is true.
         var url: URL
         var episode: Int
         var totalEpisodes: Int?
+        /// The episode is known but its page URL
+        /// is not; recorded with the undetermined
+        /// mark and no anchor.
+        var urlUndetermined: Bool = false
     }
 
     /// Applies imported reading positions in one
@@ -5565,11 +6695,23 @@ final class NovelStore: ObservableObject {
                         total > position.episode
                         ? true : progress.hasNext
                 }
-                progress.anchorURLString =
-                    position.url.absoluteString
-                progress.anchorEpisode = position.episode
+                if position.urlUndetermined {
+                    progress.anchorURLString = nil
+                    progress.anchorEpisode = nil
+                    progress.readingURLUndetermined =
+                        true
+                } else {
+                    progress.anchorURLString =
+                        position.url.absoluteString
+                    progress.anchorEpisode =
+                        position.episode
+                    progress.readingURLUndetermined =
+                        nil
+                }
                 progress.updatedAt = Date()
-                progressByItem[key] = progress
+                mutateNovelData(keys: [key]) {
+                    progressByItem[key] = progress
+                }
             }
         }
     }
@@ -5605,7 +6747,10 @@ final class NovelStore: ObservableObject {
             // No position before the update: one created
             // by the update itself is not the reader's.
             if progressByItem[key] != nil {
-                progressByItem.removeValue(forKey: key)
+                mutateNovelData(keys: [key]) {
+                    progressByItem.removeValue(
+                        forKey: key)
+                }
                 if let item = registration(for: itemID) {
                     refreshEpisodeNumbers(for: item)
                 }
@@ -5622,7 +6767,9 @@ final class NovelStore: ObservableObject {
             current?.rememberedTotalEpisodes
                 ?? before.rememberedTotalEpisodes
         if current != before {
-            progressByItem[key] = before
+            mutateNovelData(keys: [key]) {
+                progressByItem[key] = before
+            }
             if current?.urlString != before.urlString
                 || current?.currentEpisode
                     != before.currentEpisode
@@ -5661,7 +6808,9 @@ final class NovelStore: ObservableObject {
         let settings = domainSettings(forHost: host)
         guard let token = await NovelDomainGate.acquire(
             host: host, settings: settings,
-            priority: .manual) else { return .fetchFailed }
+            priority: .manual, siteID: item.id,
+            accessKind: .refetch)
+        else { return .fetchFailed(statusCode: nil) }
         defer { NovelDomainGate.release(host: host, token: token) }
         // No timeout parameter of its own: a manual
         // re-fetch is one page fetched and saved, the
@@ -5679,10 +6828,11 @@ final class NovelStore: ObservableObject {
                     host: host, token: token)
             })
         if case .saved(let loaded) = outcome {
-            let judgement = NovelLinkDetector.judgement(
-                html: loaded.html,
-                currentURL: loaded.finalURL,
-                item: item, store: self)
+            let judgement = await NovelLinkDetector
+                .judgementOffMain(
+                    html: loaded.html,
+                    currentURL: loaded.finalURL,
+                    item: item, store: self)
             recordEpisodeLinks(
                 itemID: item.id, current: loaded.finalURL,
                 previous: judgement.links.previous,
@@ -5754,7 +6904,15 @@ final class NovelStore: ObservableObject {
     /// domain's auto-update interval, and the
     /// saved-page sparing rule decide, so showing
     /// a held page never fetches on its own under
-    /// a condition that may not fetch.
+    /// a condition that may not fetch. The one
+    /// part that runs either way is deciding an
+    /// undetermined reading URL by walking known
+    /// pages without fetching: that walk stops
+    /// before any fetch the condition does not
+    /// allow, and a novel that is not open is
+    /// never singled out for it — automatic
+    /// checks keep their existing target
+    /// selection.
     enum UpdateCheckEntrance {
         case manual
         case display(
@@ -5791,15 +6949,9 @@ final class NovelStore: ObservableObject {
         timing: CheckTiming, isWiFi: Bool,
         isOnline: Bool
     ) -> Bool {
-        guard isOnline else { return false }
-        switch timing {
-        case .always:
-            break
-        case .wifiOnly:
-            guard isWiFi else { return false }
-        case .cache, .manual:
-            return false
-        }
+        guard timing.mayFetch(
+            isWiFi: isWiFi, isOnline: isOnline)
+        else { return false }
         let interval = domainSettings(for: item)
             .autoUpdateIntervalMinutes
         guard interval > 0 else { return false }
@@ -5818,8 +6970,26 @@ final class NovelStore: ObservableObject {
         // is spared while the site setting is on;
         // the last saved page is always the check
         // target, because only the check finds
-        // whether a next episode was posted.
-        if isSkippedSavedPage(
+        // whether a next episode was posted. The
+        // one exception is an undetermined
+        // reading URL: the check target is then
+        // only the placeholder base page, and
+        // sparing it would stop the whole check —
+        // including walking from known pages to
+        // decide the reading page — before it
+        // starts. Walking itself never refetches
+        // a saved page (recorded next links and
+        // the saved copy carry it; only unsaved
+        // pages are fetched), so the setting's
+        // purpose stands. This judgement now
+        // decides only whether the entrance may
+        // fetch: walking from known pages without
+        // fetching runs either way (see
+        // `checkForUpdate`), and only an unsaved
+        // page's fetch follows the fetch condition
+        // and the auto-update interval above.
+        if !readingURLUndetermined(for: item),
+           isSkippedSavedPage(
             for: item, pageURL: targetURL) {
             return false
         }
@@ -5873,37 +7043,164 @@ final class NovelStore: ObservableObject {
                   updateCheckTargetURL(for: item),
               initialTargetURL.host != nil
         else { return failed }
+        // Whether this entrance may fetch at all.
+        // A manual entrance always may, exactly as
+        // before: the auto-update interval never
+        // stops a manual update. A display
+        // entrance may fetch only under its fetch
+        // condition, interval and connectivity.
+        // Either way, deciding an undetermined
+        // reading URL by walking known pages
+        // without fetching runs: the fetch
+        // condition governs only the unsaved
+        // pages' fetch, never the walk itself.
+        let displayMayFetch: Bool?
         if case .display(
             let timing, let isWiFi, let isOnline
-        ) = entrance,
-           !displayCheckMayFetch(
-               item, targetURL: initialTargetURL,
-               timing: timing, isWiFi: isWiFi,
-               isOnline: isOnline) {
+        ) = entrance {
+            displayMayFetch = displayCheckMayFetch(
+                item, targetURL: initialTargetURL,
+                timing: timing, isWiFi: isWiFi,
+                isOnline: isOnline)
+        } else {
+            displayMayFetch = nil
+        }
+        var item = item
+        if displayMayFetch != false {
+            // A contents-only registration resolves
+            // its first episode from the contents
+            // page first, so the check below
+            // confirms the first episode, never the
+            // contents page as if it were an
+            // episode. A display entrance reaches
+            // here only when it may fetch, so the
+            // contents fetch follows the same fetch
+            // condition; one that may not fetch
+            // walks known pages only, below.
+            let resolution =
+                await resolveContentsOnlyRegistration(
+                    item, mode: mode,
+                    deadline: deadline,
+                    priority: .update,
+                    saveToken: saveToken)
+            if resolution.fetchFailed
+                || resolution.failureMessage != nil {
+                return NovelUpdateCheckOutcome(
+                    kind: .failed, isLinkBroken: nil,
+                    failureMessage:
+                        resolution.failureMessage)
+            }
+            item = resolution.item
+        }
+        // An undetermined reading URL is decided
+        // first, here in the one check every
+        // entrance shares (individual, bulk,
+        // background and display alike). Walking
+        // is the check side of this site's
+        // 確認→先取り unit and consumes no
+        // prefetch count. A display entrance that
+        // may not fetch walks without fetching
+        // and stops before an unsaved page's
+        // fetch and before the last saved page's
+        // re-read: that round is skipped, the
+        // last-checked date does not move, and
+        // the position stays undetermined for a
+        // later entrance. Until the walk decides
+        // the page, there is no page to confirm:
+        // a walk cut short by the deadline or
+        // unable to continue is this round's
+        // failure, the last-checked date does not
+        // move, and the position stays
+        // undetermined for the next update to walk
+        // on from where this one reached.
+        if readingURLUndetermined(for: item),
+           let episode = progress(for: item)?
+               .currentEpisode {
+            let walkDeadline = deadline
+                ?? Date().addingTimeInterval(
+                    TimeInterval(
+                        TimeoutSettingsStore
+                            .parameters(for: mode)
+                            .overallSeconds))
+            let snapshot = snapshotReadingPosition(
+                itemID: item.id)
+            let walk = await NovelPrefetchCoordinator
+                .shared.resolveUndeterminedReadingURL(
+                    item, episode: episode,
+                    mode: mode, deadline: walkDeadline,
+                    mayFetch: displayMayFetch ?? true,
+                    saveToken: saveToken)
+            restoreReadingPosition(
+                itemID: item.id, snapshot: snapshot)
+            switch walk {
+            case .resolved(_, let fetched, _),
+                 .partial(let fetched, _),
+                 .failed(let fetched, _, _):
+                NovelPerformanceCounters
+                    .recordTracedPages(fetched)
+            case .needsFetch:
+                break
+            }
+            switch walk {
+            case .resolved(
+                let url, let fetched, let walked):
+                PageDiagnostic.record(
+                    "続き位置URL確定 対象話数=\(episode)"
+                        + " 辿った=\(walked)"
+                        + " 取得=\(fetched) 結果=確定")
+                applyResolvedReadingURL(
+                    for: item, url: url,
+                    episode: episode)
+                if displayMayFetch == false {
+                    // Decided without fetching. The
+                    // confirm fetch and prefetch
+                    // behind it still follow the
+                    // fetch condition, so this
+                    // entrance ends here as skipped
+                    // and the last-checked date does
+                    // not move.
+                    onSiteAccessFinished?()
+                    return NovelUpdateCheckOutcome(
+                        kind: .skipped,
+                        isLinkBroken: nil)
+                }
+            case .partial(let fetched, let walked):
+                PageDiagnostic.record(
+                    "続き位置URL確定 対象話数=\(episode)"
+                        + " 辿った=\(walked)"
+                        + " 取得=\(fetched) 結果=途中")
+                onSiteAccessFinished?()
+                return failed
+            case .needsFetch(let walked):
+                PageDiagnostic.record(
+                    "続き位置URL確定 対象話数=\(episode)"
+                        + " 辿った=\(walked)"
+                        + " 取得=0 結果=取得待ち")
+                onSiteAccessFinished?()
+                return NovelUpdateCheckOutcome(
+                    kind: .skipped, isLinkBroken: nil)
+            case .failed(
+                let fetched, let walked,
+                let statusCode):
+                PageDiagnostic.record(
+                    "続き位置URL確定 対象話数=\(episode)"
+                        + " 辿った=\(walked)"
+                        + " 取得=\(fetched) 結果=失敗")
+                onSiteAccessFinished?()
+                return NovelUpdateCheckOutcome(
+                    kind: .failed,
+                    isLinkBroken: statusCode.flatMap {
+                        UpdateLinkBrokenJudgement
+                            .isBroken(statusCode: $0)
+                    })
+            }
+        } else if displayMayFetch == false {
+            // Nothing to decide without fetching,
+            // and this entrance may not fetch:
+            // skipped, exactly as before.
             return NovelUpdateCheckOutcome(
                 kind: .skipped, isLinkBroken: nil)
         }
-        // A contents-only registration resolves its
-        // first episode from the contents page
-        // first, so the check below confirms the
-        // first episode, never the contents page
-        // as if it were an episode. A display
-        // entrance reaches here only when it may
-        // fetch, so the contents fetch follows the
-        // same fetch condition.
-        let resolution =
-            await resolveContentsOnlyRegistration(
-                item, mode: mode, deadline: deadline,
-                priority: .update,
-                saveToken: saveToken)
-        if resolution.fetchFailed
-            || resolution.failureMessage != nil {
-            return NovelUpdateCheckOutcome(
-                kind: .failed, isLinkBroken: nil,
-                failureMessage:
-                    resolution.failureMessage)
-        }
-        let item = resolution.item
         guard let targetURL = updateCheckTargetURL(
             for: item),
               targetURL.host != nil
@@ -6009,7 +7306,8 @@ final class NovelStore: ObservableObject {
             .acquire(
                 host: gateHost, settings: gateSettings,
                 priority: .update, mode: mode,
-                deadline: deadline)
+                deadline: deadline, siteID: item.id,
+                accessKind: .update)
         else { return failed }
         var gateReleased = false
         func releaseGate() {
@@ -6031,30 +7329,73 @@ final class NovelStore: ObservableObject {
                 itemID: item.id, registeredURL: item.url,
                 pageURL: targetURL)
         if var state = held {
+            // Missing fingerprints are calculated
+            // from the held files off the main
+            // actor: reading the held HTML / text
+            // and hashing them is plain computation
+            // on values, and the domain slot being
+            // held meanwhile must not also hold the
+            // screen.
+            let needsHTML = state.hasArchive
+                && state.html == nil
+            let needsText = state.hasNovelText
+                && state.novelText == nil
             var calculatedHTML:
                 PageArchiveStore.ContentFingerprint?
             var calculatedText:
                 PageArchiveStore.ContentFingerprint?
-            if state.hasArchive, state.html == nil,
-               let html = PageArchiveStore.savedHTML(
-                   itemID: item.id,
-                   registeredURL: item.url,
-                   pageURL: targetURL) {
-                calculatedHTML = PageArchiveStore
-                    .contentFingerprint(
-                        of: Data(html.utf8))
-                state.html = calculatedHTML
-            }
-            if state.hasNovelText,
-               state.novelText == nil,
-               let record = PageArchiveStore
-                   .loadNovelText(
-                       itemID: item.id,
-                       registeredURL: item.url,
-                       pageURL: targetURL) {
-                calculatedText = PageArchiveStore
-                    .novelTextFingerprint(record)
-                state.novelText = calculatedText
+            if needsHTML || needsText {
+                let itemID = item.id
+                let registeredURL = item.url
+                let calculated = await Task.detached(
+                    priority: .userInitiated
+                ) { () -> (
+                    html: PageArchiveStore
+                        .ContentFingerprint?,
+                    text: PageArchiveStore
+                        .ContentFingerprint?
+                ) in
+                    var htmlFingerprint: PageArchiveStore
+                        .ContentFingerprint?
+                    var textFingerprint: PageArchiveStore
+                        .ContentFingerprint?
+                    if needsHTML,
+                       let html = PageArchiveStore
+                           .savedHTML(
+                               itemID: itemID,
+                               registeredURL:
+                                   registeredURL,
+                               pageURL: targetURL) {
+                        htmlFingerprint =
+                            NovelLinkDetector
+                                .htmlFingerprint(
+                                    html: html)
+                    }
+                    if needsText,
+                       let record = PageArchiveStore
+                           .loadNovelText(
+                               itemID: itemID,
+                               registeredURL:
+                                   registeredURL,
+                               pageURL: targetURL) {
+                        NovelPerformanceCounters
+                            .recordFingerprintCalculation()
+                        textFingerprint =
+                            PageArchiveStore
+                                .novelTextFingerprint(
+                                    record)
+                    }
+                    return (htmlFingerprint,
+                            textFingerprint)
+                }.value
+                calculatedHTML = calculated.html
+                calculatedText = calculated.text
+                if let calculatedHTML {
+                    state.html = calculatedHTML
+                }
+                if let calculatedText {
+                    state.novelText = calculatedText
+                }
             }
             if calculatedHTML != nil
                 || calculatedText != nil,
@@ -6082,23 +7423,54 @@ final class NovelStore: ObservableObject {
             ?? knownNextEpisodeURL(
                 for: item, after: targetURL)
         if recorded == nil {
-            if let record = PageArchiveStore
-                .loadNovelText(
-                    itemID: item.id,
-                    registeredURL: item.url,
-                    pageURL: targetURL) {
+            // No save-time record: the held text,
+            // then the held HTML judged, name the
+            // held links. Reading them and judging
+            // the HTML run off the main actor, as
+            // with the fetched page below.
+            let itemID = item.id
+            let registeredURL = item.url
+            let initialPrevious = heldPrevious
+            let initialNext = heldNext
+            let heldFiles = await Task.detached(
+                priority: .userInitiated
+            ) { () -> (record: NovelExtractedPage?,
+                        html: String?) in
+                let record = PageArchiveStore
+                    .loadNovelText(
+                        itemID: itemID,
+                        registeredURL: registeredURL,
+                        pageURL: targetURL)
+                // The held HTML is read only when
+                // the record still leaves a side
+                // unnamed, as before.
+                let needsHTML =
+                    (initialPrevious
+                        ?? record?.previousURL) == nil
+                    || (initialNext
+                        ?? record?.nextURL) == nil
+                return (
+                    record: record,
+                    html: needsHTML
+                        ? PageArchiveStore.savedHTML(
+                            itemID: itemID,
+                            registeredURL:
+                                registeredURL,
+                            pageURL: targetURL)
+                        : nil)
+            }.value
+            if let record = heldFiles.record {
                 heldPrevious = heldPrevious
                     ?? record.previousURL
                 heldNext = heldNext ?? record.nextURL
             }
             if (heldPrevious == nil || heldNext == nil),
-               let html = PageArchiveStore.savedHTML(
-                   itemID: item.id,
-                   registeredURL: item.url,
-                   pageURL: targetURL) {
-                let links = NovelLinkDetector.judgeHTML(
-                    html: html, currentURL: targetURL,
-                    item: item, store: self)
+               let html = heldFiles.html {
+                let links = await NovelLinkDetector
+                    .judgementOffMain(
+                        html: html,
+                        currentURL: targetURL,
+                        item: item, store: self).links
                 heldPrevious = heldPrevious
                     ?? links.previous
                 heldNext = heldNext ?? links.next
@@ -6135,18 +7507,52 @@ final class NovelStore: ObservableObject {
                 isLinkBroken: UpdateLinkBrokenJudgement
                     .isBroken(statusCode: statusCode))
         }
-        guard let archiveData = loaded.archiveData,
-              let html = PageArchiveStore
-                  .mainResourceHTML(from: archiveData)
+        guard let archiveData = loaded.archiveData
         else {
             return NovelUpdateCheckOutcome(
                 kind: .failed, isLinkBroken: false)
         }
-        // The login judgement first: a login screen
-        // is a failure and overwrites nothing, and
-        // the broken-link mark stays as it was.
-        let loginAssessment = LoginPageDetector.assess(
-            url: loaded.finalURL, html: html)
+        // Taking the HTML out of the archive, the
+        // login judgement over it and its
+        // fingerprint are plain computation on
+        // values: off the main actor, in one
+        // detached step, so the same HTML is
+        // extracted, judged and hashed once here
+        // and the results are carried to the
+        // queued half instead of being made again
+        // there. The login judgement still comes
+        // first in effect: a login screen is a
+        // failure and overwrites nothing, and the
+        // broken-link mark stays as it was.
+        let fetched = await Task.detached(
+            priority: .userInitiated
+        ) { () -> (
+            html: String?,
+            login: LoginPageDetector.Assessment?,
+            fingerprint: PageArchiveStore
+                .ContentFingerprint?
+        ) in
+            NovelPerformanceCounters
+                .recordHTMLExtraction()
+            guard let html = PageArchiveStore
+                .mainResourceHTML(from: archiveData)
+            else { return (nil, nil, nil) }
+            return (
+                html: html,
+                login: NovelLinkDetector
+                    .loginAssessment(
+                        url: loaded.finalURL,
+                        html: html),
+                fingerprint: NovelLinkDetector
+                    .htmlFingerprint(html: html))
+        }.value
+        guard let html = fetched.html,
+              let loginAssessment = fetched.login,
+              let htmlFingerprint = fetched.fingerprint
+        else {
+            return NovelUpdateCheckOutcome(
+                kind: .failed, isLinkBroken: false)
+        }
         LoginPageDetector.recordDiagnostic(
             url: loaded.finalURL,
             assessment: loginAssessment,
@@ -6159,11 +7565,19 @@ final class NovelStore: ObservableObject {
               NovelDomainGate.isLeaseValid(
                   host: gateHost, token: gateToken)
         else { return failed }
-        let judgement = NovelLinkDetector.judgement(
-            html: html, currentURL: loaded.finalURL,
-            item: item, store: self)
+        let judgement = await NovelLinkDetector
+            .judgementOffMain(
+                html: html, currentURL: loaded.finalURL,
+                item: item, store: self,
+                fingerprint: htmlFingerprint)
         let links = judgement.links
-
+        // The judgement ran off-main; a newer
+        // check for this page, or a stop, while
+        // it ran means this fetched page is no
+        // longer the one to queue or record.
+        guard isCurrentGeneration(),
+              !Task.isCancelled
+        else { return failed }
         // Extraction and the changed-or-not
         // judgement are queued separately from the
         // site slot: stage the fetched archive,
@@ -6175,11 +7589,47 @@ final class NovelStore: ObservableObject {
         // its result, including after the update
         // is stopped.
         let jobID = UUID()
-        guard let staged = NovelExtractionQueueStore
-            .stageArchive(archiveData, jobID: jobID)
+        // Staging the fetched archive is a file
+        // write of the whole archive: off the main
+        // actor, in the same detached shape the
+        // staged read in the queued half already
+        // uses, so a full update staging one page
+        // per site does not stall the screen on
+        // each write. Waiting for the write opens
+        // a window the synchronous write did not
+        // have, so the generation and the clear
+        // token are judged again before queueing:
+        // a check superseded or cleared while
+        // staging is discarded whole (its staged
+        // archive removed, nothing queued), the
+        // same failure the guards above return,
+        // instead of coalescing over a newer
+        // check's queued job with this older
+        // page. A merely stopped update (cancelled,
+        // generation still current) still queues,
+        // as before: its queued judgement runs
+        // and reflects its result.
+        guard let staged = await Task.detached(
+            priority: .userInitiated,
+            operation: {
+                NovelExtractionQueueStore.stageArchive(
+                    archiveData, jobID: jobID)
+            }).value
         else {
             return NovelUpdateCheckOutcome(
                 kind: .failed, isLinkBroken: false)
+        }
+        guard isCurrentGeneration(),
+              PageArchiveStore.isCurrent(saveToken)
+        else {
+            if !staged.contains("/"),
+               let directory = NovelExtractionQueueStore
+                   .stagedDirectory {
+                try? FileManager.default.removeItem(
+                    at: directory.appendingPathComponent(
+                        staged))
+            }
+            return failed
         }
         let job = NovelExtractionQueueStore.enqueue(
             NovelExtractionJob(
@@ -6218,6 +7668,10 @@ final class NovelStore: ObservableObject {
                     readingURL?.absoluteString,
                 updateGeneration: generation))
         pendingUpdateJudgements[key] = job.id
+        carriedFetchedPageJudgements[job.id] =
+            CarriedFetchedPageJudgement(
+                pageURL: loaded.finalURL,
+                htmlFingerprint: htmlFingerprint)
         NovelExtractionQueue.shared.start()
         releaseGate()
         // The fetched page's links are known now,
@@ -6263,6 +7717,7 @@ final class NovelStore: ObservableObject {
                 pendingUpdateJudgements.filter {
                     $0.value != job.id
                 }
+            carriedFetchedPageJudgements[job.id] = nil
         }
         let failed = NovelUpdateCheckOutcome(
             kind: .failed, isLinkBroken: nil)
@@ -6279,21 +7734,19 @@ final class NovelStore: ObservableObject {
         guard let item = registration(for: job.siteID),
               let pageURL = job.pageURL,
               let targetURL = job.targetURLString
-                  .flatMap(URL.init(string:)),
-              let archiveData =
-                  NovelExtractionQueueStore
-                      .stagedArchiveData(
-                          fileName:
-                              job.stagedArchiveFileName),
-              let html = PageArchiveStore
-                  .mainResourceHTML(from: archiveData)
+                  .flatMap(URL.init(string:))
         else { return failure() }
         let key = item.id.uuidString + "|"
             + PageArchiveStore.normalizedURLKey(
                 targetURL)
-        if let generation = job.updateGeneration,
-           updateCheckGenerations[key] != nil,
-           updateCheckGenerations[key] != generation {
+        func isCurrentGeneration() -> Bool {
+            guard let generation = job.updateGeneration,
+                  let current =
+                      updateCheckGenerations[key]
+            else { return true }
+            return current == generation
+        }
+        if !isCurrentGeneration() {
             // A newer check for this page started
             // after this fetch; its result stands.
             return failure()
@@ -6309,11 +7762,83 @@ final class NovelStore: ObservableObject {
                 outcome: .superseded,
                 updateOutcome: failed)
         }
-        let loginAssessment = LoginPageDetector.assess(
-            url: pageURL, html: html)
-        guard !loginAssessment.isLikelyLoginPage else {
-            return NovelExtractionResult(
-                outcome: .login, updateOutcome: failed)
+        // The staged archive is read off the main
+        // actor; it is a file read, not screen
+        // work.
+        let stagedFileName = job.stagedArchiveFileName
+        guard let archiveData = await Task.detached(
+            priority: .userInitiated,
+            operation: {
+                NovelExtractionQueueStore
+                    .stagedArchiveData(
+                        fileName: stagedFileName)
+            }).value
+        else { return failure() }
+        // The fetch half hashed this page's HTML
+        // and carried the fingerprint here, so
+        // it is not hashed again. The HTML and
+        // its login judgement are not carried
+        // (see `CarriedFetchedPageJudgement`):
+        // with a carried fingerprint the
+        // preparation below still takes the
+        // HTML out and judges login. Only a job
+        // that outlived the process (no carried
+        // fingerprint) judges here, off the main
+        // actor in the same detached shape, and
+        // that branch hands the HTML and login
+        // judgement it just made to the
+        // preparation instead of discarding the
+        // HTML for it to take out and judge
+        // again.
+        let htmlFingerprint: PageArchiveStore
+            .ContentFingerprint
+        var precomputedHTMLAndLogin: (
+            html: String?,
+            login: LoginPageDetector.Assessment?
+        )?
+        if let carried =
+                carriedFetchedPageJudgements[job.id],
+           PageArchiveStore.normalizedURLKey(
+               carried.pageURL)
+               == PageArchiveStore.normalizedURLKey(
+                   pageURL) {
+            htmlFingerprint = carried.htmlFingerprint
+        } else {
+            let fetched = await Task.detached(
+                priority: .userInitiated
+            ) { () -> (
+                html: String?,
+                login: LoginPageDetector.Assessment?,
+                fingerprint: PageArchiveStore
+                    .ContentFingerprint?
+            ) in
+                NovelPerformanceCounters
+                    .recordHTMLExtraction()
+                guard let html = PageArchiveStore
+                    .mainResourceHTML(
+                        from: archiveData)
+                else { return (nil, nil, nil) }
+                return (
+                    html: html,
+                    login: NovelLinkDetector
+                        .loginAssessment(
+                            url: pageURL, html: html),
+                    fingerprint: NovelLinkDetector
+                        .htmlFingerprint(html: html))
+            }.value
+            guard let html = fetched.html,
+                  let loginAssessment = fetched.login,
+                  let fingerprint = fetched.fingerprint
+            else { return failure() }
+            guard !loginAssessment.isLikelyLoginPage
+            else {
+                return NovelExtractionResult(
+                    outcome: .login,
+                    updateOutcome: failed)
+            }
+            htmlFingerprint = fingerprint
+            precomputedHTMLAndLogin = (
+                html: html, login: loginAssessment)
         }
         let links: (previous: URL?, next: URL?) = (
             previous: job.linksPreviousURLString
@@ -6347,6 +7872,8 @@ final class NovelStore: ObservableObject {
                 archiveData: archiveData,
                 shouldRecordContentsPage: false,
                 judgedLinks: links,
+                precomputedHTMLAndLogin:
+                    precomputedHTMLAndLogin,
                 token: job.saveToken)
         if compared.outcome == .superseded {
             return NovelExtractionResult(
@@ -6378,18 +7905,29 @@ final class NovelStore: ObservableObject {
             isFresh = true
         } else if job.heldHasNovelText == true,
                   let record = compared.record {
-            let candidate = PageArchiveStore
-                .novelTextFingerprint(record)
+            // Hashing the whole extracted record
+            // is plain computation on a value: off
+            // the main actor.
+            let candidate = await Task.detached(
+                priority: .userInitiated
+            ) {
+                NovelPerformanceCounters
+                    .recordFingerprintCalculation()
+                return PageArchiveStore
+                    .novelTextFingerprint(record)
+            }.value
             isFresh = candidate == nil
                 || job.heldNovelTextFingerprint == nil
                 || candidate
                     != job.heldNovelTextFingerprint
         } else if job.heldHasArchive == true {
-            let candidate = PageArchiveStore
-                .htmlFingerprint(archiveData: archiveData)
-            isFresh = candidate == nil
-                || job.heldHTMLFingerprint == nil
-                || candidate != job.heldHTMLFingerprint
+            // The fetched HTML's fingerprint was
+            // already calculated once, at fetch
+            // time or above; it is not hashed
+            // again here.
+            isFresh = job.heldHTMLFingerprint == nil
+                || htmlFingerprint
+                    != job.heldHTMLFingerprint
         } else {
             isFresh = true
         }
@@ -6459,21 +7997,51 @@ final class NovelStore: ObservableObject {
             // saved pages are not touched.
             if job.heldHasNovelText != true,
                let comparedRecord = compared.record {
-                let expected =
-                    PageArchiveStore.htmlFingerprint(
-                        archiveData: archiveData)
-                let replaced = PageArchiveStore
-                    .replaceNovelText(
+                // Before writing: the job must
+                // still stand, no removal may have
+                // superseded it, and no newer check
+                // for this page may have started.
+                // The shown page is never replaced
+                // by this path; only the held text
+                // is installed, under the same
+                // expected-fingerprint guard inside
+                // the install itself.
+                guard NovelExtractionQueueStore
+                        .contains(jobID: job.id),
+                      isCurrentGeneration(),
+                      job.saveToken.map(
+                          PageArchiveStore.isCurrent)
+                          ?? true
+                else {
+                    return NovelExtractionResult(
+                        outcome: .superseded,
+                        updateOutcome: failed)
+                }
+                // Installing the text is file and
+                // catalogue work under the archive
+                // store's own lock: off the main
+                // actor, in the same detached shape
+                // as the changed page's save below,
+                // instead of holding the screen for
+                // it. The expected fingerprint is
+                // the one already calculated for
+                // this fetched page, not a fresh
+                // extraction and hash of the archive.
+                let replaced = await Task.detached(
+                    priority: .userInitiated
+                ) {
+                    PageArchiveStore.replaceNovelText(
                         itemID: item.id,
                         registeredURL: item.url,
                         pageURL: pageURL,
                         record: comparedRecord,
                         linkRecord: compared.linkRecord,
                         expectedHTMLFingerprint:
-                            expected,
+                            htmlFingerprint,
                         discardPageData:
                             compared.discardPageData,
                         token: job.saveToken)
+                }.value
                 if !replaced {
                     // The text install or its chain,
                     // owners or catalogue record
@@ -6544,7 +8112,21 @@ final class NovelStore: ObservableObject {
         // failed save leaves no contents records
         // for a page that was not kept. Held
         // text stands when this fetch could not
-        // be extracted.
+        // be extracted. Before writing, the job
+        // must still stand, no removal may have
+        // superseded it, and no newer check for
+        // this page may have started; the shown
+        // page is never replaced by the save.
+        guard NovelExtractionQueueStore.contains(
+                jobID: job.id),
+              isCurrentGeneration(),
+              job.saveToken.map(
+                  PageArchiveStore.isCurrent) ?? true
+        else {
+            return NovelExtractionResult(
+                outcome: .superseded,
+                updateOutcome: failed)
+        }
         let saved = await Task.detached(
             priority: .userInitiated
         ) {
@@ -6561,14 +8143,20 @@ final class NovelStore: ObservableObject {
                 preserveNovelText:
                     compared.record == nil
                     && job.heldHasNovelText == true,
+                precomputedHTMLFingerprint:
+                    htmlFingerprint,
                 token: job.saveToken,
                 origin: .autoUpdate)
         }.value
-        guard saved,
-              PageArchiveStore.savedPageState(
-                  itemID: item.id,
-                  registeredURL: item.url,
-                  pageURL: pageURL).isComplete
+        let isComplete = await Task.detached(
+            priority: .userInitiated
+        ) {
+            PageArchiveStore.savedPageState(
+                itemID: item.id,
+                registeredURL: item.url,
+                pageURL: pageURL).isComplete
+        }.value
+        guard saved, isComplete
         else {
             return failure(
                 NovelUpdateCheckOutcome(
@@ -6634,7 +8222,9 @@ final class NovelStore: ObservableObject {
         // successful save of the next page raises it.
         updated.hasNext = exists ? true : nil
         updated.updatedAt = Date()
-        progressByItem[item.id.uuidString] = updated
+        mutateNovelData(keys: [item.id.uuidString]) {
+            progressByItem[item.id.uuidString] = updated
+        }
     }
 
     /// The next-episode existence a fetched page
@@ -6733,6 +8323,19 @@ struct NovelLinkJudgementContext: Equatable {
     var isReadingPositionPage: Bool
     var isChainedEpisodePage: Bool
     var isListedEpisodePage: Bool
+    /// The chained episode number captured with
+    /// the material, for the shown page's
+    /// placement after its relations are
+    /// recorded (see
+    /// `NovelStore.recordShownEpisode`). The
+    /// outer nil means no number was captured
+    /// (a contents page, no registration); the
+    /// inner nil means the chain does not place
+    /// the page. Carried so the placement does
+    /// not count the whole chain a second time
+    /// in the same showing when the record
+    /// changed no chain.
+    var chainedEpisodePosition: Int?? = nil
 }
 
 /// One HTML page's previous/next judgement,
@@ -6748,6 +8351,14 @@ struct NovelPageJudgement: Equatable {
     var currentURL: URL
     var itemID: UUID?
     var settings: NovelSettings
+    /// The store's settings version this was
+    /// judged under, when judged through the
+    /// store, so a carrier can tell whether the
+    /// settings still stand by comparing one
+    /// number instead of the whole settings
+    /// value. Nil for a judgement made from a
+    /// captured context value alone.
+    var settingsVersion: Int? = nil
     var contentsURLStrings: [String]
 }
 
@@ -6891,6 +8502,7 @@ enum NovelLinkDetector {
         var isReadingPositionPage = false
         var isChainedEpisodePage = false
         var isListedEpisodePage = false
+        var chainedEpisodePosition: Int?? = nil
         if let item, !atContents {
             isBasePage = store.baseURL(for: item).map {
                 isSamePage(currentURL, $0)
@@ -6901,8 +8513,11 @@ enum NovelLinkDetector {
                 }.map {
                     isSamePage(currentURL, $0)
                 } ?? false
-            isChainedEpisodePage = store.episodePosition(
-                for: item, url: currentURL) != nil
+            chainedEpisodePosition = store
+                .episodePosition(
+                    for: item, url: currentURL)
+            isChainedEpisodePage =
+                (chainedEpisodePosition ?? nil) != nil
             isListedEpisodePage = store.derivedEpisode(
                 itemID: item.id, url: currentURL) != nil
         }
@@ -6915,7 +8530,9 @@ enum NovelLinkDetector {
             isBasePage: isBasePage,
             isReadingPositionPage: isReadingPositionPage,
             isChainedEpisodePage: isChainedEpisodePage,
-            isListedEpisodePage: isListedEpisodePage)
+            isListedEpisodePage: isListedEpisodePage,
+            chainedEpisodePosition:
+                chainedEpisodePosition)
     }
 
     @MainActor
@@ -6957,6 +8574,8 @@ enum NovelLinkDetector {
         browsingContents: Bool,
         context: NovelLinkJudgementContext
     ) -> NovelLinkSet {
+        NovelPerformanceCounters
+            .recordPreviousNextJudgement()
         let settings = context.domainSettings
         let previousWordings = settings.previousWording
             .filter { !$0.isEmpty }
@@ -7337,6 +8956,28 @@ enum NovelLinkDetector {
         json: String, currentURL: URL, item: LinkItem?,
         browsingContents: Bool = false, store: NovelStore
     ) -> NovelLinkSet {
+        classifyWithJudgementContext(
+            json: json, currentURL: currentURL,
+            item: item,
+            browsingContents: browsingContents,
+            store: store).links
+    }
+
+    /// The same classification, with the
+    /// judgement material it was judged under
+    /// carried back: the shown page's placement
+    /// reuses the captured chained number when
+    /// recording its relations changed no chain,
+    /// instead of capturing / counting the same
+    /// material again in the same showing. The
+    /// material is this site's alone (its chain,
+    /// its episode list, its contents pages).
+    @MainActor
+    static func classifyWithJudgementContext(
+        json: String, currentURL: URL, item: LinkItem?,
+        browsingContents: Bool = false, store: NovelStore
+    ) -> (links: NovelLinkSet,
+          context: NovelLinkJudgementContext?) {
         guard let data = json.data(using: .utf8),
               let rawLinks = try? JSONDecoder().decode(
                 [RawLink].self, from: data) else {
@@ -7345,20 +8986,28 @@ enum NovelLinkDetector {
                store.isContentsURL(currentURL, for: item) {
                 result.isContentsPage = true
             }
-            return result
+            return (result, nil)
         }
-        return judge(
-            links: rawLinks.compactMap { raw in
-                URL(string: raw.href).map {
-                    ExtractedLink(
-                        text: raw.text, label: raw.label,
-                        elementID: raw.elementID,
-                        elementClass: raw.elementClass,
-                        rel: raw.rel, url: $0)
-                }
-            },
-            currentURL: currentURL, item: item,
-            browsingContents: browsingContents, store: store)
+        let context = judgementContext(
+            store: store, item: item,
+            currentURL: currentURL)
+        return (
+            judge(
+                links: rawLinks.compactMap { raw in
+                    URL(string: raw.href).map {
+                        ExtractedLink(
+                            text: raw.text,
+                            label: raw.label,
+                            elementID: raw.elementID,
+                            elementClass:
+                                raw.elementClass,
+                            rel: raw.rel, url: $0)
+                    }
+                },
+                currentURL: currentURL,
+                browsingContents: browsingContents,
+                context: context),
+            context)
     }
 
     /// One anchor in fetched HTML.
@@ -7427,26 +9076,43 @@ enum NovelLinkDetector {
         return result
     }
 
-    /// The last HTML judgement, remembered so the
-    /// steps of one piece of work that each hold
-    /// the same HTML — the update check judging
-    /// the fetched page, extraction judging it
-    /// again inside `prepare`, the extractor
-    /// judging it a third time, a previous/next
-    /// pair asked as two calls — judge it once
-    /// between them. One entry only, keyed by the
+    /// The last HTML judgement per registration,
+    /// remembered so the steps of one piece of
+    /// work that each hold the same HTML — the
+    /// update check judging the fetched page,
+    /// extraction judging it again inside
+    /// `prepare`, the save judging it, a
+    /// previous/next pair asked as two calls —
+    /// judge it once between them. One entry per
+    /// registration (not one entry whole), so
+    /// works on different domains proceeding in
+    /// parallel do not evict each other's
+    /// judgement between steps. Keyed by the
     /// HTML's fingerprint (the same size/hash
     /// identity the update check already trusts
     /// for change judgement, so no page HTML is
     /// retained), the page, the registration and
-    /// its contents pages, the settings value,
-    /// and the versions of the material the
-    /// episode-page signal reads. Anything those
-    /// keys do not cover cannot move the
-    /// previous/next answer; the episode-page
-    /// signal, which no HTML caller reads, is the
-    /// only field a same-URL group change alone
-    /// could leave standing from the cache.
+    /// its contents pages, and the settings
+    /// version. The key deliberately names
+    /// nothing that moves while one page is
+    /// being processed — not the position, the
+    /// chains or the saved-pages version: those
+    /// change exactly between the steps that
+    /// would reuse the judgement (the relation
+    /// is recorded, the page is saved), and
+    /// keying on them made the cache miss every
+    /// time it was needed. They cannot move the
+    /// previous/next answer, which is all an
+    /// HTML caller reads; the episode-page
+    /// signal is the only field they could
+    /// leave standing from the cache, and no
+    /// HTML caller reads it (the shown page is
+    /// judged through `classify`, uncached).
+    /// The inspected-link list is not retained:
+    /// no HTML caller reads it, and holding
+    /// every link of every work's last page
+    /// would keep hundreds of pages' links in
+    /// memory for nothing.
     private struct HTMLJudgementCacheKey: Equatable {
         var fingerprint: PageArchiveStore
             .ContentFingerprint
@@ -7454,15 +9120,81 @@ enum NovelLinkDetector {
         var itemID: UUID?
         var itemURLString: String?
         var contentsURLStrings: [String]
-        var settings: NovelSettings
-        var judgementStateVersion: Int
-        var savedPagesVersion: Int
+        var settingsVersion: Int
     }
 
     @MainActor
-    private static var lastHTMLJudgement: (
+    private static var htmlJudgementCacheBySite:
+        [String: (key: HTMLJudgementCacheKey,
+                  links: NovelLinkSet)] = [:]
+
+    /// The page HTML's fingerprint, counted.
+    /// The one calculation the judgement cache
+    /// key and the update check's changed-or-not
+    /// judgement share, so a caller that already
+    /// holds it hands it in instead of hashing
+    /// the same HTML again.
+    static func htmlFingerprint(
+        html: String
+    ) -> PageArchiveStore.ContentFingerprint {
+        NovelPerformanceCounters
+            .recordFingerprintCalculation()
+        return PageArchiveStore.contentFingerprint(
+            of: Data(html.utf8))
+    }
+
+    /// The login judgement, counted, in one
+    /// place for this file's entrances.
+    static func loginAssessment(
+        url: URL, html: String?
+    ) -> LoginPageDetector.Assessment {
+        NovelPerformanceCounters
+            .recordLoginJudgement()
+        return LoginPageDetector.assess(
+            url: url, html: html)
+    }
+
+    @MainActor
+    private static func judgementCacheKey(
+        fingerprint: PageArchiveStore
+            .ContentFingerprint,
+        currentURL: URL, item: LinkItem?,
+        store: NovelStore
+    ) -> HTMLJudgementCacheKey {
+        HTMLJudgementCacheKey(
+            fingerprint: fingerprint,
+            currentURL: currentURL,
+            itemID: item?.id,
+            itemURLString: item?.urlString,
+            contentsURLStrings:
+                item?.registeredContentsURLStrings ?? [],
+            settingsVersion: store.settingsVersion)
+    }
+
+    @MainActor
+    private static func cachedJudgement(
+        key: HTMLJudgementCacheKey
+    ) -> NovelLinkSet? {
+        let siteKey = key.itemID?.uuidString ?? ""
+        guard let cached =
+                htmlJudgementCacheBySite[siteKey],
+              cached.key == key else { return nil }
+        NovelPerformanceCounters
+            .recordJudgementCacheHit()
+        return cached.links
+    }
+
+    @MainActor
+    private static func rememberJudgement(
         key: HTMLJudgementCacheKey,
-        links: NovelLinkSet)?
+        links: NovelLinkSet
+    ) {
+        var remembered = links
+        remembered.inspectedLinks = []
+        htmlJudgementCacheBySite[
+            key.itemID?.uuidString ?? ""] =
+            (key: key, links: remembered)
+    }
 
     /// Previous/next judgement from a page's HTML, in
     /// one place for every caller that holds HTML
@@ -7480,28 +9212,24 @@ enum NovelLinkDetector {
     /// The same judgement as a value to carry to
     /// the next step of the same work, so that
     /// step reuses it instead of judging the same
-    /// HTML again.
+    /// HTML again. `fingerprint` is the HTML's
+    /// already-calculated fingerprint when the
+    /// caller holds one.
     @MainActor
     static func judgement(
         html: String, currentURL: URL,
-        item: LinkItem? = nil, store: NovelStore
+        item: LinkItem? = nil, store: NovelStore,
+        fingerprint: PageArchiveStore
+            .ContentFingerprint? = nil
     ) -> NovelPageJudgement {
-        let key = HTMLJudgementCacheKey(
-            fingerprint: PageArchiveStore
-                .contentFingerprint(of: Data(html.utf8)),
-            currentURL: currentURL,
-            itemID: item?.id,
-            itemURLString: item?.urlString,
-            contentsURLStrings:
-                item?.registeredContentsURLStrings ?? [],
-            settings: store.settings,
-            judgementStateVersion:
-                store.judgementStateVersion,
-            savedPagesVersion: store.savedPagesVersion)
+        let key = judgementCacheKey(
+            fingerprint: fingerprint
+                ?? htmlFingerprint(html: html),
+            currentURL: currentURL, item: item,
+            store: store)
         let links: NovelLinkSet
-        if let cached = lastHTMLJudgement,
-           cached.key == key {
-            links = cached.links
+        if let cached = cachedJudgement(key: key) {
+            links = cached
         } else {
             links = judge(
                 links: anchors(
@@ -7509,13 +9237,94 @@ enum NovelLinkDetector {
                     .map(\.extractedLink),
                 currentURL: currentURL, item: item,
                 browsingContents: false, store: store)
-            lastHTMLJudgement = (key: key, links: links)
+            rememberJudgement(key: key, links: links)
         }
         return NovelPageJudgement(
             links: links, currentURL: currentURL,
             itemID: item?.id, settings: store.settings,
+            settingsVersion: store.settingsVersion,
             contentsURLStrings:
                 item?.registeredContentsURLStrings ?? [])
+    }
+
+    /// The same judgement with the heavy part —
+    /// hashing the HTML, taking its anchors out
+    /// and judging them — off the main actor, in
+    /// the same detached shape the extraction
+    /// already uses. The judgement material is
+    /// captured on the main actor first (the
+    /// settings, contents pages and known-page
+    /// signals, as one value), and the result is
+    /// remembered and handed back on the main
+    /// actor; nothing here decides display,
+    /// moves a position or writes a record, so
+    /// the shown page cannot be replaced by it.
+    /// When the settings change while the
+    /// judgement runs off-main, the result was
+    /// judged under settings that no longer
+    /// stand, so it is judged again under the
+    /// current ones instead of being applied.
+    @MainActor
+    static func judgementOffMain(
+        html: String, currentURL: URL,
+        item: LinkItem? = nil, store: NovelStore,
+        fingerprint: PageArchiveStore
+            .ContentFingerprint? = nil
+    ) async -> NovelPageJudgement {
+        let resolvedFingerprint: PageArchiveStore
+            .ContentFingerprint
+        if let fingerprint {
+            resolvedFingerprint = fingerprint
+        } else {
+            resolvedFingerprint =
+                await Task.detached(
+                    priority: .userInitiated
+                ) {
+                    htmlFingerprint(html: html)
+                }.value
+        }
+        let key = judgementCacheKey(
+            fingerprint: resolvedFingerprint,
+            currentURL: currentURL, item: item,
+            store: store)
+        if let cached = cachedJudgement(key: key) {
+            return NovelPageJudgement(
+                links: cached, currentURL: currentURL,
+                itemID: item?.id,
+                settings: store.settings,
+                settingsVersion: store.settingsVersion,
+                contentsURLStrings: item?
+                    .registeredContentsURLStrings ?? [])
+        }
+        let context = judgementContext(
+            store: store, item: item,
+            currentURL: currentURL)
+        let settingsVersion = store.settingsVersion
+        let links = await Task.detached(
+            priority: .userInitiated
+        ) {
+            judge(
+                links: anchors(
+                    fromHTML: html, baseURL: currentURL)
+                    .map(\.extractedLink),
+                currentURL: currentURL,
+                browsingContents: false,
+                context: context)
+        }.value
+        guard store.settingsVersion == settingsVersion
+        else {
+            return judgement(
+                html: html, currentURL: currentURL,
+                item: item, store: store,
+                fingerprint: resolvedFingerprint)
+        }
+        rememberJudgement(key: key, links: links)
+        return NovelPageJudgement(
+            links: links, currentURL: currentURL,
+            itemID: item?.id, settings: context.settings,
+            settingsVersion: settingsVersion,
+            contentsURLStrings: item?
+                .registeredContentsURLStrings ?? [])
     }
 
     /// Judgement from a captured context value,
@@ -7920,6 +9729,34 @@ final class NovelBrowserController: ObservableObject {
     /// by fetch condition.
     @Published private(set) var
         pendingUnsavedMoveMessage: String?
+    /// This work's held episode numbers, followed
+    /// only when this work's own numbers change
+    /// (see `NovelStore.episodeNumbersChangedSubject`):
+    /// the bar redraws for its own total moving
+    /// during an update, never for another site's.
+    /// The numbers the bar reads still come from
+    /// the store at draw time, so an action never
+    /// acts on a stale copy; this is the redraw
+    /// signal, held beside it.
+    @Published private(set) var
+        heldEpisodeNumbers: NovelEpisodeNumbersRecord?
+    /// Bumped when this work's own saved pages
+    /// change (a save, an extraction, a deletion
+    /// behind the shown page), so the saved-
+    /// episodes contents marks follow this work
+    /// without the bar observing the whole store.
+    /// The shown page itself is never replaced.
+    @Published private(set) var
+        ownSavedPagesVersion = 0
+
+    private func refreshHeldEpisodeNumbers() {
+        let next = item.flatMap {
+            NovelStore.shared.heldEpisodeNumbers(for: $0)
+        }
+        if heldEpisodeNumbers != next {
+            heldEpisodeNumbers = next
+        }
+    }
     private var pendingUnsavedMoveAction:
         (() -> Void)?
     private var pendingUnsavedMoveCancelAction:
@@ -8488,6 +10325,21 @@ final class NovelBrowserController: ObservableObject {
 
     private weak var page: WebPage?
     private var item: LinkItem?
+
+    /// This work's registration IDs (itself and
+    /// its same-URL registrations), read fresh
+    /// each time so a group change while reading
+    /// is never missed; the store answers it
+    /// from its registration index, so filtering
+    /// other sites' changes during a full update
+    /// stays a small set lookup.
+    private func ownRegistrationIDs() -> Set<UUID> {
+        guard let item else { return [] }
+        return Set(
+            NovelStore.shared
+                .sameURLRegistrations(for: item)
+                .map(\.id))
+    }
     private var task: Task<Void, Never>?
     /// Wake signal for the check loop. The loop only
     /// runs while something needs checking: a page
@@ -8504,6 +10356,12 @@ final class NovelBrowserController: ObservableObject {
         AsyncStream<Void>.Continuation
     private var pageObservations: [NSKeyValueObservation] = []
     private var pageCancellables: Set<AnyCancellable> = []
+    /// Waits for the fixed failure content's own
+    /// load to finish when a reading URL is
+    /// decided during it, so the one judgement
+    /// runs once the screen has settled.
+    private var failureSettleCancellable:
+        AnyCancellable?
     private var scheduledWakeTask: Task<Void, Never>?
     /// Body swipes for 前へ / 次へ, attached in
     /// start and detached in stop.
@@ -8630,16 +10488,71 @@ final class NovelBrowserController: ObservableObject {
             .dropFirst()
             .sink { [weak self] _ in self?.wake() }
             .store(in: &pageCancellables)
-        NovelStore.shared.$episodeChainsByItem
-            .dropFirst()
-            .sink { [weak self] _ in
-                self?.mergeRecordedLinks()
+        // Only this work's own relation and
+        // saved-page changes wake the reading
+        // screen: a full update records relations
+        // and saves pages for hundreds of other
+        // sites behind it, and none of those may
+        // make it re-read its recorded links or
+        // look for arrived body text. A nil
+        // saved-page change names every site
+        // (all-pages clear, replace restore).
+        NovelStore.shared.episodeChainsChangedSubject
+            .sink { [weak self] changedKeys in
+                guard let self, self.item != nil
+                else { return }
+                let ownKeys = Set(
+                    self.ownRegistrationIDs()
+                        .map(\.uuidString))
+                if !changedKeys.isDisjoint(with: ownKeys) {
+                    self.mergeRecordedLinks()
+                }
             }
             .store(in: &pageCancellables)
-        NovelStore.shared.$savedPagesVersion
-            .dropFirst()
-            .sink { [weak self] _ in
-                self?.showTextIfRecordArrived()
+        NovelStore.shared.savedPagesChangedSubject
+            .sink { [weak self] changedIDs in
+                guard let self, self.item != nil
+                else { return }
+                if let changedIDs {
+                    guard !changedIDs.isDisjoint(
+                        with: self.ownRegistrationIDs())
+                    else { return }
+                }
+                self.ownSavedPagesVersion += 1
+                self.showTextIfRecordArrived()
+            }
+            .store(in: &pageCancellables)
+        // Only this work's own held numbers wake
+        // the bar: another site's numbers changing
+        // during a full update must not redraw the
+        // reading screen. A nil change names every
+        // site (a reload, an import clear).
+        NovelStore.shared.episodeNumbersChangedSubject
+            .sink { [weak self] changedIDs in
+                guard let self, self.item != nil
+                else { return }
+                if let changedIDs {
+                    guard !changedIDs.isDisjoint(
+                        with: self.ownRegistrationIDs())
+                    else { return }
+                }
+                self.refreshHeldEpisodeNumbers()
+            }
+            .store(in: &pageCancellables)
+        // This work's undetermined reading URL
+        // was decided by walking from a known
+        // page, behind this screen, whichever
+        // entrance walked. The one judgement
+        // below decides whether this screen
+        // returns from the fixed failure content
+        // to the ordinary display processing.
+        NovelStore.shared.readingURLResolvedSubject
+            .sink { [weak self] resolvedID in
+                guard let self, self.item != nil,
+                      self.ownRegistrationIDs()
+                          .contains(resolvedID)
+                else { return }
+                self.showDecidedReadingPageFromFailure()
             }
             .store(in: &pageCancellables)
     }
@@ -8678,6 +10591,85 @@ final class NovelBrowserController: ObservableObject {
     /// the base page shifts to that page.
     private var pendingBaseShift:
         (target: URL, baseEpisode: Int)?
+
+    /// The one judgement for returning this
+    /// screen from the fixed failure content to
+    /// the ordinary display processing: the
+    /// screen shows the failure content, the
+    /// reading URL is no longer undetermined,
+    /// and the decided reading page differs
+    /// from the failure display's placeholder
+    /// page. Only then does the screen move, by
+    /// the same navigation every explicit move
+    /// uses — gate, fetch, save, extraction and
+    /// display decision included; there is no
+    /// decided-position display path of its
+    /// own. Anything else leaves the screen as
+    /// it is: a body being read is never
+    /// replaced, contents browsing stays on the
+    /// contents, a failure whose page did not
+    /// change is never fetched again, and
+    /// material that does not all stand falls
+    /// to not updating, where showing the site
+    /// again still displays the decided page.
+    /// A decided page held saved shows without
+    /// fetching; an unsaved one fetches only
+    /// under the fetch condition, so under
+    /// キャッシュ利用 or 手動 (or Wi-Fi時のみ
+    /// on mobile data, or offline) the failure
+    /// content stays. The scroll place follows
+    /// the reading position's record, and the
+    /// top when none is recorded.
+    private func showDecidedReadingPageFromFailure() {
+        guard !isUnregisteredPreview,
+              !isBrowsingContents,
+              let page, let item,
+              page.showingFailureContent,
+              !page.isDisplayCovered,
+              let placeholder =
+                  page.failureContentPageURL,
+              !NovelStore.shared
+                  .readingURLUndetermined(for: item),
+              let decided = NovelStore.shared
+                  .resumeURL(for: item),
+              !NovelLinkDetector.isSamePage(
+                  placeholder, decided),
+              !NovelStore.shared.isContentsURL(
+                  decided, for: item)
+        else { return }
+        if page.isLoading {
+            // The failure content itself is still
+            // loading; judge again once it has
+            // settled, from the same one place.
+            failureSettleCancellable = page.$isLoading
+                .dropFirst()
+                .filter { !$0 }
+                .first()
+                .sink { [weak self] _ in
+                    self?.failureSettleCancellable = nil
+                    self?
+                        .showDecidedReadingPageFromFailure()
+                }
+            return
+        }
+        let held = PageArchiveStore.hasSavedPage(
+            itemID: item.id,
+            registeredURL: item.url,
+            pageURL: decided)
+        let context = unsavedMoveContext(item)
+        let mayFetch = context.timing.mayFetch(
+            isWiFi: context.isWiFi,
+            isOnline: context.isOnline)
+        guard held || mayFetch else { return }
+        let recordedY = NovelStore.shared
+            .progress(for: item)?.scrollY
+        _ = navigate(
+            to: decided, force: true,
+            restoreY: recordedY.flatMap {
+                $0 > 0 ? $0 : nil
+            },
+            allowUnsavedFetch: !held && mayFetch)
+    }
 
     /// Body text for the episode being read was
     /// saved behind the shown page (the unified
@@ -8758,6 +10750,7 @@ final class NovelBrowserController: ObservableObject {
             // the page being read, and the one
             // unified check runs behind it.
             self.item = item
+            refreshHeldEpisodeNumbers()
             isTextDisplay = self.forcePageDisplay
                 ? false
                 : NovelStore.shared
@@ -8787,6 +10780,7 @@ final class NovelBrowserController: ObservableObject {
             forcePageDisplay || isUnregisteredPreview
         self.item = item
         self.page = page
+        refreshHeldEpisodeNumbers()
         links = NovelLinkSet()
         setRemainingSeconds(nil)
         countdown = nil
@@ -8885,6 +10879,7 @@ final class NovelBrowserController: ObservableObject {
             !shownBelongsToRegistration
         forcePageDisplay = true
         self.item = item
+        refreshHeldEpisodeNumbers()
         isTextDisplay = false
         page.novelTextPriority = false
         textShowsImages = NovelStore.shared
@@ -8929,19 +10924,15 @@ final class NovelBrowserController: ObservableObject {
               !NovelStore.shared.isContentsURL(
                   currentURL, for: item)
         else { return }
-        NovelStore.shared.beginEpisodeNumbersBatch(
-            itemID: item.id)
-        NovelStore.shared.recordEpisodeLinks(
-            itemID: item.id, current: currentURL,
-            previous: links.previous,
-            next: links.next)
-        updateCurrentEpisode()
-        NovelStore.shared.recordEpisode(
-            itemID: item.id, url: currentURL,
-            episode: currentEpisode,
-            hasNext: links.next != nil ? true : nil)
-        NovelStore.shared.endEpisodeNumbersBatch(
-            itemID: item.id)
+        let recorded = NovelStore.shared
+            .recordShownEpisode(
+                item: item, url: currentURL,
+                previous: links.previous,
+                next: links.next,
+                isEpisodePage: links.isEpisodePage,
+                recordPosition: true
+            ) { item }
+        applyPlacement(recorded.placement)
         saveCurrentProgress(force: true)
     }
 
@@ -8954,6 +10945,7 @@ final class NovelBrowserController: ObservableObject {
         pageObservations.forEach { $0.invalidate() }
         pageObservations = []
         pageCancellables.removeAll()
+        failureSettleCancellable = nil
         swipeGestureHandler.detach()
         clearPendingUnsavedMove()
         isAutoRunning = false
@@ -9612,6 +11604,19 @@ final class NovelBrowserController: ObservableObject {
             currentURL = url
             isDetermined = true
             scanAttempts = 0
+            if store.readingURLUndetermined(
+                for: item) {
+                // The reading episode is known but
+                // its page is not: 前へ・次へ have
+                // no links to follow, and the
+                // episode jump stays untappable
+                // until the page is decided. The
+                // bar still shows the recorded
+                // episode.
+                currentEpisode = store.progress(
+                    for: item)?.currentEpisode
+                currentEpisodeUnknown = true
+            }
             return
         }
         // Only inspect the page already being displayed; never crawl ahead.
@@ -9624,14 +11629,20 @@ final class NovelBrowserController: ObservableObject {
                 contentsIndex = index
             }
         }
+        var judgementContext:
+            NovelLinkJudgementContext?
         if let result = try? await page.webView.evaluateJavaScript(NovelLinkDetector.extractScript),
            let json = result as? String {
-            let classified = NovelLinkDetector.classify(
-                json: json, currentURL: url, item: item,
-                browsingContents: isBrowsingContents,
-                store: store)
-            if classified != links {
-                links = classified
+            let classified = NovelLinkDetector
+                .classifyWithJudgementContext(
+                    json: json, currentURL: url,
+                    item: item,
+                    browsingContents:
+                        isBrowsingContents,
+                    store: store)
+            judgementContext = classified.context
+            if classified.links != links {
+                links = classified.links
             }
             scanAttempts = 0
         } else if scanAttempts < 4 {
@@ -9650,14 +11661,17 @@ final class NovelBrowserController: ObservableObject {
             // own at all).
             if let recorded = store.recordedNovelLinks(
                 for: item, pageURL: url) {
-                if links.previous == nil {
-                    links.previous = recorded.previousURL
+                if links.previous == nil,
+                   let previous = recorded.previousURL {
+                    links.previous = previous
                 }
-                if links.next == nil {
-                    links.next = recorded.nextURL
+                if links.next == nil,
+                   let next = recorded.nextURL {
+                    links.next = next
                 }
-                if recorded.previousURL != nil
-                    || recorded.nextURL != nil {
+                if (recorded.previousURL != nil
+                    || recorded.nextURL != nil),
+                   !links.isEpisodePage {
                     links.isEpisodePage = true
                 }
             }
@@ -9712,50 +11726,58 @@ final class NovelBrowserController: ObservableObject {
         if !isUnregisteredPreview,
            shownPageRecordsAllowed(
                url: url, item: item) {
-        store.beginEpisodeNumbersBatch(itemID: item.id)
-        // Learn the previous/next relations of this
-        // episode page before counting. Contents pages
-        // and non-episode pages record no relations.
-        if links.isEpisodePage {
-            store.recordEpisodeLinks(
-                itemID: item.id, current: url,
-                previous: links.previous, next: links.next)
-        }
-        // Moving before the base page with 前へ shifts
-        // the base page to this page.
-        if let shift = pendingBaseShift,
-           NovelLinkDetector.isSamePage(url, shift.target) {
-            pendingBaseShift = nil
-            if shift.baseEpisode > 1,
-               store.requestBasePageChange(
-                   item: item, newBaseURL: url,
-                   newBaseEpisode: shift.baseEpisode - 1,
-                   reason: .movedBeforeBase) {
-                var moved = item
-                moved.urlString = url.absoluteString
-                moved.baseEpisode = shift.baseEpisode - 1
-                self.item = moved
+            // The relation record, a possible
+            // base-page move, the placement and the
+            // position record settle together in
+            // the store, for this site only. Only
+            // episode pages move the reading
+            // position, and an update check
+            // reloading the open page is not the
+            // user opening it, so it never records
+            // the position either.
+            let recorded = store.recordShownEpisode(
+                item: item, url: url,
+                previous: links.previous,
+                next: links.next,
+                isEpisodePage: links.isEpisodePage,
+                recordPosition:
+                    !page.consumeAutoCheckReload(),
+                carriedPosition: judgementContext?
+                    .chainedEpisodePosition
+            ) { [self] in
+                // Moving before the base page with
+                // 前へ shifts the base page to this
+                // page, between the relation record
+                // and the placement.
+                if let shift = pendingBaseShift,
+                   NovelLinkDetector.isSamePage(
+                       url, shift.target) {
+                    pendingBaseShift = nil
+                    if shift.baseEpisode > 1,
+                       store.requestBasePageChange(
+                           item: item, newBaseURL: url,
+                           newBaseEpisode:
+                               shift.baseEpisode - 1,
+                           reason: .movedBeforeBase) {
+                        var moved = item
+                        moved.urlString =
+                            url.absoluteString
+                        moved.baseEpisode =
+                            shift.baseEpisode - 1
+                        self.item = moved
+                    }
+                } else if pendingBaseShift != nil,
+                          links.isEpisodePage {
+                    pendingBaseShift = nil
+                }
+                return self.item ?? item
             }
-        } else if pendingBaseShift != nil,
-                  links.isEpisodePage {
-            pendingBaseShift = nil
-        }
-        updateCurrentEpisode()
-        // Only episode pages move the reading position.
-        // An update check reloading the open page is not
-        // the user opening it, so it never records the
-        // position either.
-        let autoCheckReload = page.consumeAutoCheckReload()
-        if links.isEpisodePage, !autoCheckReload {
-            store.recordEpisode(
-                itemID: item.id, url: url,
-                episode: currentEpisode,
-                hasNext: links.next != nil ? true : nil)
-        }
-        store.endEpisodeNumbersBatch(itemID: item.id)
+            applyPlacement(recorded.placement)
         } else {
             pendingBaseShift = nil
-            updateCurrentEpisode()
+            updateCurrentEpisode(
+                carriedPosition: judgementContext?
+                    .chainedEpisodePosition)
             _ = page.consumeAutoCheckReload()
         }
         await applyStyleIfNeeded(page: page, force: true)
@@ -9849,10 +11871,12 @@ final class NovelBrowserController: ObservableObject {
                 .evaluateJavaScript(
                     NovelLinkDetector.extractScript),
               let json = result as? String else { return }
-        var refreshed = NovelLinkDetector.classify(
-            json: json, currentURL: url, item: item,
-            browsingContents: isBrowsingContents,
-            store: NovelStore.shared)
+        let classified = NovelLinkDetector
+            .classifyWithJudgementContext(
+                json: json, currentURL: url, item: item,
+                browsingContents: isBrowsingContents,
+                store: NovelStore.shared)
+        var refreshed = classified.links
         if isBrowsingContents {
             refreshed.previous = nil
             refreshed.next = nil
@@ -9872,18 +11896,17 @@ final class NovelBrowserController: ObservableObject {
            !isUnregisteredPreview,
            shownPageRecordsAllowed(
                url: url, item: item) {
-            NovelStore.shared.beginEpisodeNumbersBatch(
-                itemID: item.id)
-            NovelStore.shared.recordEpisodeLinks(
-                itemID: item.id, current: url,
-                previous: links.previous, next: links.next)
-            updateCurrentEpisode()
-            NovelStore.shared.recordEpisode(
-                itemID: item.id, url: url,
-                episode: currentEpisode,
-                hasNext: links.next != nil ? true : nil)
-            NovelStore.shared.endEpisodeNumbersBatch(
-                itemID: item.id)
+            let recorded = NovelStore.shared
+                .recordShownEpisode(
+                    item: item, url: url,
+                    previous: links.previous,
+                    next: links.next,
+                    isEpisodePage: links.isEpisodePage,
+                    recordPosition: true,
+                    carriedPosition: classified.context?
+                        .chainedEpisodePosition
+                ) { item }
+            applyPlacement(recorded.placement)
         }
     }
 
@@ -9909,7 +11932,24 @@ final class NovelBrowserController: ObservableObject {
         lastSavedY = 0
     }
 
-    private func updateCurrentEpisode() {
+    /// Applies a placement only when it actually
+    /// changed: assigning the same episode /
+    /// unknown values still publishes and redraws
+    /// the bar (an open menu included).
+    private func applyPlacement(
+        _ placement: NovelStore.ShownEpisodePlacement
+    ) {
+        if currentEpisode != placement.episode {
+            currentEpisode = placement.episode
+        }
+        if currentEpisodeUnknown != placement.unknown {
+            currentEpisodeUnknown = placement.unknown
+        }
+    }
+
+    private func updateCurrentEpisode(
+        carriedPosition: Int?? = nil
+    ) {
         if isUnregisteredPreview {
             // Only the entered page itself can be
             // placed, as the base episode it was
@@ -9922,45 +11962,35 @@ final class NovelBrowserController: ObservableObject {
                    .baseURL(for: item),
                NovelLinkDetector.isSamePage(
                    currentURL, base) {
-                currentEpisode = NovelStore.shared
-                    .baseEpisode(for: item)
-                currentEpisodeUnknown = false
+                applyPlacement(.init(
+                    episode: NovelStore.shared
+                        .baseEpisode(for: item),
+                    unknown: false))
             } else if links.isEpisodePage {
-                currentEpisode = nil
-                currentEpisodeUnknown = true
+                applyPlacement(.init(
+                    episode: nil, unknown: true))
             } else {
-                currentEpisode = nil
-                currentEpisodeUnknown = false
+                applyPlacement(.init(
+                    episode: nil, unknown: false))
             }
             return
         }
-        guard let currentURL, links.isEpisodePage, let item else {
-            currentEpisode = nil
-            currentEpisodeUnknown = false
+        guard let item else {
+            applyPlacement(.init(
+                episode: nil, unknown: false))
             return
         }
-        // Actual episode number from the base page along
-        // the chain. When the chain cannot place this
-        // page, a number recorded for this same page
-        // earlier still stands; otherwise the position
-        // is unknown ("?/total") rather than guessed
-        // from the episode list or URL shape.
-        if let position = NovelStore.shared.episodePosition(
-            for: item, url: currentURL) {
-            currentEpisode = position
-            currentEpisodeUnknown = false
-            return
-        }
-        if let progress = NovelStore.shared.progress(for: item),
-           let progressURL = URL(string: progress.urlString),
-           NovelLinkDetector.isSamePage(progressURL, currentURL),
-           let stored = progress.currentEpisode {
-            currentEpisode = stored
-            currentEpisodeUnknown = false
-            return
-        }
-        currentEpisode = nil
-        currentEpisodeUnknown = true
+        // The placement judgement itself lives in
+        // the store (this site only); the screen
+        // only applies the result. A carried
+        // chained number from this showing's
+        // judgement material stands when nothing
+        // recorded since the capture.
+        applyPlacement(NovelStore.shared
+            .shownEpisodePlacement(
+                for: item, url: currentURL,
+                isEpisodePage: links.isEpisodePage,
+                carriedPosition: carriedPosition))
     }
 
     private func applyStyleIfNeeded(page: WebPage, force: Bool = false) async {
@@ -10124,7 +12154,18 @@ final class NovelBrowserController: ObservableObject {
 struct NovelBarView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject var controller: NovelBrowserController
-    @ObservedObject private var store = NovelStore.shared
+    /// Only the settings are observed here (font
+    /// scale, auto mode / seconds): this work's
+    /// episode numbers and saved pages follow
+    /// through the controller, and another site's
+    /// numbers changing during a full update must
+    /// not redraw the bar under the reader.
+    @ObservedObject private var settingsObservation =
+        NovelStore.shared.settingsObservation
+    private var store: NovelStore { .shared }
+    private var settings: NovelSettings {
+        settingsObservation.settings
+    }
     // Base sizes for the text contents, scaled by
     // the app's text size first; 小説の文字サイズ
     // multiplies them in contentsFont below.
@@ -10140,8 +12181,8 @@ struct NovelBarView: View {
     /// 小説の文字サイズ for the text contents:
     /// 「変更しない」 keeps the app's own size.
     private var contentsFontScale: Double {
-        store.settings.fontScale > 0
-            ? store.settings.fontScale : 1
+        settings.fontScale > 0
+            ? settings.fontScale : 1
     }
 
     private func contentsFont(
@@ -10206,12 +12247,12 @@ struct NovelBarView: View {
                 Button {
                     store.updateSettings { $0.autoMode = "page" }
                 } label: {
-                    Label("自動ページ送り", systemImage: store.settings.autoMode != "time" ? "checkmark" : "doc.text")
+                    Label("自動ページ送り", systemImage: settings.autoMode != "time" ? "checkmark" : "doc.text")
                 }
                 Button {
                     store.updateSettings { $0.autoMode = "time" }
                 } label: {
-                    Label("時間送り", systemImage: store.settings.autoMode == "time" ? "checkmark" : "clock")
+                    Label("時間送り", systemImage: settings.autoMode == "time" ? "checkmark" : "clock")
                 }
             }
             Button {
@@ -10302,9 +12343,9 @@ struct NovelBarView: View {
     }
 
     private var remainingText: String {
-        if !autoOn { return "\(store.settings.autoSeconds)秒" }
+        if !autoOn { return "\(settings.autoSeconds)秒" }
         if let remaining = controller.remainingSeconds { return "\(remaining)秒" }
-        return "\(store.settings.autoSeconds)秒"
+        return "\(settings.autoSeconds)秒"
     }
 
     private var episodeText2: String {
@@ -10326,7 +12367,7 @@ struct NovelBarView: View {
                     Text("自動送りの秒数")
                     Spacer()
                     TextField("秒数", value: Binding(
-                        get: { store.settings.autoSeconds },
+                        get: { settings.autoSeconds },
                         set: { controller.setAutoSeconds($0) }
                     ), format: .number)
                     .keyboardType(.numberPad)
@@ -10334,7 +12375,7 @@ struct NovelBarView: View {
                     .frame(width: 70)
                     Text("秒")
                     Stepper("", value: Binding(
-                        get: { store.settings.autoSeconds },
+                        get: { settings.autoSeconds },
                         set: { controller.setAutoSeconds($0) }
                     ), in: 1...999)
                     .labelsHidden()
@@ -10684,13 +12725,22 @@ enum NovelFetchPriority {
 /// slot forever. The wait time runs from the last finished fetch
 /// on the host to the next start.
 enum NovelDomainGate {
-    private struct HostState: Codable {
+    private struct HostState: Codable, Equatable {
         var leases: [String: Double] = [:] // token -> expiry
         var lastFinishedAt: Double = 0
         var manualWaiting: [String: Double] = [:] // token -> expiry
     }
     private static let key = "novelDomainGate.v1"
     private static let lock = NSLock()
+    /// How long a manual-waiting marker stands
+    /// without renewal. The marker is renewed
+    /// only once half of this has run out (see
+    /// `acquire`), so a manual wait writes the
+    /// gate state about once per half marker
+    /// life instead of on every poll, while the
+    /// marker itself never expires under a
+    /// waiter that is still polling.
+    private static let manualMarkerSeconds = 60.0
 
     private static var defaults: UserDefaults {
         PhoneWidgetAppGroup.defaults ?? .standard
@@ -10703,7 +12753,32 @@ enum NovelDomainGate {
     }
 
     private static func saveLocked(_ states: [String: HostState]) {
+        NovelPerformanceCounters.recordDomainGateWrite()
         StoredJSON.save(states, key: key, defaults: defaults)
+    }
+
+    /// Writes one host's state back only when it
+    /// actually changed from what was read: a
+    /// waiter polling for a slot re-reads every
+    /// host's state each poll (another process
+    /// may hold a lease), but while nothing
+    /// changed — no lease taken or expired, no
+    /// manual marker renewed — writing the whole
+    /// state back every poll is pure cost, and
+    /// it also rewrites other hosts' entries
+    /// exactly as read.
+    private static func saveIfChangedLocked(
+        _ states: [String: HostState], host: String,
+        state: HostState, stored: HostState?
+    ) {
+        if let stored {
+            guard state != stored else { return }
+        } else {
+            guard state != HostState() else { return }
+        }
+        var next = states
+        next[host] = state
+        saveLocked(next)
     }
 
     private static func pruned(_ state: HostState, now: Date) -> HostState {
@@ -10723,7 +12798,35 @@ enum NovelDomainGate {
     static func acquire(host: String, settings: NovelDomainSettings,
                         priority: NovelFetchPriority,
                         mode: UpdateMode = .screen,
-                        deadline: Date? = nil) async -> String? {
+                        deadline: Date? = nil,
+                        siteID: UUID? = nil,
+                        accessKind:
+                            NovelPerformanceCounters
+                            .SiteAccessKind? = nil)
+        async -> String? {
+        // Diagnostic only: how long this wait
+        // took and what access followed it. The
+        // kind defaults from the priority; a
+        // caller whose fetch is not what its
+        // priority says (contents, pending,
+        // re-fetch) names its own.
+        let waitStartedAt = Date()
+        let kind = accessKind ?? {
+            switch priority {
+            case .manual: return .manual
+            case .update: return .update
+            case .prefetch: return .prefetch
+            }
+        }()
+        func recordWait(acquired: Bool) {
+            NovelPerformanceCounters
+                .recordDomainGateAcquire(
+                    waitSeconds: Date()
+                        .timeIntervalSince(
+                            waitStartedAt),
+                    acquired: acquired,
+                    siteID: siteID, kind: kind)
+        }
         let leaseSeconds = TimeInterval(
             TimeoutSettingsStore.parameters(for: mode).domainLeaseSeconds)
         let host = host.lowercased()
@@ -10732,7 +12835,9 @@ enum NovelDomainGate {
             lock.lock()
             var states = loadLocked()
             var state = pruned(states[host] ?? HostState(), now: Date())
-            state.manualWaiting[token] = Date().timeIntervalSince1970 + 60
+            state.manualWaiting[token] =
+                Date().timeIntervalSince1970
+                + manualMarkerSeconds
             states[host] = state
             saveLocked(states)
             lock.unlock()
@@ -10741,17 +12846,24 @@ enum NovelDomainGate {
             if priority == .manual {
                 lock.lock()
                 var states = loadLocked()
-                states[host]?.manualWaiting[token] = nil
-                saveLocked(states)
+                if states[host]?.manualWaiting
+                    .removeValue(forKey: token) != nil {
+                    saveLocked(states)
+                }
                 lock.unlock()
             }
         }
         while !Task.isCancelled {
-            if let deadline, Date() >= deadline { return nil }
+            if let deadline, Date() >= deadline {
+                recordWait(acquired: false)
+                return nil
+            }
+            NovelPerformanceCounters.recordDomainGatePoll()
             let now = Date()
             lock.lock()
             var states = loadLocked()
-            var state = pruned(states[host] ?? HostState(), now: now)
+            let stored = states[host]
+            var state = pruned(stored ?? HostState(), now: now)
             let waitUntil = state.lastFinishedAt + Double(settings.waitSeconds)
             // Manual display goes before update
             // confirmation, prefetch and pending-save
@@ -10761,23 +12873,51 @@ enum NovelDomainGate {
             if state.leases.count < settings.maxConcurrent,
                now.timeIntervalSince1970 >= waitUntil, !manualAhead {
                 state.leases[token] = now.timeIntervalSince1970 + leaseSeconds
+                // The manual marker ends with the
+                // wait, in this same write: the
+                // defer below then finds no marker
+                // to remove and writes nothing, so
+                // taking a slot is one gate write,
+                // not two. Other manual waiters'
+                // markers stand.
+                state.manualWaiting[token] = nil
                 states[host] = state
                 saveLocked(states)
                 lock.unlock()
+                recordWait(acquired: true)
                 return token
             }
             if priority == .manual {
                 // Renew while waiting, so a long
                 // communication ahead cannot expire
-                // the manual priority marker.
-                state.manualWaiting[token] =
-                    now.timeIntervalSince1970 + 60
+                // the manual priority marker — but
+                // only once half its life has run
+                // out. Renewing to a fresh expiry on
+                // every poll was a write of the
+                // whole gate state every poll for a
+                // marker that still stood; leaving a
+                // standing marker as read is not a
+                // change, and `saveIfChangedLocked`
+                // then writes nothing. The poll
+                // itself continues, so the half-life
+                // renewal still lands long before
+                // expiry.
+                let expiry = state.manualWaiting[token]
+                    ?? 0
+                if expiry - now.timeIntervalSince1970
+                    <= manualMarkerSeconds / 2 {
+                    state.manualWaiting[token] =
+                        now.timeIntervalSince1970
+                        + manualMarkerSeconds
+                }
             }
-            states[host] = state
-            saveLocked(states)
+            saveIfChangedLocked(
+                states, host: host, state: state,
+                stored: stored)
             lock.unlock()
             try? await Task.sleep(for: .milliseconds(200))
         }
+        recordWait(acquired: false)
         return nil
     }
 
@@ -10797,13 +12937,15 @@ enum NovelDomainGate {
         let host = host.lowercased()
         lock.lock()
         defer { lock.unlock() }
-        var states = loadLocked()
-        var state = pruned(states[host] ?? HostState(), now: Date())
+        let states = loadLocked()
+        let stored = states[host]
+        var state = pruned(stored ?? HostState(), now: Date())
         if state.leases.removeValue(forKey: token) != nil {
             state.lastFinishedAt = Date().timeIntervalSince1970
         }
-        states[host] = state
-        saveLocked(states)
+        saveIfChangedLocked(
+            states, host: host, state: state,
+            stored: stored)
     }
 }
 
@@ -10821,6 +12963,22 @@ struct NovelPrefetchProgress: Equatable {
 final class NovelPrefetchCoordinator: ObservableObject {
     static let shared = NovelPrefetchCoordinator()
     @Published private(set) var progress: [UUID: NovelPrefetchProgress] = [:]
+    /// The site whose prefetch progress actually
+    /// changed, so a list row can follow its own
+    /// site's spinner / done-total alone instead
+    /// of observing the whole coordinator and
+    /// redrawing for every other site's page.
+    let progressChangedSubject =
+        PassthroughSubject<UUID, Never>()
+
+    private func setProgress(
+        _ value: NovelPrefetchProgress?,
+        for itemID: UUID
+    ) {
+        guard progress[itemID] != value else { return }
+        progress[itemID] = value
+        progressChangedSubject.send(itemID)
+    }
     private var cancelledIDs: Set<UUID> = []
     private var runningIDs: Set<UUID> = []
     private var manualPauseCount = 0
@@ -11105,7 +13263,9 @@ final class NovelPrefetchCoordinator: ObservableObject {
             .prefetchCount(for: context)
         guard count > 0, item.url?.host != nil else { return }
         runningIDs.insert(item.id)
-        progress[item.id] = NovelPrefetchProgress(done: 0, total: count)
+        setProgress(
+            NovelPrefetchProgress(done: 0, total: count),
+            for: item.id)
         reportEpisodeProgress(item.id)
         // The reading position is held aside for the
         // whole run: fetching advances its own cursor
@@ -11124,15 +13284,18 @@ final class NovelPrefetchCoordinator: ObservableObject {
             // only what restoring the reading
             // position asked for, before the caller
             // ends this site's spinner (and releases
-            // its held sort place). The version bump
-            // still forces the rows to recompute.
-            store.noteSavedPagesChanged()
+            // its held sort place). The saved-page
+            // change is named for this site only, and
+            // the numbers refresh is the flush below,
+            // not a second request through it.
+            store.noteSavedPagesChanged(
+                for: item, refreshNumbers: false)
             store.flushPendingEpisodeNumbers(for: item.id)
             runningIDs.remove(item.id)
             finishedProgressDone[item.id] = max(
                 finishedProgressDone[item.id] ?? 0,
                 progress[item.id]?.done ?? 0)
-            progress[item.id] = nil
+            setProgress(nil, for: item.id)
             reportEpisodeProgress(item.id)
         }
         // A contents-only registration resolves its
@@ -11161,6 +13324,19 @@ final class NovelPrefetchCoordinator: ObservableObject {
         item = resolution.item
         let settings = store.domainSettings(for: item)
         guard let host = item.url?.host else { return }
+        // On the "current page" basis, deciding an
+        // undetermined reading URL (in the update
+        // check) wins over prefetching: while it
+        // is still undetermined there is no
+        // current page to prefetch from, and the
+        // placeholder base page must not stand in
+        // for it. On the "saved pages" basis
+        // prefetch runs as before, from the
+        // furthest saved page.
+        if settings.prefetchBasis != "loaded",
+           store.readingURLUndetermined(for: item) {
+            return
+        }
         // Prefetch entry is limited to the base page,
         // the reading position, or the furthest saved
         // page connected to the base page.
@@ -11251,12 +13427,13 @@ final class NovelPrefetchCoordinator: ObservableObject {
                 basis, item: item, host: host,
                 settings: settings, mode: mode,
                 deadline: deadline,
-                saveToken: saveToken)
+                saveToken: saveToken).loaded
             else { return }
-            let judgement = NovelLinkDetector.judgement(
-                html: refilled.html,
-                currentURL: refilled.finalURL,
-                item: item, store: store)
+            let judgement = await NovelLinkDetector
+                .judgementOffMain(
+                    html: refilled.html,
+                    currentURL: refilled.finalURL,
+                    item: item, store: store)
             carriedJudgement = judgement
             store.recordEpisodeLinks(
                 itemID: item.id, current: refilled.finalURL,
@@ -11268,8 +13445,10 @@ final class NovelPrefetchCoordinator: ObservableObject {
             if basisNeedsSaveCounting,
                refilled.statusCode != 304 {
                 done += 1
-                progress[item.id] = NovelPrefetchProgress(
-                    done: done, total: count)
+                setProgress(
+                    NovelPrefetchProgress(
+                        done: done, total: count),
+                    for: item.id)
                 reportEpisodeProgress(item.id)
             }
         }
@@ -11311,7 +13490,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
                     settings: settings, mode: mode,
                     deadline: deadline,
                     saveToken: saveToken,
-                    carried: carriedJudgement)
+                    carried: carriedJudgement).next
             else { return }
             // Already saved: follow its next link onward
             // without consuming the prefetch count, so a
@@ -11330,16 +13509,18 @@ final class NovelPrefetchCoordinator: ObservableObject {
             guard let loaded = await fetchAndSave(
                 next, item: item, host: host, settings: settings,
                 mode: mode, deadline: deadline,
-                saveToken: saveToken) else { return }
+                saveToken: saveToken).loaded
+            else { return }
             // The prefetched page's relations join the
             // chain, so its position is decided by the
             // chain, not by when it was saved.
             store.recordEpisodeRelation(
                 itemID: item.id, from: base, to: loaded.finalURL)
-            let judgement = NovelLinkDetector.judgement(
-                html: loaded.html,
-                currentURL: loaded.finalURL,
-                item: item, store: store)
+            let judgement = await NovelLinkDetector
+                .judgementOffMain(
+                    html: loaded.html,
+                    currentURL: loaded.finalURL,
+                    item: item, store: store)
             carriedJudgement = judgement
             store.recordEpisodeLinks(
                 itemID: item.id, current: loaded.finalURL,
@@ -11352,9 +13533,264 @@ final class NovelPrefetchCoordinator: ObservableObject {
             // it does not consume the count either.
             if loaded.statusCode == 304 { continue }
             done += 1
-            progress[item.id] = NovelPrefetchProgress(done: done, total: count)
+            setProgress(
+                NovelPrefetchProgress(
+                    done: done, total: count),
+                for: item.id)
             reportEpisodeProgress(item.id)
         }
+    }
+
+    /// How walking to an undetermined reading
+    /// position ended. `fetched` counts pages
+    /// actually fetched and saved on the way
+    /// (saved pages followed through their
+    /// records do not count) and `walked` counts
+    /// the episodes advanced from the starting
+    /// known page, both for the diagnostic.
+    enum UndeterminedReadingResolution {
+        /// The reading episode's page is decided.
+        case resolved(url: URL, fetched: Int, walked: Int)
+        /// The overall deadline (or a stop) cut
+        /// the walk short; the pages reached stay
+        /// saved, so the next update walks on
+        /// from nearer the position.
+        case partial(fetched: Int, walked: Int)
+        /// Walking without fetching reached a
+        /// page only a fetch can pass: an unsaved
+        /// page, or the last saved page whose
+        /// next link only its re-read can tell.
+        /// That round is skipped, never a
+        /// failure, and the position stays
+        /// undetermined for a later entrance.
+        case needsFetch(walked: Int)
+        /// The walk cannot continue: no next
+        /// link, a login screen, an error
+        /// response, or a cycle. Carries the
+        /// error status when there was one, for
+        /// the broken-link judgement.
+        case failed(
+            fetched: Int, walked: Int,
+            statusCode: Int?)
+    }
+
+    /// Walks from a known page to the episode of
+    /// an undetermined reading position, inside
+    /// the shared update check (the check side of
+    /// one site's 確認→先取り unit; there is no
+    /// bulk-only path). The walk starts at the
+    /// known page nearest the episode in the base
+    /// page's direction and follows next links
+    /// with the same parts prefetch walks with —
+    /// `candidateNext` decides the next page,
+    /// `fetchAndSave` fetches and saves through
+    /// the domain gate and the extraction queue —
+    /// only the stopping condition differs: the
+    /// reading episode, not a count. The prefetch
+    /// count is not consumed. Saved pages are
+    /// followed through their records without
+    /// fetching. The contents page and the URL
+    /// shape never decide a page. Limits are the
+    /// existing ones only: the caller's overall
+    /// deadline, the domain wait inside the gate,
+    /// and the per-page fetch timeout.
+    ///
+    /// `mayFetch` is false only for a display
+    /// entrance whose fetch condition, interval
+    /// or connectivity forbids fetching: the
+    /// walk still runs through every known page
+    /// and stops before the first fetch — an
+    /// unsaved page's fetch, and the last saved
+    /// page's re-read — as `needsFetch`. Saved
+    /// pages are never refetched either way.
+    func resolveUndeterminedReadingURL(
+        _ passedItem: LinkItem, episode: Int,
+        mode: UpdateMode, deadline: Date,
+        mayFetch: Bool,
+        saveToken: PageArchiveStore.SaveToken
+    ) async -> UndeterminedReadingResolution {
+        let store = NovelStore.shared
+        let item = store.registration(for: passedItem.id)
+            ?? passedItem
+        if let known = store.knownEpisodeURL(
+            for: item, episode: episode) {
+            return .resolved(
+                url: known, fetched: 0, walked: 0)
+        }
+        guard let host = item.url?.host,
+              let start = store.knownEpisodePage(
+                for: item, atOrBefore: episode)
+        else {
+            return .failed(
+                fetched: 0, walked: 0,
+                statusCode: nil)
+        }
+        let settings = store.domainSettings(for: item)
+        var cursor = start.url
+        var cursorEpisode = start.episode
+        var fetched = 0
+        func walked() -> Int {
+            cursorEpisode - start.episode
+        }
+        var carriedJudgement: NovelPageJudgement?
+        func stopped() -> Bool {
+            Task.isCancelled
+                || cancelledIDs.contains(item.id)
+                || Date() >= deadline
+        }
+        // The starting page itself is saved first
+        // when it is not held, exactly as the
+        // prefetch basis refill does, so the pages
+        // after it are not saved out of order.
+        if !PageArchiveStore.hasSavedPage(
+            itemID: item.id, registeredURL: item.url,
+            pageURL: cursor) {
+            if !mayFetch {
+                return .needsFetch(walked: walked())
+            }
+            if stopped() {
+                return .partial(
+                    fetched: fetched, walked: walked())
+            }
+            store.beginEpisodeNumbersBatch(
+                itemID: item.id)
+            defer {
+                store.endEpisodeNumbersBatch(
+                    itemID: item.id)
+            }
+            let result = await fetchAndSave(
+                cursor, item: item, host: host,
+                settings: settings, mode: mode,
+                deadline: deadline,
+                saveToken: saveToken)
+            guard let loaded = result.loaded else {
+                return stopped()
+                    ? .partial(
+                        fetched: fetched,
+                        walked: walked())
+                    : .failed(
+                        fetched: fetched,
+                        walked: walked(),
+                        statusCode: result.statusCode)
+            }
+            let judgement = await NovelLinkDetector
+                .judgementOffMain(
+                    html: loaded.html,
+                    currentURL: loaded.finalURL,
+                    item: item, store: store)
+            carriedJudgement = judgement
+            store.recordEpisodeLinks(
+                itemID: item.id,
+                current: loaded.finalURL,
+                previous: judgement.links.previous,
+                next: judgement.links.next)
+            cursor = loaded.finalURL
+            store.noteRememberedTotal(for: item)
+            store.noteSavedPagesChanged(for: item)
+            if loaded.statusCode != 304 {
+                fetched += 1
+            }
+        }
+        var visitedKeys: Set<String> = []
+        while cursorEpisode < episode {
+            store.beginEpisodeNumbersBatch(
+                itemID: item.id)
+            defer {
+                store.endEpisodeNumbersBatch(
+                    itemID: item.id)
+            }
+            if stopped() {
+                return .partial(
+                    fetched: fetched, walked: walked())
+            }
+            let cursorKey = PageArchiveStore
+                .normalizedPageKey(cursor)
+            guard visitedKeys.insert(cursorKey).inserted
+            else {
+                // A next link led back to a page
+                // already stood on: a cycle, and
+                // the episode cannot be reached by
+                // walking.
+                return .failed(
+                    fetched: fetched, walked: walked(),
+                    statusCode: nil)
+            }
+            let candidate = await candidateNext(
+                after: cursor, item: item, host: host,
+                settings: settings, mode: mode,
+                deadline: deadline,
+                saveToken: saveToken,
+                carried: carriedJudgement,
+                mayFetch: mayFetch)
+            guard let next = candidate.next else {
+                if candidate.needsFetch {
+                    return .needsFetch(
+                        walked: walked())
+                }
+                return stopped()
+                    ? .partial(
+                        fetched: fetched,
+                        walked: walked())
+                    : .failed(
+                        fetched: fetched,
+                        walked: walked(),
+                        statusCode: candidate.statusCode)
+            }
+            if PageArchiveStore.hasSavedPage(
+                itemID: item.id,
+                registeredURL: item.url,
+                pageURL: next) {
+                store.recordEpisodeRelation(
+                    itemID: item.id,
+                    from: cursor, to: next)
+                cursor = next
+                cursorEpisode += 1
+                carriedJudgement = nil
+                continue
+            }
+            if !mayFetch {
+                return .needsFetch(walked: walked())
+            }
+            let result = await fetchAndSave(
+                next, item: item, host: host,
+                settings: settings, mode: mode,
+                deadline: deadline,
+                saveToken: saveToken)
+            guard let loaded = result.loaded else {
+                return stopped()
+                    ? .partial(
+                        fetched: fetched,
+                        walked: walked())
+                    : .failed(
+                        fetched: fetched,
+                        walked: walked(),
+                        statusCode: result.statusCode)
+            }
+            store.recordEpisodeRelation(
+                itemID: item.id, from: cursor,
+                to: loaded.finalURL)
+            let judgement = await NovelLinkDetector
+                .judgementOffMain(
+                    html: loaded.html,
+                    currentURL: loaded.finalURL,
+                    item: item, store: store)
+            carriedJudgement = judgement
+            store.recordEpisodeLinks(
+                itemID: item.id,
+                current: loaded.finalURL,
+                previous: judgement.links.previous,
+                next: judgement.links.next)
+            cursor = loaded.finalURL
+            cursorEpisode += 1
+            store.noteRememberedTotal(for: item)
+            store.noteSavedPagesChanged(for: item)
+            if loaded.statusCode != 304 {
+                fetched += 1
+            }
+        }
+        return .resolved(
+            url: cursor, fetched: fetched,
+            walked: walked())
     }
 
     /// Next episode URL after `base`, decided by the
@@ -11373,17 +13809,22 @@ final class NovelPrefetchCoordinator: ObservableObject {
     /// read from it, that page is the last saved page
     /// as far as the records tell, so it alone is
     /// loaded again to read its next link; the load
-    /// itself is not saved over the held copy.
+    /// itself is not saved over the held copy. A
+    /// caller that may not fetch (`mayFetch` false,
+    /// the display entrance's walk through known
+    /// pages) stops before that re-read and hears
+    /// `needsFetch` instead of a missing link.
     private func candidateNext(after base: URL, item: LinkItem, host: String,
                                settings: NovelDomainSettings,
                                mode: UpdateMode,
                                deadline: Date,
                                saveToken: PageArchiveStore
                                    .SaveToken,
-                               carried: NovelPageJudgement? = nil) async -> URL? {
+                               carried: NovelPageJudgement? = nil,
+                               mayFetch: Bool = true) async -> (next: URL?, statusCode: Int?, needsFetch: Bool) {
         let store = NovelStore.shared
         if store.isContentsURL(base, for: item) {
-            return nil
+            return (next: nil, statusCode: nil, needsFetch: false)
         }
         if let recordedNext = store.recordedNovelLinks(
             for: item, pageURL: base)?.nextURL
@@ -11391,7 +13832,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
                 for: item, after: base) {
             store.recordEpisodeRelation(
                 itemID: item.id, from: base, to: recordedNext)
-            return recordedNext
+            return (next: recordedNext, statusCode: nil, needsFetch: false)
         }
         // The judgement carried from fetching this
         // very page answers without judging its
@@ -11405,31 +13846,66 @@ final class NovelPrefetchCoordinator: ObservableObject {
            carried.itemID == item.id,
            NovelLinkDetector.isSamePage(
                carried.currentURL, base),
-           carried.settings == store.settings,
+           (carried.settingsVersion
+                .map { $0 == store.settingsVersion }
+                ?? (carried.settings
+                    == store.settings)),
            carried.contentsURLStrings
                == item.registeredContentsURLStrings,
            let next = carried.links.next {
             store.recordEpisodeRelation(
                 itemID: item.id, from: base, to: next)
-            return next
+            return (next: next, statusCode: nil, needsFetch: false)
         }
-        if let html = PageArchiveStore.savedHTML(itemID: item.id, registeredURL: item.url, pageURL: base) {
-            if let next = NovelLinkDetector.nextURL(fromHTML: html, currentURL: base, item: item, store: store) {
+        // The saved copy is read and judged off
+        // the main actor; only the relation
+        // record it earns stands on it.
+        let savedHTML = await Task.detached(
+            priority: .userInitiated
+        ) {
+            PageArchiveStore.savedHTML(
+                itemID: item.id,
+                registeredURL: item.url,
+                pageURL: base)
+        }.value
+        if let html = savedHTML {
+            let judgement = await NovelLinkDetector
+                .judgementOffMain(
+                    html: html, currentURL: base,
+                    item: item, store: store)
+            if let next = judgement.links.next {
                 store.recordEpisodeRelation(
                     itemID: item.id, from: base, to: next)
-                return next
+                return (next: next, statusCode: nil, needsFetch: false)
             }
         }
-        guard let loaded = await fetchPage(
+        // Only the re-read of this page itself
+        // is left, and it fetches: a walk that
+        // may not fetch stops here, before it,
+        // instead of reporting no next link.
+        guard mayFetch else {
+            return (next: nil, statusCode: nil,
+                    needsFetch: true)
+        }
+        let fetched = await fetchPage(
             base, item: item, host: host, settings: settings,
             mode: mode, deadline: deadline,
             saveToken: saveToken, save: false)
-        else { return nil }
-        guard let next = NovelLinkDetector.nextURL(fromHTML: loaded.html, currentURL: base, item: item, store: store)
-        else { return nil }
+        guard let loaded = fetched.loaded
+        else {
+            return (next: nil,
+                    statusCode: fetched.statusCode,
+                    needsFetch: false)
+        }
+        let judgement = await NovelLinkDetector
+            .judgementOffMain(
+                html: loaded.html, currentURL: base,
+                item: item, store: store)
+        guard let next = judgement.links.next
+        else { return (next: nil, statusCode: nil, needsFetch: false) }
         store.recordEpisodeRelation(
             itemID: item.id, from: base, to: next)
-        return next
+        return (next: next, statusCode: nil, needsFetch: false)
     }
 
     private func fetchAndSave(_ url: URL, item: LinkItem, host: String,
@@ -11437,7 +13913,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
                               mode: UpdateMode,
                               deadline: Date,
                               saveToken: PageArchiveStore
-                                  .SaveToken) async -> PageSaver.LoadedPage? {
+                                  .SaveToken) async -> GatedFetchResult {
         await fetchPage(url, item: item, host: host, settings: settings,
                         mode: mode, deadline: deadline,
                         saveToken: saveToken, save: true)
@@ -11459,6 +13935,17 @@ final class NovelPrefetchCoordinator: ObservableObject {
             }
         }
         return nil
+    }
+
+    /// One gated load's result: the loaded page,
+    /// or nil with the error status when the
+    /// response had one (for the broken-link
+    /// judgement). Prefetch only reads `loaded`;
+    /// walking to an undetermined reading
+    /// position also reads the status.
+    struct GatedFetchResult {
+        var loaded: PageSaver.LoadedPage?
+        var statusCode: Int? = nil
     }
 
     /// One gated load through the shared page saver: the page is
@@ -11484,7 +13971,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
                            deadline: Date,
                            saveToken: PageArchiveStore
                                .SaveToken,
-                           save: Bool) async -> PageSaver.LoadedPage? {
+                           save: Bool) async -> GatedFetchResult {
         // Skipped saved page: hand back the held copy
         // without taking a domain slot or touching the
         // network at all.
@@ -11492,20 +13979,27 @@ final class NovelPrefetchCoordinator: ObservableObject {
             for: item, pageURL: url) {
             let html = groupSavedHTML(
                 for: item, url: url) ?? ""
-            return PageSaver.LoadedPage(
-                html: html, finalURL: url, statusCode: 304)
+            return GatedFetchResult(
+                loaded: PageSaver.LoadedPage(
+                    html: html, finalURL: url,
+                    statusCode: 304))
         }
         let parameters = TimeoutSettingsStore.parameters(for: mode)
         guard let token = await NovelDomainGate.acquire(
             host: host, settings: settings, priority: .prefetch,
-            mode: mode, deadline: deadline) else { return nil }
+            mode: mode, deadline: deadline,
+            siteID: item.id, accessKind: .prefetch)
+        else { return GatedFetchResult(loaded: nil) }
         defer { NovelDomainGate.release(host: host, token: token) }
-        if cancelledIDs.contains(item.id) { return nil }
+        if cancelledIDs.contains(item.id) {
+            return GatedFetchResult(loaded: nil)
+        }
         let configuredTimeout = TimeInterval(
             parameters.prefetchSeconds)
         guard let timeout = UpdateDeadline.timeout(
             configured: configuredTimeout,
-            deadline: deadline) else { return nil }
+            deadline: deadline)
+        else { return GatedFetchResult(loaded: nil) }
         if save {
             let outcome = await AutoPageFetcher.fetchAndSave(
                 itemID: item.id, registeredURL: item.url,
@@ -11517,12 +14011,13 @@ final class NovelPrefetchCoordinator: ObservableObject {
                 })
             switch outcome {
             case .saved(let loaded):
-                return loaded
+                return GatedFetchResult(loaded: loaded)
             case .loginPage, .saveFailed:
                 bodyFailureIDs.insert(item.id)
-                return nil
-            case .fetchFailed:
-                return nil
+                return GatedFetchResult(loaded: nil)
+            case .fetchFailed(let statusCode):
+                return GatedFetchResult(
+                    loaded: nil, statusCode: statusCode)
             }
         }
         guard let loaded = await PageSaver.load(
@@ -11532,17 +14027,31 @@ final class NovelPrefetchCoordinator: ObservableObject {
             token: saveToken,
             acceptResult: {
                 NovelDomainGate.isLeaseValid(host: host, token: token)
-            }) else { return nil }
-        let assessment = LoginPageDetector.assess(
-            url: loaded.finalURL, html: loaded.html)
+            }) else { return GatedFetchResult(loaded: nil) }
+        // An error response is not a page: its
+        // links decide nothing and nothing is
+        // saved from it.
+        if let statusCode = loaded.statusCode,
+           UpdateLinkBrokenJudgement
+               .isErrorStatus(statusCode) {
+            return GatedFetchResult(
+                loaded: nil, statusCode: statusCode)
+        }
+        let assessment = await Task.detached(
+            priority: .userInitiated
+        ) {
+            NovelLinkDetector.loginAssessment(
+                url: loaded.finalURL,
+                html: loaded.html)
+        }.value
         LoginPageDetector.recordDiagnostic(
             url: loaded.finalURL, assessment: assessment,
             entrance: PageArchiveStore.SaveOrigin.prefetch.rawValue)
         if assessment.isLikelyLoginPage {
             bodyFailureIDs.insert(item.id)
-            return nil
+            return GatedFetchResult(loaded: nil)
         }
-        return loaded
+        return GatedFetchResult(loaded: loaded)
     }
 }
 
@@ -11623,7 +14132,12 @@ struct NovelSettingsSection: View {
     /// form rebuilds (same failure as the 7.23 fixed-text
     /// editor), so presentation lives one level up.
     @Binding var editingDomain: String?
-    @ObservedObject private var store = NovelStore.shared
+    /// Settings only: another site's episode
+    /// numbers changing during a full update must
+    /// not redraw the settings screen.
+    @ObservedObject private var settingsObservation =
+        NovelStore.shared.settingsObservation
+    private var store: NovelStore { .shared }
     @State private var newDomain = ""
     @State private var domainToDelete: String?
     @State private var initialDomainMessage: String?
@@ -11631,14 +14145,14 @@ struct NovelSettingsSection: View {
     var body: some View {
         DisclosureGroup("小説", isExpanded: $isExpanded) {
             Toggle("小説モード", isOn: binding(\.enabled))
-            if store.settings.enabled {
+            if settingsObservation.settings.enabled {
                 Picker("バーの位置", selection: binding(\.barPosition)) {
                     Text("下").tag("bottom")
                     Text("上").tag("top")
                 }
                 .tint(.primary)
                 Picker("自動送りのモード", selection: Binding(
-                    get: { store.settings.autoMode == "time" ? "time" : "page" },
+                    get: { settingsObservation.settings.autoMode == "time" ? "time" : "page" },
                     set: { value in store.updateSettings { $0.autoMode = value } }
                 )) {
                     Text("自動ページ送り").tag("page")
@@ -11674,10 +14188,10 @@ struct NovelSettingsSection: View {
             }
             SettingsExplanationView("小説モード：前へ・目次・次へと続き位置が使えます。登録ドメインのサイトを開くと使えます。自動送りはバーのボタンを押したときだけ始まり、秒数はバーで変えます。次ページの判定はサイトによって当たらないことがあり、文字サイズと背景色を変えるとページの配置が崩れることがあります。未保存の話へ移る前の確認は、モバイル回線を使うかどうかを確認します。取得条件が常時のときとWi-Fiのときは確認しません。Wi-Fi時のみ・キャッシュ利用・手動でモバイル通信のときに、前へ・次へ、目次からの選択、自動送りで未保存の話を取りに行く前に確認します。確認をやめた場合は、取得条件によらず保存待ちへ登録して今の話のままにします。オフのときは確認せずに取得します。自動の最新確認・先読み・更新確認の取得条件は変わりません。スワイプでページ切替がオンのときは、本文を左へスワイプすると次へ、右へスワイプすると前へ移動します（バーの前へ・次へと同じ動きです）。画面の端からのスワイプは戻る・進むのままで、横にスクロールできるページや文字を選択している間は移動しません。")
 
-            if store.settings.enabled {
+            if settingsObservation.settings.enabled {
                 Text("小説モードにするドメイン")
                     .font(.subheadline.weight(.semibold))
-                ForEach(store.settings.domains, id: \.self) { domain in
+                ForEach(settingsObservation.settings.domains, id: \.self) { domain in
                     HStack {
                         Button {
                             editingDomain = domain
@@ -11769,7 +14283,7 @@ struct NovelSettingsSection: View {
 
     private func binding<Value>(_ keyPath: WritableKeyPath<NovelSettings, Value>) -> Binding<Value> {
         Binding(
-            get: { store.settings[keyPath: keyPath] },
+            get: { settingsObservation.settings[keyPath: keyPath] },
             set: { value in store.updateSettings { $0[keyPath: keyPath] = value } }
         )
     }
@@ -11812,7 +14326,10 @@ private enum NovelDomainSettingGroup:
 
 struct NovelDomainSettingsView: View {
     @Environment(\.dismiss) private var dismiss
-    @ObservedObject private var store = NovelStore.shared
+    /// Settings only, as in the settings section.
+    @ObservedObject private var settingsObservation =
+        NovelStore.shared.settingsObservation
+    private var store: NovelStore { .shared }
     let domain: String
     /// Registered sites on this exact host, in list order.
     /// Empty means no confirmation button is shown.
@@ -11846,7 +14363,8 @@ struct NovelDomainSettingsView: View {
     @State private var bodyExpanded = false
 
     private var settings: NovelDomainSettings {
-        store.domainSettings(forHost: domain)
+        settingsObservation.settings
+            .domainSettings(forHost: domain)
     }
 
     /// Registered-line counts shown in the collapsed
@@ -12090,7 +14608,7 @@ struct NovelDomainSettingsView: View {
     /// source: the registered domains plus the
     /// initial domains, minus this domain itself.
     private var sourceDomains: [String] {
-        var domains = store.settings.domains
+        var domains = settingsObservation.settings.domains
         for initial in NovelSettings.initialDomainSettings
         where !domains.contains(initial.domain) {
             domains.append(initial.domain)
@@ -12109,7 +14627,7 @@ struct NovelDomainSettingsView: View {
     private func sourceSettings(
         forDomain sourceDomain: String
     ) -> NovelDomainSettings {
-        var result = store.settings
+        var result = settingsObservation.settings
             .domainSettings[sourceDomain]
             ?? NovelDomainSettings()
         guard let initial = NovelSettings
@@ -13170,7 +15688,11 @@ struct NovelDomainSettingsView: View {
 struct NovelLinkJudgementView: View {
     let item: LinkItem
     @ObservedObject var controller: NovelBrowserController
-    @ObservedObject private var store = NovelStore.shared
+    // No store observation: this screen reads
+    // only the controller's inspection, and the
+    // wording addition below writes through the
+    // shared store without observing it, so a
+    // full update behind it does not redraw it.
     @State private var wordingToAdd: NovelInspectedLink?
     @State private var wordingText = ""
     @State private var matchKind: NovelWordingMatchKind =
@@ -13369,7 +15891,7 @@ struct NovelLinkJudgementView: View {
             .trimmedWording(wordingText)
         let host = controller.currentPageURL?.host
             ?? item.url?.host
-        if store.addWording(
+        if NovelStore.shared.addWording(
             wording, isNext: isNext,
             isContents: isContents,
             matchKind: matchKind, forHost: host) {

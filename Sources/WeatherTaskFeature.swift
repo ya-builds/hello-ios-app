@@ -9,6 +9,33 @@ enum WeatherTaskKind: String, Codable, CaseIterable, Equatable {
     var title: String { "傘を持っていく" }
 }
 
+/// One of the four six-hour bands the JMA publishes rain
+/// probabilities for. The user picks which bands count when
+/// deciding whether to create the umbrella task, so rain that
+/// only falls overnight need not create one.
+enum WeatherTimeBand: Int, Codable, CaseIterable, Identifiable, Equatable {
+    case midnight = 0
+    case morning = 6
+    case afternoon = 12
+    case evening = 18
+
+    var id: Int { rawValue }
+    var startHour: Int { rawValue }
+    var label: String { "\(rawValue)〜\(rawValue + 6)時" }
+
+    /// The bands a state without this setting starts with:
+    /// everything except the overnight band. The same for
+    /// everyone; there is no separate handling for existing
+    /// users.
+    static let initialSelection: [WeatherTimeBand] = [
+        .morning, .afternoon, .evening,
+    ]
+
+    static func band(forHour hour: Int) -> WeatherTimeBand? {
+        WeatherTimeBand(rawValue: (hour / 6) * 6)
+    }
+}
+
 enum WeatherLocationSource: String, Codable, CaseIterable, Identifiable, Equatable {
     case current
     case city
@@ -115,6 +142,23 @@ struct WeatherTaskState: Codable, Equatable {
     var startMinute: Int = 0
     /// Task tag for the created task. Nil means the first task tag.
     var taskTag: String?
+    /// Time bands whose rain probability counts. Never empty:
+    /// the last selected band cannot be deselected, because
+    /// selecting none would mean the same as turning the
+    /// feature off.
+    var targetTimeBands: [WeatherTimeBand] =
+        WeatherTimeBand.initialSelection
+    /// Rain probability (%) at or above which an umbrella
+    /// task is made, judged on the highest value among
+    /// the selected target time bands. The same initial
+    /// value for everyone; 0% is not offered, because it
+    /// would create the task even with no rain expected.
+    var rainProbabilityThreshold: Int =
+        Self.initialRainProbabilityThreshold
+
+    static let initialRainProbabilityThreshold = 50
+    static let rainProbabilityThresholdChoices =
+        Array(stride(from: 10, through: 100, by: 10))
 
     init() {
         // The state an existing install that never stored
@@ -159,6 +203,17 @@ struct WeatherTaskState: Codable, Equatable {
             forKey: .startMinute, default: 0,
             label: "天気で作成するタスクの開始分", range: 0...59)
         taskTag = try container.decodeIfPresent(String.self, forKey: .taskTag)
+        // A state or backup without this field starts from
+        // the same initial selection as everyone else.
+        targetTimeBands = try container.decodeIfPresent(
+            [WeatherTimeBand].self, forKey: .targetTimeBands)
+            ?? WeatherTimeBand.initialSelection
+        // A state or backup without this field starts
+        // from the same initial value as everyone else.
+        rainProbabilityThreshold = container.tolerantInt(
+            forKey: .rainProbabilityThreshold,
+            default: Self.initialRainProbabilityThreshold,
+            label: "傘タスクを作る降水確率", range: 10...100)
     }
 }
 
@@ -255,6 +310,15 @@ final class WeatherTaskStore: ObservableObject {
     /// a registered place could not be resolved unambiguously)
     /// instead of appending a new one.
     private var candidateReplacementID: UUID?
+    /// Bumped whenever a setting that affects the check
+    /// changes. A check that started under an older
+    /// generation discards its result instead of creating
+    /// a task from settings the user has already changed,
+    /// and the queued recheck below runs with the latest
+    /// settings.
+    private var settingsGeneration = 0
+    private var pendingRecheck: (
+        generation: Int, askLocationPermission: Bool)?
 
     private let locationFetcher = OneShotLocationFetcher()
     private var stateKey: String { AppSettings.key(.weatherTasks) }
@@ -271,9 +335,6 @@ final class WeatherTaskStore: ObservableObject {
             WeatherTaskState.initial, key: key,
             defaults: defaults)
     }
-
-    /// Rain probability (%) at or above which an umbrella task is made.
-    static let rainProbabilityThreshold = 50
 
     init() {
         if let decoded = StoredJSON.load(
@@ -292,6 +353,56 @@ final class WeatherTaskStore: ObservableObject {
     var startHour: Int { state.startHour }
     var startMinute: Int { state.startMinute }
     var taskTag: String? { state.taskTag }
+    var targetTimeBands: [WeatherTimeBand] { state.targetTimeBands }
+    var rainProbabilityThreshold: Int {
+        state.rainProbabilityThreshold
+    }
+
+    /// Selects or deselects one target time band. The last
+    /// selected band cannot be deselected. Returns true
+    /// when the selection actually changed, so the caller
+    /// can recheck today's forecast.
+    @discardableResult
+    func setTargetTimeBand(
+        _ band: WeatherTimeBand, selected: Bool
+    ) -> Bool {
+        var bands = state.targetTimeBands
+        if selected {
+            guard !bands.contains(band) else { return false }
+            bands.append(band)
+        } else {
+            guard bands.count > 1,
+                  bands.contains(band) else { return false }
+            bands.removeAll { $0 == band }
+        }
+        state.targetTimeBands = bands.sorted {
+            $0.rawValue < $1.rawValue
+        }
+        settingsGeneration += 1
+        state.lastCheckedDayKey = nil
+        save()
+        return true
+    }
+
+    /// Sets the rain probability at or above which an
+    /// umbrella task is made. Only the offered choices
+    /// (10% steps from 10% to 100%) are accepted.
+    /// Returns true when the value actually changed, so
+    /// the caller can recheck today's forecast through
+    /// the same entrance as a target-band change.
+    @discardableResult
+    func setRainProbabilityThreshold(_ threshold: Int) -> Bool {
+        guard WeatherTaskState
+                .rainProbabilityThresholdChoices
+                .contains(threshold),
+              state.rainProbabilityThreshold != threshold
+        else { return false }
+        state.rainProbabilityThreshold = threshold
+        settingsGeneration += 1
+        state.lastCheckedDayKey = nil
+        save()
+        return true
+    }
 
     func setStartTime(enabled: Bool, hour: Int, minute: Int) {
         state.startTimeEnabled = enabled
@@ -372,6 +483,30 @@ final class WeatherTaskStore: ObservableObject {
             state.cityLongitude = nil
             state.resolvedCityName = nil
         }
+        // One entry per band, in time order. An empty
+        // selection (only possible from damaged data, since
+        // the settings screen cannot produce one) returns
+        // to the initial selection rather than meaning
+        // "on, but never create".
+        var seenBands = Set<WeatherTimeBand>()
+        state.targetTimeBands = state.targetTimeBands
+            .filter { seenBands.insert($0).inserted }
+            .sorted { $0.rawValue < $1.rawValue }
+        if state.targetTimeBands.isEmpty {
+            state.targetTimeBands =
+                WeatherTimeBand.initialSelection
+        }
+        // Only the offered choices are valid. Anything
+        // else can only come from damaged data, since
+        // the settings screen offers nothing else, and
+        // returns to the initial value.
+        if !WeatherTaskState
+            .rainProbabilityThresholdChoices
+            .contains(state.rainProbabilityThreshold) {
+            state.rainProbabilityThreshold =
+                WeatherTaskState
+                    .initialRainProbabilityThreshold
+        }
         // Keep roughly the last three months of creation records.
         let cutoff = dayKey(Calendar.current.date(byAdding: .day, value: -90, to: Date()) ?? Date())
         state.createdRecordKeys = Array(Set(state.createdRecordKeys))
@@ -415,6 +550,7 @@ final class WeatherTaskStore: ObservableObject {
         next.createdRecordKeys = Array(keptRecords.union(next.createdRecordKeys)).sorted()
         // Let the next morning check run for the imported settings.
         next.lastCheckedDayKey = nil
+        settingsGeneration += 1
         state = next
         statusText = state.lastSummary
         refreshPermissionFlag()
@@ -424,6 +560,7 @@ final class WeatherTaskStore: ObservableObject {
     func resetSettings() {
         var next = WeatherTaskState.initial
         next.createdRecordKeys = state.createdRecordKeys
+        settingsGeneration += 1
         state = next
         statusText = nil
         refreshPermissionFlag()
@@ -433,6 +570,7 @@ final class WeatherTaskStore: ObservableObject {
     // MARK: Settings changes
 
     func setEnabled(_ on: Bool) {
+        settingsGeneration += 1
         state.enabled = on
         if on {
             // Check right away when turned on, whatever the time.
@@ -448,6 +586,7 @@ final class WeatherTaskStore: ObservableObject {
         guard !includesCurrentLocation else { return }
         state.places.append(.currentLocation)
         state = Self.normalised(state)
+        settingsGeneration += 1
         state.lastCheckedDayKey = nil
         refreshPermissionFlag()
         save()
@@ -495,6 +634,7 @@ final class WeatherTaskStore: ObservableObject {
         candidates = []
         candidateReplacementID = nil
         state = Self.normalised(state)
+        settingsGeneration += 1
         state.lastCheckedDayKey = nil
         statusText = nil
         save()
@@ -503,6 +643,7 @@ final class WeatherTaskStore: ObservableObject {
     func removePlace(id: UUID) {
         state.places.removeAll { $0.id == id }
         state = Self.normalised(state)
+        settingsGeneration += 1
         state.lastCheckedDayKey = nil
         refreshPermissionFlag()
         save()
@@ -515,30 +656,50 @@ final class WeatherTaskStore: ObservableObject {
         guard state.places.indices.contains(target) else { return }
         state.places.swapAt(index, target)
         state = Self.normalised(state)
+        settingsGeneration += 1
         state.lastCheckedDayKey = nil
         save()
     }
 
     // MARK: Checking
 
+    /// One day's forecast, reduced to the rain probability
+    /// of each selected target time band. Both sources
+    /// (JMA and the Open-Meteo fallback) produce this same
+    /// shape, so the decision, the task title and the memo
+    /// all read from the one set of band values.
     private struct DailyForecast {
-        var rainProbability: Int?
+        /// Selected bands that the forecast covers, in
+        /// time order. A band the forecast no longer
+        /// covers (for example a morning band in an
+        /// evening report) is simply absent.
+        var bandProbabilities: [(
+            band: WeatherTimeBand, probability: Int)]
         var lowTemperature: Double?
         var highTemperature: Double?
         /// 出典: "気象庁" or "Open-Meteo" (fallback only).
         var sourceName: String = "Open-Meteo"
 
-        var kinds: [WeatherTaskKind] {
+        var maxRainProbability: Int? {
+            bandProbabilities.map(\.probability).max()
+        }
+
+        func kinds(
+            rainProbabilityThreshold: Int
+        ) -> [WeatherTaskKind] {
             var result: [WeatherTaskKind] = []
-            if let rainProbability, rainProbability >= WeatherTaskStore.rainProbabilityThreshold {
+            if let maxRainProbability,
+               maxRainProbability
+                >= rainProbabilityThreshold {
                 result.append(.umbrella)
             }
             return result
         }
 
         var memoText: String {
-            var parts: [String] = []
-            if let rainProbability { parts.append("降水確率\(rainProbability)%") }
+            var parts = bandProbabilities.map {
+                "\($0.band.label)\($0.probability)%"
+            }
             if let lowTemperature, let highTemperature {
                 parts.append("最低\(Int(lowTemperature.rounded()))℃／最高\(Int(highTemperature.rounded()))℃")
             }
@@ -564,14 +725,71 @@ final class WeatherTaskStore: ObservableObject {
         diagnostic: BackgroundDiagnosticRun? = nil,
         createTask: (WeatherTaskKind, Date, String, String) -> Bool
     ) async -> [String] {
-        diagnostic?.stage("天気", result: "開始")
-        guard state.enabled, !isChecking else {
-            lastCheckDiagnosticCode = state.enabled
-                ? "実行中" : "機能オフ"
+        if isChecking {
+            // A forced recheck that arrives while a check
+            // is running (the user is changing the places
+            // or the target time bands in settings) is
+            // queued instead of dropped. Only the latest
+            // queued state runs, after the running check
+            // discards its now-stale result.
+            if force, state.enabled {
+                pendingRecheck = (
+                    generation: settingsGeneration,
+                    askLocationPermission:
+                        (pendingRecheck?.askLocationPermission
+                            ?? false)
+                        || askLocationPermission)
+            }
+            lastCheckDiagnosticCode = "実行中"
             diagnostic?.skip(
                 stage: "天気", reason: lastCheckDiagnosticCode)
             return []
         }
+        guard state.enabled else {
+            diagnostic?.stage("天気", result: "開始")
+            lastCheckDiagnosticCode = "機能オフ"
+            diagnostic?.skip(
+                stage: "天気", reason: lastCheckDiagnosticCode)
+            return []
+        }
+        isChecking = true
+        defer { isChecking = false }
+        var force = force
+        var askLocationPermission = askLocationPermission
+        var messages: [String] = []
+        while true {
+            let generation = settingsGeneration
+            messages = await performCheck(
+                generation: generation,
+                boundary: boundary, force: force,
+                askLocationPermission: askLocationPermission,
+                fromBackgroundShortcut: fromBackgroundShortcut,
+                diagnostic: diagnostic,
+                createTask: createTask)
+            guard let pending = pendingRecheck else { break }
+            pendingRecheck = nil
+            // Rerun only when the settings changed during
+            // the check that just finished; a queued
+            // recheck for the same settings is already
+            // covered by it.
+            guard pending.generation != generation,
+                  state.enabled else { break }
+            force = true
+            askLocationPermission =
+                pending.askLocationPermission
+        }
+        return messages
+    }
+
+    private func performCheck(
+        generation: Int,
+        boundary: DayBoundary, force: Bool,
+        askLocationPermission: Bool,
+        fromBackgroundShortcut: Bool,
+        diagnostic: BackgroundDiagnosticRun?,
+        createTask: (WeatherTaskKind, Date, String, String) -> Bool
+    ) async -> [String] {
+        diagnostic?.stage("天気", result: "開始")
         currentUpdateMode = fromBackgroundShortcut ? .batch : .screen
         let today = boundary.logicalDate(for: Date())
         let todayKey = Self.dayKey(today)
@@ -598,9 +816,6 @@ final class WeatherTaskStore: ObservableObject {
                 return []
             }
         }
-        isChecking = true
-        defer { isChecking = false }
-
         // Forecasts in priority order (top place first). The
         // current location is one entry in the same list; when it
         // cannot be fetched (no permission, no fix) only that entry
@@ -616,7 +831,11 @@ final class WeatherTaskStore: ObservableObject {
             return []
         }
         statusText = nil
-        for place in state.places {
+        let places = state.places
+        let targetTimeBands = state.targetTimeBands
+        let rainProbabilityThreshold =
+            state.rainProbabilityThreshold
+        for place in places {
             var resolvedPlace = place
             let coordinate: CLLocationCoordinate2D?
             if place.isCurrentLocation {
@@ -628,15 +847,25 @@ final class WeatherTaskStore: ObservableObject {
                 coordinate = nil
             }
             guard let coordinate,
-                  let forecast = await fetchForecast(place: resolvedPlace,
-                                                     coordinate: coordinate,
-                                                     logicalDayKey: todayKey) else {
+                  let forecast = await fetchForecast(
+                        place: resolvedPlace,
+                        coordinate: coordinate,
+                        logicalDayKey: todayKey,
+                        targetTimeBands: targetTimeBands)
+            else {
                 anyFailure = true
                 continue
             }
             checked.append((resolvedPlace.displayName,
                             resolvedPlace.isCurrentLocation ? nil : resolvedPlace.titleName,
                             forecast))
+        }
+        // The settings changed while fetching: discard
+        // this result whole, so no task is created and no
+        // summary is shown from the old settings. The
+        // queued recheck runs with the latest settings.
+        guard generation == settingsGeneration else {
+            return []
         }
         if checked.isEmpty {
             // Nothing could be checked: do not mark the day done,
@@ -654,11 +883,31 @@ final class WeatherTaskStore: ObservableObject {
         var records = Set(state.createdRecordKeys)
         for kind in WeatherTaskKind.allCases {
             // The topmost place whose forecast matches names the task.
-            let matching = checked.filter { $0.forecast.kinds.contains(kind) }
+            let matching = checked.filter {
+                $0.forecast.kinds(
+                    rainProbabilityThreshold:
+                        rainProbabilityThreshold)
+                    .contains(kind)
+            }
             guard let first = matching.first else { continue }
             let recordKey = "\(todayKey)|\(kind.rawValue)"
             guard !records.contains(recordKey) else { continue }
-            let title = first.titleName.map { "\(kind.title)（\($0)）" } ?? kind.title
+            // The title carries the highest rain
+            // probability among the selected bands, so it
+            // can be read without opening the task. The
+            // per-band values stay in the memo.
+            var titleDetails: [String] = []
+            if let titleName = first.titleName {
+                titleDetails.append(titleName)
+            }
+            if let maxRainProbability =
+                first.forecast.maxRainProbability {
+                titleDetails.append(
+                    "降水確率\(maxRainProbability)%")
+            }
+            let title = titleDetails.isEmpty
+                ? kind.title
+                : "\(kind.title)（\(titleDetails.joined(separator: "・"))）"
             let memo = matching.map { entry in
                 entry.forecast.memoText.isEmpty
                     ? entry.placeName
@@ -902,16 +1151,21 @@ final class WeatherTaskStore: ObservableObject {
 
     /// 気象庁 first; Open-Meteo only when JMA cannot be fetched
     /// or the place cannot be mapped to a JMA region.
-    private func fetchForecast(place: WeatherPlace,
-                               coordinate: CLLocationCoordinate2D,
-                               logicalDayKey: String) async -> DailyForecast? {
+    private func fetchForecast(
+        place: WeatherPlace,
+        coordinate: CLLocationCoordinate2D,
+        logicalDayKey: String,
+        targetTimeBands: [WeatherTimeBand]
+    ) async -> DailyForecast? {
         if let forecast = await fetchJMAForecast(
             place: place, coordinate: coordinate,
-            logicalDayKey: logicalDayKey) {
+            logicalDayKey: logicalDayKey,
+            targetTimeBands: targetTimeBands) {
             return forecast
         }
         return await fetchOpenMeteoForecast(
-            coordinate: coordinate, logicalDayKey: logicalDayKey)
+            coordinate: coordinate, logicalDayKey: logicalDayKey,
+            targetTimeBands: targetTimeBands)
     }
 
     // MARK: 気象庁 forecast
@@ -1062,9 +1316,12 @@ final class WeatherTaskStore: ObservableObject {
         return nil
     }
 
-    private func fetchJMAForecast(place: WeatherPlace,
-                                  coordinate: CLLocationCoordinate2D,
-                                  logicalDayKey: String) async -> DailyForecast? {
+    private func fetchJMAForecast(
+        place: WeatherPlace,
+        coordinate: CLLocationCoordinate2D,
+        logicalDayKey: String,
+        targetTimeBands: [WeatherTimeBand]
+    ) async -> DailyForecast? {
         guard let region = await jmaRegion(place: place, coordinate: coordinate)
         else { return nil }
         // 十勝・奄美 have no own forecast file; their data is in
@@ -1101,37 +1358,64 @@ final class WeatherTaskStore: ObservableObject {
            Date().timeIntervalSince(issued) > 14 * 3600 {
             return nil
         }
-        // 6時間ごとの降水確率: the day's maximum decides.
-        var rainProbability: Int?
+        // 6時間ごとの降水確率, kept per selected target
+        // time band. Bands outside the selection never
+        // count, and a selected band the report no longer
+        // covers is absent rather than guessed.
+        var probabilityByBand: [WeatherTimeBand: Int] = [:]
         for series in report.timeSeries {
             guard let area = series.areas.first(where: {
                 $0.area.code == region.class10
             }), let pops = area.pops else { continue }
             for (index, time) in series.timeDefines.enumerated()
             where time.hasPrefix(logicalDayKey) {
-                guard pops.indices.contains(index),
-                      let value = Int(pops[index]) else { continue }
-                rainProbability = max(rainProbability ?? value, value)
+                // "2027-01-01T06:00:00+09:00": the band
+                // starts at the hour in the timestamp.
+                let hourText = time.dropFirst(
+                    logicalDayKey.count + 1).prefix(2)
+                guard let hour = Int(hourText),
+                      let band = WeatherTimeBand.band(
+                        forHour: hour),
+                      targetTimeBands.contains(band),
+                      pops.indices.contains(index),
+                      let value = Int(pops[index])
+                else { continue }
+                probabilityByBand[band] = max(
+                    probabilityByBand[band] ?? value, value)
             }
         }
-        guard let rainProbability else { return nil }
+        let bandProbabilities = targetTimeBands.compactMap {
+            band in
+            probabilityByBand[band].map {
+                (band: band, probability: $0)
+            }
+        }
+        guard !bandProbabilities.isEmpty else { return nil }
         // Temperatures in the JMA file are per observation
         // point, not per region, so they are not shown rather
         // than risking another place's values.
         return DailyForecast(
-            rainProbability: rainProbability,
+            bandProbabilities: bandProbabilities,
             lowTemperature: nil,
             highTemperature: nil,
             sourceName: "気象庁")
     }
 
-    private func fetchOpenMeteoForecast(coordinate: CLLocationCoordinate2D,
-                                        logicalDayKey: String) async -> DailyForecast? {
+    private func fetchOpenMeteoForecast(
+        coordinate: CLLocationCoordinate2D,
+        logicalDayKey: String,
+        targetTimeBands: [WeatherTimeBand]
+    ) async -> DailyForecast? {
         var components = URLComponents(string: "https://api.open-meteo.com/v1/forecast")!
         components.queryItems = [
             URLQueryItem(name: "latitude", value: String(coordinate.latitude)),
             URLQueryItem(name: "longitude", value: String(coordinate.longitude)),
-            URLQueryItem(name: "daily", value: "precipitation_probability_max,temperature_2m_min,temperature_2m_max"),
+            // Hourly probabilities, reduced to the same
+            // selected six-hour bands as the JMA forecast,
+            // so the fallback never decides on a band the
+            // user excluded. The daily maximum is not used.
+            URLQueryItem(name: "hourly", value: "precipitation_probability"),
+            URLQueryItem(name: "daily", value: "temperature_2m_min,temperature_2m_max"),
             URLQueryItem(name: "timezone", value: "auto"),
             // Yesterday is included so a logical day that started
             // before midnight (day-boundary setting) still matches.
@@ -1140,19 +1424,28 @@ final class WeatherTaskStore: ObservableObject {
         ]
         guard let url = components.url else { return nil }
         struct Response: Decodable {
+            struct Hourly: Decodable {
+                var time: [String]
+                var precipitationProbability: [Double?]?
+
+                enum CodingKeys: String, CodingKey {
+                    case time
+                    case precipitationProbability =
+                        "precipitation_probability"
+                }
+            }
             struct Daily: Decodable {
                 var time: [String]
-                var precipitationProbabilityMax: [Double?]?
                 var temperature2mMin: [Double?]?
                 var temperature2mMax: [Double?]?
 
                 enum CodingKeys: String, CodingKey {
                     case time
-                    case precipitationProbabilityMax = "precipitation_probability_max"
                     case temperature2mMin = "temperature_2m_min"
                     case temperature2mMax = "temperature_2m_max"
                 }
             }
+            var hourly: Hourly?
             var daily: Daily?
         }
         do {
@@ -1161,16 +1454,50 @@ final class WeatherTaskStore: ObservableObject {
             let (data, response) = try await NetworkActivityCenter.shared.data(for: request)
             guard (response as? HTTPURLResponse)?.statusCode == 200,
                   let decoded = try? JSONDecoder().decode(Response.self, from: data),
-                  let daily = decoded.daily,
-                  let index = daily.time.firstIndex(of: logicalDayKey) else { return nil }
-            func value(_ array: [Double?]?) -> Double? {
-                guard let array, array.indices.contains(index) else { return nil }
+                  let hourly = decoded.hourly,
+                  let probabilities = hourly.precipitationProbability
+            else { return nil }
+            var probabilityByBand: [WeatherTimeBand: Int] = [:]
+            for (index, time) in hourly.time.enumerated()
+            where time.hasPrefix(logicalDayKey) {
+                // "2027-01-01T06:00" in the place's own
+                // timezone (timezone=auto).
+                let hourText = time.dropFirst(
+                    logicalDayKey.count + 1).prefix(2)
+                guard let hour = Int(hourText),
+                      let band = WeatherTimeBand.band(
+                        forHour: hour),
+                      targetTimeBands.contains(band),
+                      probabilities.indices.contains(index),
+                      let value = probabilities[index]
+                else { continue }
+                let probability = Int(value.rounded())
+                probabilityByBand[band] = max(
+                    probabilityByBand[band] ?? probability,
+                    probability)
+            }
+            let bandProbabilities = targetTimeBands.compactMap {
+                band in
+                probabilityByBand[band].map {
+                    (band: band, probability: $0)
+                }
+            }
+            guard !bandProbabilities.isEmpty else { return nil }
+            func dailyValue(_ array: [Double?]?) -> Double? {
+                guard let daily = decoded.daily,
+                      let index = daily.time.firstIndex(
+                        of: logicalDayKey),
+                      let array,
+                      array.indices.contains(index)
+                else { return nil }
                 return array[index]
             }
             return DailyForecast(
-                rainProbability: value(daily.precipitationProbabilityMax).map { Int($0.rounded()) },
-                lowTemperature: value(daily.temperature2mMin),
-                highTemperature: value(daily.temperature2mMax))
+                bandProbabilities: bandProbabilities,
+                lowTemperature: dailyValue(
+                    decoded.daily?.temperature2mMin),
+                highTemperature: dailyValue(
+                    decoded.daily?.temperature2mMax))
         } catch {
             return nil
         }
@@ -1185,7 +1512,7 @@ struct WeatherTaskSettingsSection: View {
     var taskTags: [String] = []
     @Binding var isExpanded: Bool
     var onToggle: (Bool) -> Void
-    var onPlacesChange: () -> Void
+    var onRecheckNeeded: () -> Void
     var onCheckNow: () -> Void
     var onPermission: () -> Void
 
@@ -1197,6 +1524,77 @@ struct WeatherTaskSettingsSection: View {
                 get: { store.enabled },
                 set: { onToggle($0) }
             ))
+            if store.enabled {
+                Text("対象時刻範囲")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                // Two bands per row. The last selected band
+                // cannot be deselected; stopping altogether
+                // is the toggle above.
+                LazyVGrid(
+                    columns: [
+                        GridItem(.flexible(), spacing: 8),
+                        GridItem(.flexible(), spacing: 8),
+                    ],
+                    spacing: 8
+                ) {
+                    ForEach(WeatherTimeBand.allCases) { band in
+                        let selected = store.targetTimeBands
+                            .contains(band)
+                        Button {
+                            if store.setTargetTimeBand(
+                                band, selected: !selected) {
+                                onRecheckNeeded()
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: selected
+                                    ? "checkmark.square.fill"
+                                    : "square")
+                                Text(band.label)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(
+                                        .leading)
+                                Spacer(minLength: 0)
+                            }
+                            .frame(
+                                maxWidth: .infinity,
+                                minHeight: 44,
+                                alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(selected
+                            && store.targetTimeBands.count == 1)
+                        .accessibilityLabel(
+                            "対象時刻範囲 \(band.label)")
+                        .accessibilityValue(
+                            selected ? "選択中" : "未選択")
+                    }
+                }
+                Picker("降水確率", selection: Binding(
+                    get: { store.rainProbabilityThreshold },
+                    set: { threshold in
+                        if store.setRainProbabilityThreshold(
+                            threshold) {
+                            onRecheckNeeded()
+                        }
+                    }
+                )) {
+                    ForEach(
+                        WeatherTaskState
+                            .rainProbabilityThresholdChoices,
+                        id: \.self
+                    ) { threshold in
+                        Text("\(threshold)%以上で作成")
+                            .tag(threshold)
+                    }
+                }
+                .tint(.primary)
+                .accessibilityLabel("降水確率の条件")
+                .accessibilityValue(
+                    "\(store.rainProbabilityThreshold)%以上で作成")
+            }
             if store.places.isEmpty {
                 Text("場所を登録してください")
                     .font(.caption)
@@ -1215,7 +1613,7 @@ struct WeatherTaskSettingsSection: View {
                         Spacer()
                         Button {
                             store.movePlace(id: place.id, offset: -1)
-                            onPlacesChange()
+                            onRecheckNeeded()
                         } label: {
                             Image(systemName: "chevron.up")
                         }
@@ -1224,7 +1622,7 @@ struct WeatherTaskSettingsSection: View {
                         .accessibilityLabel("\(place.displayName)を上へ")
                         Button {
                             store.movePlace(id: place.id, offset: 1)
-                            onPlacesChange()
+                            onRecheckNeeded()
                         } label: {
                             Image(systemName: "chevron.down")
                         }
@@ -1233,7 +1631,7 @@ struct WeatherTaskSettingsSection: View {
                         .accessibilityLabel("\(place.displayName)を下へ")
                         Button(role: .destructive) {
                             store.removePlace(id: place.id)
-                            onPlacesChange()
+                            onRecheckNeeded()
                         } label: {
                             Image(systemName: "trash")
                         }
@@ -1245,7 +1643,7 @@ struct WeatherTaskSettingsSection: View {
             if !store.includesCurrentLocation {
                 Button {
                     store.addCurrentLocation()
-                    onPlacesChange()
+                    onRecheckNeeded()
                 } label: {
                     HStack {
                         Image(systemName: "location.fill")
@@ -1277,7 +1675,7 @@ struct WeatherTaskSettingsSection: View {
                     Button {
                         store.selectCandidate(candidate)
                         cityText = ""
-                        onPlacesChange()
+                        onRecheckNeeded()
                     } label: {
                         HStack {
                             Text(candidate.displayName)
@@ -1287,14 +1685,14 @@ struct WeatherTaskSettingsSection: View {
                     }
                 }
             }
-            Toggle("開始時刻を設定", isOn: Binding(
+            Toggle("作成するタスクの開始時刻を設定", isOn: Binding(
                 get: { store.startTimeEnabled },
                 set: { store.setStartTime(enabled: $0,
                                           hour: store.startHour,
                                           minute: store.startMinute) }
             ))
             if store.startTimeEnabled {
-                DatePicker("開始時刻", selection: Binding(
+                DatePicker("作成するタスクの開始時刻", selection: Binding(
                     get: {
                         Calendar.current.date(
                             bySettingHour: store.startHour,
@@ -1335,7 +1733,7 @@ struct WeatherTaskSettingsSection: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            SettingsExplanationView("傘タスク：予報を確認し、条件でその日だけ出します。朝にアプリを開いたときと、日替わり処理（裏）のときに、その日の予報を確認します。降水確率\(WeatherTaskStore.rainProbabilityThreshold)%以上で「傘を持っていく」をその日だけ出します。期限はその日の終わりで、過ぎたら自動で終了します。場所は複数登録でき、現在地も同じリストに入れられます。条件に当たった場所のうち一番上の場所がタスク名に入ります。現在地は確認のときだけ使い、取得できないときはその場所だけ飛ばします。天気予報：気象庁（取得できないときのみOpen-Meteo）")
+            SettingsExplanationView("傘タスク：予報を確認し、条件でその日だけ出します。朝にアプリを開いたときと、日替わり処理（裏）のときに、その日の予報を確認します。対象時刻範囲で選んだ時間帯の降水確率が\(store.rainProbabilityThreshold)%以上で「傘を持っていく」をその日だけ出し、選んだ時間帯の中で一番高い降水確率がタスク名に入ります。期限はその日の終わりで、過ぎたら自動で終了します。場所は複数登録でき、現在地も同じリストに入れられます。条件に当たった場所のうち一番上の場所がタスク名に入ります。現在地は確認のときだけ使い、取得できないときはその場所だけ飛ばします。天気予報：気象庁（取得できないときのみOpen-Meteo）")
         }
     }
 

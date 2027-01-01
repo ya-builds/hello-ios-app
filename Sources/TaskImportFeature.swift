@@ -944,6 +944,7 @@ struct TaskImportPreviewView: View {
         var excludedCount: Int
         var ordinaryCount: Int
         var droppedTagCount: Int
+        var undeterminedCount: Int
         var id: String { host }
 
         var detail: String {
@@ -959,6 +960,10 @@ struct TaskImportPreviewView: View {
             if droppedTagCount > 0 {
                 parts.append(
                     "タスク用タグを付けない\(droppedTagCount)件")
+            }
+            if undeterminedCount > 0 {
+                parts.append(
+                    "続き位置のURLは未確定です。わかっているページから辿って取得します。（\(undeterminedCount)件）")
             }
             return parts.joined(separator: "・")
         }
@@ -995,6 +1000,9 @@ struct TaskImportPreviewView: View {
                             $0.hasSuffix(
                                 "はタスク用のため付けません。")
                         }
+                    }.count,
+                    undeterminedCount: items.filter {
+                        $0.readingURLUndetermined
                     }.count)
             }
             .sorted {

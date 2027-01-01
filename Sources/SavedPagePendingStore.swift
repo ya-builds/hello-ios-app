@@ -165,7 +165,31 @@ enum LoginPageDetector {
         var isLikelyLoginPage = false
     }
 
+    /// How many assessments have run, for the
+    /// full-update diagnostic: the same page is
+    /// judged at several entrances, and this is
+    /// the count that shows it. Readable from
+    /// other files; the counter has its own lock
+    /// and never holds it while judging.
+    private static let counterLock = NSLock()
+    private static var assessmentCountStorage = 0
+
+    static var assessmentCount: Int {
+        counterLock.lock()
+        defer { counterLock.unlock() }
+        return assessmentCountStorage
+    }
+
+    static func resetAssessmentCount() {
+        counterLock.lock()
+        defer { counterLock.unlock() }
+        assessmentCountStorage = 0
+    }
+
     static func assess(url: URL, html: String?) -> Assessment {
+        counterLock.lock()
+        assessmentCountStorage += 1
+        counterLock.unlock()
         let urlText = (url.absoluteString.removingPercentEncoding
             ?? url.absoluteString).lowercased()
         let urlLooksLogin = [
@@ -174,14 +198,18 @@ enum LoginPageDetector {
         ].contains { urlText.contains($0) }
         var result = Assessment(urlLooksLogin: urlLooksLogin)
         guard let html, !html.isEmpty else { return result }
-        let lower = html.lowercased()
-        result.hasPasswordField = lower.contains("type=\"password\"")
-            || lower.contains("type='password'")
-            || lower.contains("type=password")
-        result.hasLoginWording = [
-            "ログイン", "サインイン", "sign in", "log in", "login"
-        ].contains { lower.contains($0) }
-        let textLength = visibleTextLength(of: html)
+        // A byte scan of the HTML as it stands:
+        // no lowercased copy of the whole page, no
+        // regular-expression replacement passes,
+        // and the visible-text length is counted
+        // only up to the longest threshold below,
+        // because nothing past it can change the
+        // category or the judgement. The signals
+        // and thresholds are the existing ones.
+        let scan = scanHTML(html)
+        result.hasPasswordField = scan.hasPasswordField
+        result.hasLoginWording = scan.hasLoginWording
+        let textLength = scan.visibleTextLength
         result.textLengthCategory = textLength < 1500
             ? "短い" : (textLength < 4000 ? "中くらい" : "長い")
         guard result.hasPasswordField
@@ -213,22 +241,390 @@ enum LoginPageDetector {
                 + " 判定=\(assessment.isLikelyLoginPage)")
     }
 
-    private static func visibleTextLength(of html: String) -> Int {
-        var text = html
-        for pattern in [
-            "(?is)<script.*?</script>",
-            "(?is)<style.*?</style>",
-            "(?s)<[^>]+>"
-        ] {
-            text = text.replacingOccurrences(
-                of: pattern, with: " ",
-                options: .regularExpression)
+    // MARK: - HTML scan (the one judgement's reading)
+
+    private struct HTMLScan {
+        var hasPasswordField = false
+        var hasLoginWording = false
+        /// Visible-text length as the previous
+        /// reading counted it (script and style
+        /// bodies and tags removed, words joined
+        /// by one space), capped at 4000: the
+        /// longest threshold the judgement uses.
+        var visibleTextLength = 0
+    }
+
+    private static let scriptOpenPattern =
+        [UInt8]("<script".utf8)
+    private static let scriptClosePattern =
+        [UInt8]("</script>".utf8)
+    private static let styleOpenPattern =
+        [UInt8]("<style".utf8)
+    private static let styleClosePattern =
+        [UInt8]("</style>".utf8)
+    private static let typeEqualsPattern =
+        [UInt8]("type=".utf8)
+    private static let passwordPattern =
+        [UInt8]("password".utf8)
+    private static let loginPattern =
+        [UInt8]("login".utf8)
+    private static let logInPattern =
+        [UInt8]("log in".utf8)
+    private static let signInPattern =
+        [UInt8]("sign in".utf8)
+    private static let loginJapanesePattern =
+        [UInt8]("ログイン".utf8)
+    private static let signInJapanesePattern =
+        [UInt8]("サインイン".utf8)
+
+    /// The previous reading, without its copies:
+    /// the HTML was lowercased whole and searched
+    /// for the password field and the login
+    /// wording, then script bodies, style bodies
+    /// and tags were removed by three
+    /// regular-expression replacements in that
+    /// order and the remaining words were split,
+    /// joined and counted. This scan judges the
+    /// same things in the same order over the
+    /// UTF-8 bytes: ASCII letters fold case (the
+    /// patterns are ASCII and the two Japanese
+    /// words, which lowercasing never changed),
+    /// a script body runs from `<script` to the
+    /// earliest `</script>` exactly as the
+    /// non-greedy replacement matched it, a style
+    /// body likewise on what the script removal
+    /// left (a removed body is one space, so a
+    /// style body may span it but its own tags
+    /// may not be split by it), and a tag runs
+    /// from `<` to the first `>` with at least
+    /// one character between, removed bodies
+    /// counting as that character where they
+    /// stand. Counting stops once the joined
+    /// words reach the cap, so the words of a
+    /// long article are not counted to its end
+    /// for a length nobody uses past the
+    /// threshold (the script and style passes
+    /// still walk the bytes, comparing one byte
+    /// at a time and copying nothing).
+    private static func scanHTML(_ html: String) -> HTMLScan {
+        let bytes = [UInt8](html.utf8)
+        var scan = HTMLScan()
+
+        func lowerASCII(_ byte: UInt8) -> UInt8 {
+            byte >= 65 && byte <= 90 ? byte + 32 : byte
         }
-        return text
-            .components(separatedBy: .whitespacesAndNewlines)
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-            .count
+        /// Case-insensitive ASCII match; the
+        /// pattern is already lowercase.
+        func matches(at start: Int, _ pattern: [UInt8]) -> Bool {
+            guard start >= 0,
+                  start + pattern.count <= bytes.count
+            else { return false }
+            for offset in pattern.indices
+            where lowerASCII(bytes[start + offset])
+                != pattern[offset] {
+                return false
+            }
+            return true
+        }
+        func matchesExact(
+            at start: Int, _ pattern: [UInt8]
+        ) -> Bool {
+            guard start >= 0,
+                  start + pattern.count <= bytes.count
+            else { return false }
+            for offset in pattern.indices
+            where bytes[start + offset] != pattern[offset] {
+                return false
+            }
+            return true
+        }
+
+        // Password field, login wording and the
+        // script bodies in one pass over the page
+        // as fetched: the wording and the field
+        // are searched in the whole HTML, script
+        // bodies included, as before.
+        var scriptSpans: [(start: Int, end: Int)] = []
+        var scriptOpenStart: Int?
+        for index in bytes.indices {
+            if !scan.hasPasswordField
+                || !scan.hasLoginWording {
+                switch bytes[index] {
+                case 116, 84: // t, T
+                    if !scan.hasPasswordField,
+                       matches(
+                           at: index, typeEqualsPattern) {
+                        let after = index
+                            + typeEqualsPattern.count
+                        if matches(
+                            at: after, passwordPattern) {
+                            scan.hasPasswordField = true
+                        } else if after < bytes.count,
+                                  bytes[after] == 34
+                                    || bytes[after] == 39,
+                                  matches(
+                                      at: after + 1,
+                                      passwordPattern),
+                                  after + 1
+                                    + passwordPattern.count
+                                    < bytes.count,
+                                  bytes[after + 1
+                                      + passwordPattern
+                                          .count]
+                                    == bytes[after] {
+                            scan.hasPasswordField = true
+                        }
+                    }
+                case 108, 76: // l, L
+                    if !scan.hasLoginWording,
+                       matches(at: index, loginPattern)
+                        || matches(
+                            at: index, logInPattern) {
+                        scan.hasLoginWording = true
+                    }
+                case 115, 83: // s, S
+                    if !scan.hasLoginWording,
+                       matches(at: index, signInPattern) {
+                        scan.hasLoginWording = true
+                    }
+                case 227: // first byte of ロ and サ
+                    if !scan.hasLoginWording,
+                       matchesExact(
+                           at: index,
+                           loginJapanesePattern)
+                        || matchesExact(
+                            at: index,
+                            signInJapanesePattern) {
+                        scan.hasLoginWording = true
+                    }
+                default:
+                    break
+                }
+            }
+            if bytes[index] == 60 { // <
+                if let open = scriptOpenStart {
+                    if matches(
+                        at: index, scriptClosePattern) {
+                        scriptSpans.append((
+                            start: open,
+                            end: index
+                                + scriptClosePattern.count))
+                        scriptOpenStart = nil
+                    }
+                } else if matches(
+                    at: index, scriptOpenPattern) {
+                    scriptOpenStart = index
+                }
+            }
+        }
+
+        // Style bodies on what the script removal
+        // left: script bodies are skipped whole,
+        // so a style tag inside one is not a tag
+        // and a style body may span a removed
+        // script body.
+        var styleSpans: [(start: Int, end: Int)] = []
+        var styleOpenStart: Int?
+        var scriptIndex = 0
+        var styleScanIndex = 0
+        while styleScanIndex < bytes.count {
+            if scriptIndex < scriptSpans.count,
+               styleScanIndex
+                   >= scriptSpans[scriptIndex].start {
+                styleScanIndex =
+                    scriptSpans[scriptIndex].end
+                scriptIndex += 1
+                continue
+            }
+            if bytes[styleScanIndex] == 60 {
+                if let open = styleOpenStart {
+                    if matches(
+                        at: styleScanIndex,
+                        styleClosePattern) {
+                        styleSpans.append((
+                            start: open,
+                            end: styleScanIndex
+                                + styleClosePattern.count))
+                        styleOpenStart = nil
+                    }
+                } else if matches(
+                    at: styleScanIndex,
+                    styleOpenPattern) {
+                    styleOpenStart = styleScanIndex
+                }
+            }
+            styleScanIndex += 1
+        }
+
+        // Removed bodies together, merged where a
+        // style body spans a script body.
+        var removedSpans: [(start: Int, end: Int)] = []
+        for span in (scriptSpans + styleSpans).sorted(
+            by: { $0.start < $1.start }) {
+            if let last = removedSpans.last,
+               span.start <= last.end {
+                if span.end > last.end {
+                    removedSpans[removedSpans.count - 1]
+                        .end = span.end
+                }
+            } else {
+                removedSpans.append(span)
+            }
+        }
+
+        // Tags removed and words counted on what
+        // is left, stopping at the cap. The joined
+        // words themselves are held (never more
+        // than the cap needs) so the count is the
+        // same character count as before, joining
+        // marks and all, not a scalar count.
+        var joined = ""
+        var appendedScalars = 0
+        var nextCapCheck = 4000
+        var inWord = false
+        var hasWord = false
+        var reachedCap = false
+        func appendToWord(
+            _ scalar: UnicodeScalar
+        ) -> Bool {
+            if !inWord {
+                if hasWord {
+                    joined.unicodeScalars.append(" ")
+                    appendedScalars += 1
+                }
+                hasWord = true
+                inWord = true
+            }
+            joined.unicodeScalars.append(scalar)
+            appendedScalars += 1
+            if appendedScalars >= nextCapCheck {
+                let count = joined.count
+                if count >= 4000 { return false }
+                // At least this many more scalars
+                // must arrive before the cap can be
+                // reached, so the count is not
+                // taken again until then.
+                nextCapCheck = appendedScalars
+                    + (4000 - count)
+            }
+            return true
+        }
+        func decodeScalar(
+            at start: Int
+        ) -> (scalar: UnicodeScalar, length: Int) {
+            let first = bytes[start]
+            if first < 128 {
+                return (UnicodeScalar(first), 1)
+            }
+            func continuation(_ offset: Int) -> UInt32? {
+                guard start + offset < bytes.count,
+                      bytes[start + offset] & 192 == 128
+                else { return nil }
+                return UInt32(
+                    bytes[start + offset] & 63)
+            }
+            var value: UInt32?
+            var length = 1
+            if first >= 194, first <= 223,
+               let second = continuation(1) {
+                value = UInt32(first & 31) << 6 | second
+                length = 2
+            } else if first >= 224, first <= 239,
+                      let second = continuation(1),
+                      let third = continuation(2) {
+                value = UInt32(first & 15) << 12
+                    | second << 6 | third
+                length = 3
+            } else if first >= 240, first <= 244,
+                      let second = continuation(1),
+                      let third = continuation(2),
+                      let fourth = continuation(3) {
+                value = UInt32(first & 7) << 18
+                    | second << 12 | third << 6 | fourth
+                length = 4
+            }
+            // The HTML is a String, so its UTF-8
+            // always decodes; the replacement is
+            // only a guard, never a judgement.
+            return (value.flatMap { UnicodeScalar($0) }
+                ?? UnicodeScalar(65533)!, length)
+        }
+        func isWhitespace(
+            _ scalar: UnicodeScalar
+        ) -> Bool {
+            if scalar.value < 128 {
+                return scalar.value == 32
+                    || (scalar.value >= 9
+                        && scalar.value <= 13)
+            }
+            return CharacterSet.whitespacesAndNewlines
+                .contains(scalar)
+        }
+
+        var spanIndex = 0
+        var index = 0
+        var tagsExhausted = false
+        while index < bytes.count, !reachedCap {
+            if spanIndex < removedSpans.count,
+               index >= removedSpans[spanIndex].start {
+                index = removedSpans[spanIndex].end
+                spanIndex += 1
+                inWord = false
+                continue
+            }
+            if bytes[index] == 60, !tagsExhausted {
+                // A tag: `<`, at least one character
+                // that is not `>` (a removed body
+                // standing there is the one space
+                // its removal left), then the first
+                // `>`. `<>` is text, and a `<` with
+                // no `>` after it is text; once no
+                // `>` remains, no later `<` is a
+                // tag either.
+                var search = index + 1
+                var searchSpanIndex = spanIndex
+                var removedBodyBetween = false
+                var closeIndex: Int?
+                while search < bytes.count {
+                    if searchSpanIndex
+                           < removedSpans.count,
+                       search >= removedSpans[
+                           searchSpanIndex].start {
+                        removedBodyBetween = true
+                        search = removedSpans[
+                            searchSpanIndex].end
+                        searchSpanIndex += 1
+                        continue
+                    }
+                    if bytes[search] == 62 {
+                        closeIndex = search
+                        break
+                    }
+                    search += 1
+                }
+                if let closeIndex,
+                   closeIndex > index + 1
+                       || removedBodyBetween {
+                    index = closeIndex + 1
+                    spanIndex = searchSpanIndex
+                    inWord = false
+                    continue
+                }
+                if closeIndex == nil {
+                    tagsExhausted = true
+                }
+            }
+            let decoded = decodeScalar(at: index)
+            index += decoded.length
+            if isWhitespace(decoded.scalar) {
+                inWord = false
+            } else if !appendToWord(decoded.scalar) {
+                reachedCap = true
+            }
+        }
+        scan.visibleTextLength = reachedCap
+            ? 4000 : joined.count
+        return scan
     }
 }
 
@@ -239,9 +635,11 @@ enum LoginPageDetector {
 /// compared before and after: a save that created the
 /// archive but could not be written (too large, archive
 /// creation failed) leaves the catalogue entry untouched.
-/// Any catalogue row for the page URL counts, because
-/// same-URL registrations share the saved pages and the
-/// row may sit under another registration.
+/// The row is the target site's own group row (the
+/// registrations sharing its saved pages), read through
+/// `PageArchiveStore`'s one catalogue entrance, never
+/// every site's rows: another site that happens to hold
+/// the same page URL says nothing about this save.
 enum SavedPageSaveVerifier {
     struct Snapshot: Equatable {
         var savedAt: Date?
@@ -255,10 +653,11 @@ enum SavedPageSaveVerifier {
     static func snapshot(
         itemID: UUID, registeredURL: URL? = nil, pageURL: URL
     ) -> Snapshot {
-        let key = PageArchiveStore.normalizedPageKey(pageURL)
-        let entry = CoreDatabase.savedPageCatalog()
-            .filter { $0.normalizedURL == key }
-            .max { $0.savedAt < $1.savedAt }
+        let entry = PageArchiveStore
+            .catalogEntryForSaveVerification(
+                itemID: itemID,
+                registeredURL: registeredURL,
+                pageURL: pageURL)
         let state = PageArchiveStore.savedPageState(
             itemID: itemID, registeredURL: registeredURL,
             pageURL: pageURL)
@@ -315,7 +714,11 @@ enum AutoPageFetcher {
         /// The page opened but saving it failed.
         case saveFailed
         /// The page could not be opened at all.
-        case fetchFailed
+        /// Carries the error status when the
+        /// response had one, so the broken-link
+        /// judgement can use it; nil when no
+        /// response arrived.
+        case fetchFailed(statusCode: Int?)
     }
 
     /// Fetches one page off-screen and saves its
@@ -354,11 +757,11 @@ enum AutoPageFetcher {
             itemOverride: itemOverride,
             token: token,
             acceptResult: acceptResult)
-        else { return .fetchFailed }
+        else { return .fetchFailed(statusCode: nil) }
         if let status = loaded.statusCode,
            UpdateLinkBrokenJudgement
                .isErrorStatus(status) {
-            return .fetchFailed
+            return .fetchFailed(statusCode: status)
         }
         guard let archiveData = loaded.archiveData,
               !archiveData.isEmpty else {
@@ -378,7 +781,8 @@ enum AutoPageFetcher {
         case .loginPage:
             return .loginPage
         case .errorStatus:
-            return .fetchFailed
+            return .fetchFailed(
+                statusCode: loaded.statusCode)
         case .failed:
             return .saveFailed
         case .saved:
@@ -1133,7 +1537,8 @@ enum SavedPagePendingProcessor {
             gateToken = await NovelDomainGate.acquire(
                 host: host, settings: settings,
                 priority: .update, mode: mode,
-                deadline: deadline)
+                deadline: deadline, siteID: site.id,
+                accessKind: .pending)
             guard gateToken != nil else { return false }
             gateHost = host
         }

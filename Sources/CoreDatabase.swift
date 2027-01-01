@@ -2246,6 +2246,11 @@ enum CoreDatabase {
             let result = try body()
             try db.execute("COMMIT")
             transactionDepth = 0
+            // Diagnostic only: one outermost
+            // committed transaction. Nested saves
+            // share it and are not counted again.
+            NovelPerformanceCounters
+                .recordDatabaseTransaction()
             return result
         } catch {
             try? db.execute("ROLLBACK")
@@ -2733,6 +2738,11 @@ extension CoreDatabase {
             try? db.execute("ROLLBACK")
             throw error
         }
+        // The snapshot replaced the catalogue rows
+        // wholesale; held catalogue copies are
+        // dropped after the commit, never inside
+        // the transaction (lock order).
+        PageArchiveStore.invalidateSavedPageCatalogCache()
     }
 
     static func readSnapshot(
@@ -4916,6 +4926,8 @@ extension CoreDatabase {
     }
 
     static func saveLinkData(_ data: CoreLinkData) {
+        NovelPerformanceCounters
+            .recordDatabaseLinkDataSave()
         guard !protected("sites") else { return }
         try? transaction {
             try withDatabase { db in
@@ -5025,9 +5037,14 @@ extension CoreDatabase {
         _ updates: [UUID: SiteCheckMetadataUpdate]
     ) -> Set<UUID> {
         guard !updates.isEmpty, !protected("sites")
-        else { return [] }
+        else {
+            NovelPerformanceCounters
+                .recordDatabaseCheckMetadataWrite(
+                    changedRows: 0)
+            return []
+        }
         do {
-            return try transaction {
+            let changed = try transaction {
                 try withDatabase { db in
                     try applySiteCheckMetadata(
                         updates,
@@ -5035,7 +5052,14 @@ extension CoreDatabase {
                         in: db)
                 }
             }
+            NovelPerformanceCounters
+                .recordDatabaseCheckMetadataWrite(
+                    changedRows: changed.count)
+            return changed
         } catch {
+            NovelPerformanceCounters
+                .recordDatabaseCheckMetadataWrite(
+                    changedRows: 0)
             return []
         }
     }
@@ -5065,14 +5089,19 @@ extension CoreDatabase {
         ids: Set<UUID>, at date: Date
     ) -> Set<UUID> {
         guard !ids.isEmpty, !protected("sites")
-        else { return [] }
+        else {
+            NovelPerformanceCounters
+                .recordDatabaseCheckMetadataWrite(
+                    changedRows: 0)
+            return []
+        }
         let updates = Dictionary(
             uniqueKeysWithValues: ids.map {
                 ($0, SiteCheckMetadataUpdate(
                     lastPageIncreasedAt: .set(date)))
             })
         do {
-            return try transaction {
+            let changed = try transaction {
                 try withDatabase { db in
                     try applySiteCheckMetadata(
                         updates,
@@ -5080,7 +5109,14 @@ extension CoreDatabase {
                         in: db)
                 }
             }
+            NovelPerformanceCounters
+                .recordDatabaseCheckMetadataWrite(
+                    changedRows: changed.count)
+            return changed
         } catch {
+            NovelPerformanceCounters
+                .recordDatabaseCheckMetadataWrite(
+                    changedRows: 0)
             return []
         }
     }
@@ -5229,6 +5265,8 @@ extension CoreDatabase {
     }
 
     static func saveNovelData(_ data: CoreNovelData) {
+        NovelPerformanceCounters
+            .recordDatabaseNovelWholeSave()
         guard !protected("novel") else { return }
         try? transaction {
             try withDatabase { db in
@@ -5257,6 +5295,8 @@ extension CoreDatabase {
         episodeChainStarts: [String],
         episodeChainEnds: [String]
     ) {
+        NovelPerformanceCounters
+            .recordDatabaseNovelSiteSave(targets: 1)
         guard !protected("novel") else { return }
         try? transaction {
             try withDatabase { db in
@@ -5283,6 +5323,9 @@ extension CoreDatabase {
     static func saveNovelData(
         _ data: CoreNovelData, siteIDs: Set<UUID>
     ) {
+        NovelPerformanceCounters
+            .recordDatabaseNovelSiteSave(
+                targets: siteIDs.count)
         guard !siteIDs.isEmpty, !protected("novel")
         else { return }
         try? transaction {
@@ -5761,6 +5804,8 @@ extension CoreDatabase {
         siteID: UUID,
         record: NovelEpisodeNumbersRecord?
     ) {
+        NovelPerformanceCounters
+            .recordDatabaseEpisodeNumberSave()
         guard !protected("novel"),
               databaseExists || legacyDataExists
         else { return }
@@ -5934,6 +5979,9 @@ extension CoreDatabase {
         siteID: UUID,
         records: [NovelContentsRecord]
     ) {
+        NovelPerformanceCounters
+            .recordDatabaseContentsRecordWrite(
+                records: records.count)
         guard !records.isEmpty, !protected("novel"),
               databaseExists || legacyDataExists
         else { return }
@@ -6080,7 +6128,12 @@ extension CoreDatabase {
     static func upsertSavedPageCatalog(
         _ entry: SavedPageCatalogEntry
     ) -> Bool {
-        guard !protected("sites") else { return false }
+        guard !protected("sites") else {
+            NovelPerformanceCounters
+                .recordDatabaseCatalogWrite(
+                    succeeded: false)
+            return false
+        }
         // One normalisation, in one place: the stored key
         // is always recomputed from the page URL, so a row
         // written before the normalisation rules settled
@@ -6155,8 +6208,14 @@ extension CoreDatabase {
                 }
             }
             }
+            NovelPerformanceCounters
+                .recordDatabaseCatalogWrite(
+                    succeeded: true)
             return true
         } catch {
+            NovelPerformanceCounters
+                .recordDatabaseCatalogWrite(
+                    succeeded: false)
             return false
         }
     }

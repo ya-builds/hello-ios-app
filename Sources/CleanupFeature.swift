@@ -272,6 +272,9 @@ enum OrphanCleanup {
                         .removeSavedPageCatalog(siteID: siteID)
                         && catalogSucceeded
                 }
+                PageArchiveStore
+                    .invalidateSavedPageCatalogCache(
+                        siteIDs: Set(catalogSiteIDs))
                 PageDiagnostic.record(
                     "削除 呼び出し元=お掃除確認 対象=参照先なし"
                         + " ファイル削除=\(removedAll)"

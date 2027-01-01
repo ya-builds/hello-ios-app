@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -1469,6 +1470,29 @@ enum CheckTiming: String, Codable, CaseIterable, Identifiable {
         AppSettings.choiceLabel(.checkTiming, value: rawValue)
             ?? rawValue
     }
+
+    /// Whether this fetch condition allows a
+    /// fetch at all right now: 常時 always,
+    /// Wi-Fi時のみ only on Wi-Fi, キャッシュ
+    /// 利用 and 手動 never, and nothing while
+    /// offline. The one judgement the display
+    /// entrance's update check and the decided
+    /// reading page's display share; the
+    /// auto-update interval is the update
+    /// check's own, judged beside it there.
+    func mayFetch(
+        isWiFi: Bool, isOnline: Bool
+    ) -> Bool {
+        guard isOnline else { return false }
+        switch self {
+        case .always:
+            return true
+        case .wifiOnly:
+            return isWiFi
+        case .cache, .manual:
+            return false
+        }
+    }
 }
 
 /// How a network check is counted in the update result. Only an
@@ -1795,14 +1819,59 @@ final class LinkStore: ObservableObject {
     /// it already published, and readers only
     /// compare the value while drawing.
     private(set) var listDataVersion = 0
+    /// Bumped on every `items` assignment, stamp-only
+    /// ones included, so a reader can tell whether
+    /// its held copy of the rows is current without
+    /// comparing the whole list.
+    private(set) var itemsRevision = 0
+    /// Bumped only when an assignment carries more
+    /// than update metadata. The list's side-effect
+    /// chain compares this instead of scanning both
+    /// lists for a metadata-only change: a stamp an
+    /// update writes site by site leaves it standing,
+    /// and any other change moves it, even when the
+    /// two arrive coalesced into one observation.
+    private(set) var nonMetadataChangeSerial = 0
+    /// Set immediately before the one assignment an
+    /// update-metadata write makes, so `didSet`
+    /// knows the change is stamp-only without the
+    /// whole-list comparison. Every other assignment
+    /// still goes through that comparison.
+    private var pendingMetadataOnlyAssignment = false
+    private var itemByIDCache: [UUID: LinkItem] = [:]
+    private var itemIndexCache: [UUID: Int] = [:]
+    private var itemByIDCacheRevision = -1
     @Published var items: [LinkItem] = [] {
         didSet {
-            if !LinkItem.isUpdateMetadataOnlyChange(
+            itemsRevision += 1
+            if pendingMetadataOnlyAssignment {
+                pendingMetadataOnlyAssignment = false
+            } else if !LinkItem.isUpdateMetadataOnlyChange(
                     from: oldValue, to: items) {
                 listDataVersion += 1
+                nonMetadataChangeSerial += 1
             }
             save()
         }
+    }
+
+    /// The live registration for one site, from a
+    /// held dictionary rebuilt only when `items`
+    /// changed since it was built. A stamp-only
+    /// write updates its own rows in the dictionary
+    /// (see `updateCheckMetadataRows`), so a bulk
+    /// update does not rebuild it per site either.
+    func liveItem(_ id: UUID) -> LinkItem? {
+        if itemByIDCacheRevision != itemsRevision {
+            itemByIDCache = Dictionary(
+                items.map { ($0.id, $0) },
+                uniquingKeysWith: { first, _ in first })
+            itemIndexCache = Dictionary(
+                items.enumerated().map { ($0.element.id, $0.offset) },
+                uniquingKeysWith: { first, _ in first })
+            itemByIDCacheRevision = itemsRevision
+        }
+        return itemByIDCache[id]
     }
     /// Sites the user deleted whose undo moment has not passed
     /// yet. They are hidden everywhere; once the moment passes
@@ -2022,9 +2091,17 @@ final class LinkStore: ObservableObject {
     /// notification action, the background updater, deletion
     /// finalisation) changed it while this store was alive.
     /// The name is kept from the UserDefaults era.
-    func reloadFromDefaults() {
+    func reloadFromDefaults(
+        source: NovelPerformanceCounters
+            .RegistrationReloadSource = .other
+    ) {
         let data = CoreDatabase.loadLinkData()
-        guard data.hasData, data != currentLinkData() else { return }
+        guard data.hasData, data != currentLinkData() else {
+            NovelPerformanceCounters
+                .recordRegistrationReload(
+                    source: source, applied: false)
+            return
+        }
         if let deletedTags =
             CoreDatabase.deletedTagsFromSnapshot() {
             deletedTagPresentation = Dictionary(
@@ -2044,6 +2121,9 @@ final class LinkStore: ObservableObject {
             excludedFromAllTags = data.excludedFromAllTags
         displayOrder = data.displayOrder
         saveSuppressionCount -= 1
+        NovelPerformanceCounters
+            .recordRegistrationReload(
+                source: source, applied: true)
     }
 
     /// Finalises deletion-pending sites whose undo moment has
@@ -2072,7 +2152,7 @@ final class LinkStore: ObservableObject {
             Set(finalized))
         // Reload either way: another entrance may already
         // have finalised them in the database.
-        reloadFromDefaults()
+        reloadFromDefaults(source: .deletionFinalize)
         return finalized
     }
 
@@ -2674,14 +2754,45 @@ final class LinkStore: ObservableObject {
         defer { saveSuppressionCount -= 1 }
         var updatedItems = items
         var itemsChanged = false
-        for index in updatedItems.indices
-        where ids.contains(updatedItems[index].id) {
+        // The named rows only, found through the held
+        // index when it is current; the scan remains
+        // as the fallback for a cold cache. Either way
+        // the mutation touches exactly the named rows.
+        var targetIndices: [Int] = []
+        if itemByIDCacheRevision == itemsRevision {
+            targetIndices = ids.compactMap {
+                itemIndexCache[$0]
+            }.filter {
+                updatedItems.indices.contains($0)
+                    && ids.contains(updatedItems[$0].id)
+            }
+        }
+        if targetIndices.isEmpty {
+            targetIndices = updatedItems.indices.filter {
+                ids.contains(updatedItems[$0].id)
+            }
+        }
+        var changedRows: [UUID: LinkItem] = [:]
+        for index in targetIndices {
             if mutate(&updatedItems[index]) {
                 itemsChanged = true
                 changedIDs.insert(updatedItems[index].id)
+                changedRows[updatedItems[index].id] =
+                    updatedItems[index]
             }
         }
-        if itemsChanged { items = updatedItems }
+        if itemsChanged {
+            let cacheWasCurrent =
+                itemByIDCacheRevision == itemsRevision
+            pendingMetadataOnlyAssignment = true
+            items = updatedItems
+            if cacheWasCurrent {
+                for (id, row) in changedRows {
+                    itemByIDCache[id] = row
+                }
+                itemByIDCacheRevision = itemsRevision
+            }
+        }
         if includeDeletionPending {
             var updatedPending = deletionPendingItems
             var pendingChanged = false
@@ -5039,8 +5150,27 @@ struct ContentView: View {
     /// kept across a superseding refresh so none is lost
     /// when the previous rebuild is cancelled.
     @State private var notificationCompletions: [() -> Void] = []
-    @ObservedObject private var novelStore = NovelStore.shared
-    @ObservedObject private var novelPrefetch = NovelPrefetchCoordinator.shared
+    /// Plain references, deliberately not observed
+    /// here: observing either store redrew this whole
+    /// screen (snapshot check, tag bar, every entry,
+    /// presentations) for every fetched page's episode
+    /// numbers and every prefetch step. The values a
+    /// row shows live are read by `LiveNovelSiteRow`,
+    /// one wrapper per displayed site, and the novel
+    /// settings screens observe the store themselves
+    /// (`NovelSettingsSection`,
+    /// `NovelDomainSettingsView`); the edit screen
+    /// follows the settings alone. Everything here
+    /// that uses these references is an action or a
+    /// judgement made when it runs, reading the
+    /// current value then, so nothing here needs the
+    /// redraw. Spinner and date follow is untouched:
+    /// those come from `browserSession`,
+    /// `checkBatchUnfinishedIDs` and `store`, which
+    /// this screen still observes.
+    private let novelStore = NovelStore.shared
+    private let novelPrefetch =
+        NovelPrefetchCoordinator.shared
     /// Held like the other settings screens hold them
     /// (`@State`, loaded once): 直近順 reads the near
     /// range / priority from here instead of loading
@@ -5091,6 +5221,12 @@ struct ContentView: View {
     @State private var templateSaveDefinition: TaskDefinition?
     @State private var newCategoryKind: TagKind = .normal
     @State private var lastLogicalDay = DayBoundary.logicalDay(for: Date())
+    /// The store's non-metadata change serial as of
+    /// the last side-effect chain run, so a
+    /// stamp-only change is recognised by the serial
+    /// standing still instead of comparing both
+    /// whole lists on every stamp.
+    @State private var lastSeenNonMetadataSerial = 0
     @State private var browsingItem: LinkItem?
     @State private var showingImporter = false
     @State private var message: String?
@@ -5434,6 +5570,11 @@ struct ContentView: View {
     /// Snapshot rebuilds counted when the
     /// running batch began, for its diagnostic.
     @State private var checkBatchListRebuildsAtStart = 0
+    /// Batch start moment and render count, for the
+    /// end diagnostic's elapsed seconds and redraws.
+    @State private var checkBatchStartedAt: Date?
+    @State private var checkBatchRendersAtStart = 0
+    @State private var checkBatchExtractionAtStart = 0
     @State private var savedPageDeleteItem: LinkItem?
     @State private var stopCheckItem: LinkItem?
     @State private var checkBatchItems: [LinkItem] = []
@@ -6191,6 +6332,20 @@ struct ContentView: View {
         var fingerprint: ListSnapshotFingerprint?
         var scheduleMinute: Int?
         var rebuildCount = 0
+        /// Main-view renders, for the bulk update's
+        /// diagnostic: how often the screen redrew
+        /// while the update ran.
+        var renderCount = 0
+        /// `liveEntries` result held across renders
+        /// while the snapshot and the registrations
+        /// stand: remapping every entry to its live
+        /// row is list-wide work a redraw must not
+        /// repeat when nothing it reads changed.
+        var liveEntriesCache: [VisibleEntry]?
+        var liveEntriesFingerprint:
+            ListSnapshotFingerprint?
+        var liveEntriesItemsRevision = -1
+        var liveEntriesScheduleMinute: Int?
     }
 
     /// Fetched-episode counts for the top
@@ -6424,15 +6579,29 @@ struct ContentView: View {
     private func liveEntries(
         _ snapshot: ListRenderSnapshot
     ) -> [VisibleEntry] {
-        let liveByID = Dictionary(
-            store.items.map { ($0.id, $0) },
-            uniquingKeysWith: { first, _ in first })
-        return snapshot.entries.map { entry in
+        if let cached = listSnapshotBox.liveEntriesCache,
+           listSnapshotBox.liveEntriesFingerprint
+               == listSnapshotBox.fingerprint,
+           listSnapshotBox.liveEntriesItemsRevision
+               == store.itemsRevision,
+           listSnapshotBox.liveEntriesScheduleMinute
+               == listSnapshotBox.scheduleMinute {
+            return cached
+        }
+        let entries = snapshot.entries.map { entry in
             guard case .site(let item) = entry,
-                  let live = liveByID[item.id]
+                  let live = store.liveItem(item.id)
             else { return entry }
             return .site(live)
         }
+        listSnapshotBox.liveEntriesCache = entries
+        listSnapshotBox.liveEntriesFingerprint =
+            listSnapshotBox.fingerprint
+        listSnapshotBox.liveEntriesItemsRevision =
+            store.itemsRevision
+        listSnapshotBox.liveEntriesScheduleMinute =
+            listSnapshotBox.scheduleMinute
+        return entries
     }
 
     /// Drops the held snapshot so the next
@@ -6604,6 +6773,7 @@ struct ContentView: View {
     }
 
     private var mainView: some View {
+        listSnapshotBox.renderCount += 1
         // The held snapshot, rebuilt only when an
         // input its filtering and sorting are
         // built from changes, shared by the
@@ -6857,7 +7027,8 @@ struct ContentView: View {
                 // and today's record stay immediate, as
                 // they were.
                 notificationStore.reloadFromDefaults()
-                store.reloadFromDefaults()
+                store.reloadFromDefaults(
+                    source: .notification)
                 taskStore.reloadFromDefaults()
                 novelStore.resyncFromDatabaseIfReadable()
                 reminderStore.reloadFromDefaults()
@@ -6922,7 +7093,8 @@ struct ContentView: View {
                 if phase == .active {
                     pomodoroSettings =
                         PomodoroStore.loadSettings()
-                    store.reloadFromDefaults()
+                    store.reloadFromDefaults(
+                        source: .foreground)
                     _ = store.finalizeExpiredSiteDeletions()
                     reminderStore.reloadFromDefaults()
                     // Reload already generates once; a second
@@ -6978,10 +7150,11 @@ struct ContentView: View {
                 // the user's complete, start, delete or
                 // edit -- runs the chain at once, held
                 // rebuild included.
-                guard !LinkItem
-                    .isUpdateMetadataOnlyChange(
-                        from: oldItems, to: newItems)
+                guard store.nonMetadataChangeSerial
+                        != lastSeenNonMetadataSerial
                 else { return }
+                lastSeenNonMetadataSerial =
+                    store.nonMetadataChangeSerial
                 publishShareSiteCatalog()
                 reconcilePoints()
                 saveTodayRecord()
@@ -10395,7 +10568,9 @@ struct ContentView: View {
                 positions.append(.init(
                     itemID: itemID, url: readingURL,
                     episode: episode,
-                    totalEpisodes: item.totalEpisodes))
+                    totalEpisodes: item.totalEpisodes,
+                    urlUndetermined:
+                        item.readingURLUndetermined))
             }
             novelStore.applyImportedReadingPositions(
                 positions)
@@ -10774,7 +10949,7 @@ struct ContentView: View {
                             askLocationPermission: weatherTasks.includesCurrentLocation)
                     }
                 },
-                onPlacesChange: {
+                onRecheckNeeded: {
                     if weatherTasks.enabled {
                         // Adding the current location asks for
                         // permission at that moment; other place
@@ -12956,20 +13131,6 @@ struct ContentView: View {
         .padding(.trailing)
     }
 
-    /// The held episode numbers for a row: one
-    /// dictionary lookup in memory. Drawing or
-    /// scrolling the list never counts episodes and
-    /// never reads saved-page files or the database;
-    /// the numbers are written when a page is saved
-    /// or deleted, when the reader moves, and when
-    /// the base page or novel domains change.
-    private func heldNovelNumbers(
-        for item: LinkItem
-    ) -> NovelEpisodeNumbersRecord? {
-        guard novelStore.isNovel(item) else { return nil }
-        return novelStore.heldEpisodeNumbers(for: item)
-    }
-
     /// The schedule list's duration text: the estimate,
     /// the elapsed time while running, and the actual
     /// time once completed, the same for a task and a
@@ -13008,9 +13169,15 @@ struct ContentView: View {
     /// book for a novel) instead of staying blank.
     /// Opening, swipes and the long press menu are
     /// the list's own, shared with the simple list.
+    /// The held numbers, prefetch progress and novel
+    /// judgement arrive from `LiveNovelSiteRow`, which
+    /// follows this site's own changes for this row alone.
     private func scheduleSiteRow(
         _ item: LinkItem, input: ScheduleTimingInput,
-        timeline: ScheduleTimeline?
+        timeline: ScheduleTimeline?,
+        heldNumbers: NovelEpisodeNumbersRecord?,
+        prefetchProgressText: String?,
+        isNovel: Bool
     ) -> some View {
         let icon: ScheduleRowIcon
         if item.isDoneToday {
@@ -13025,9 +13192,8 @@ struct ContentView: View {
         } else if let complete = completeAction(for: item) {
             icon = .complete(complete)
         } else {
-            icon = .site(isNovel: novelStore.isNovel(item))
+            icon = .site(isNovel: isNovel)
         }
-        let heldNumbers = heldNovelNumbers(for: item)
         return ScheduleRow(
             name: (item.isLinkBroken == true ? "⚠️ " : "")
                 + item.title,
@@ -13038,7 +13204,7 @@ struct ContentView: View {
             timeline: timeline,
             isDimmed: item.isDoneToday || item.isSkippedToday,
             updateState: siteUpdateDisplayState(for: item),
-            prefetchProgressText: prefetchProgressText(for: item),
+            prefetchProgressText: prefetchProgressText,
             onStopChecking: { stopCheckItem = item },
             siteItem: item,
             novelDifference: heldNumbers?.difference ?? 0,
@@ -13118,13 +13284,25 @@ struct ContentView: View {
                         } label: {
                             if displayMode == .schedule,
                                let input = scheduleInputByID[entry.id] {
-                                scheduleSiteRow(
-                                    item, input: input,
-                                    timeline:
-                                        scheduleTimelineByID[entry.id] ?? nil)
+                                LiveNovelSiteRow(item: item) {
+                                    heldNumbers,
+                                    prefetchProgressText,
+                                    isNovel in
+                                    scheduleSiteRow(
+                                        item, input: input,
+                                        timeline:
+                                            scheduleTimelineByID[entry.id] ?? nil,
+                                        heldNumbers: heldNumbers,
+                                        prefetchProgressText:
+                                            prefetchProgressText,
+                                        isNovel: isNovel)
+                                }
                             } else {
-                                let heldNumbers = heldNovelNumbers(for: item)
-                                LinkRow(item: item, updateState: siteUpdateDisplayState(for: item), isSimple: displayMode == .simple, timingLabel: snapshot.timingLabels[item.id] ?? timingLabel(for: item), tagColors: store.tagColors, novelDifference: heldNumbers?.difference ?? 0, novelProgressText: heldNumbers?.progressText, overdueIconColor: overdueIconColor(isOverdue: siteIsOverdue(item)), onStart: startAction(for: item), onComplete: completeAction(for: item), prefetchProgressText: prefetchProgressText(for: item), onStopChecking: { stopCheckItem = item }) { requestCheck(item) }
+                                LiveNovelSiteRow(item: item) {
+                                    heldNumbers,
+                                    prefetchProgressText, _ in
+                                    LinkRow(item: item, updateState: siteUpdateDisplayState(for: item), isSimple: displayMode == .simple, timingLabel: snapshot.timingLabels[item.id] ?? timingLabel(for: item), tagColors: store.tagColors, novelDifference: heldNumbers?.difference ?? 0, novelProgressText: heldNumbers?.progressText, overdueIconColor: overdueIconColor(isOverdue: siteIsOverdue(item)), onStart: startAction(for: item), onComplete: completeAction(for: item), prefetchProgressText: prefetchProgressText, onStopChecking: { stopCheckItem = item }) { requestCheck(item) }
+                                }
                             }
                         }
                         .contextMenu { itemMenu(item) }
@@ -13264,8 +13442,11 @@ struct ContentView: View {
                             Button {
                                 open(item)
                             } label: {
-                                let heldNumbers = heldNovelNumbers(for: item)
-                                LinkCard(item: item, updateState: siteUpdateDisplayState(for: item), isSimple: false, timingLabel: snapshot.timingLabels[item.id] ?? timingLabel(for: item), tagColors: store.tagColors, novelDifference: heldNumbers?.difference ?? 0, novelProgressText: heldNumbers?.progressText, overdueIconColor: overdueIconColor(isOverdue: siteIsOverdue(item)), onStart: startAction(for: item), onComplete: completeAction(for: item), prefetchProgressText: prefetchProgressText(for: item), onStopChecking: { stopCheckItem = item }) { requestCheck(item) }
+                                LiveNovelSiteRow(item: item) {
+                                    heldNumbers,
+                                    prefetchProgressText, _ in
+                                    LinkCard(item: item, updateState: siteUpdateDisplayState(for: item), isSimple: false, timingLabel: snapshot.timingLabels[item.id] ?? timingLabel(for: item), tagColors: store.tagColors, novelDifference: heldNumbers?.difference ?? 0, novelProgressText: heldNumbers?.progressText, overdueIconColor: overdueIconColor(isOverdue: siteIsOverdue(item)), onStart: startAction(for: item), onComplete: completeAction(for: item), prefetchProgressText: prefetchProgressText, onStopChecking: { stopCheckItem = item }) { requestCheck(item) }
+                                }
                             }
                             .offset(x: cardDragOffsets[item.id] ?? 0)
                             .simultaneousGesture(
@@ -13360,7 +13541,19 @@ struct ContentView: View {
                                     Button {
                                         open(item)
                                     } label: {
-                                        siteSpine(item)
+                                        LiveNovelSiteRow(
+                                            item: item
+                                        ) {
+                                            heldNumbers,
+                                            prefetchProgressText,
+                                            _ in
+                                            siteSpine(
+                                                item,
+                                                heldNumbers:
+                                                    heldNumbers,
+                                                prefetchProgressText:
+                                                    prefetchProgressText)
+                                        }
                                     }
                                     .contextMenu {
                                         itemMenu(item)
@@ -13412,9 +13605,17 @@ struct ContentView: View {
     /// or read from files while drawing) for a novel
     /// site, and the last update-check time for an
     /// ordinary site, or for a novel site with no
-    /// held numbers yet.
-    private func siteSpine(_ item: LinkItem) -> BookshelfSpine {
-        let heldNumbers = heldNovelNumbers(for: item)
+    /// held numbers yet. The held numbers and
+    /// prefetch progress arrive from
+    /// `LiveNovelSiteRow`, which follows this
+    /// site's own changes for this spine alone, so the number lines, the
+    /// unread dot and the accessibility label follow
+    /// without the whole shelf redrawing.
+    private func siteSpine(
+        _ item: LinkItem,
+        heldNumbers: NovelEpisodeNumbersRecord?,
+        prefetchProgressText: String?
+    ) -> BookshelfSpine {
         let difference = heldNumbers?.difference ?? 0
         let numberLines: [String]
         let numberLabel: String
@@ -13473,8 +13674,7 @@ struct ContentView: View {
             isDimmed: item.isDoneToday
                 || item.isSkippedToday,
             updateState: siteUpdateDisplayState(for: item),
-            prefetchProgressText:
-                prefetchProgressText(for: item),
+            prefetchProgressText: prefetchProgressText,
             onStopChecking: { stopCheckItem = item })
     }
 
@@ -14554,11 +14754,6 @@ struct ContentView: View {
         }
     }
 
-    private func prefetchProgressText(for item: LinkItem) -> String? {
-        guard let progress = novelPrefetch.progress[item.id] else { return nil }
-        return "\(progress.done)/\(progress.total)"
-    }
-
     /// How a site row/card presents its update:
     /// actually in its check-then-prefetch unit
     /// (`checkingIDs`), or queued in a batch
@@ -14893,6 +15088,16 @@ struct ContentView: View {
                     + checkBatchExpectedEpisodes)
         checkBatchListRebuildsAtStart =
             listSnapshotBox.rebuildCount
+        checkBatchStartedAt = Date()
+        checkBatchRendersAtStart =
+            listSnapshotBox.renderCount
+        NovelExtractionQueueStore
+            .resetMaximumPendingJobCount()
+        NovelPerformanceCounters.reset()
+        PageArchiveStore.resetCatalogReadCounts()
+        LoginPageDetector.resetAssessmentCount()
+        checkBatchExtractionAtStart =
+            NovelExtractionQueueStore.pendingCounts.current
         PageDiagnostic.record(
             "一括開始 種別=サイト更新 機会=\(manual ? "手動" : "自動")"
                 + " 対象=\(targets.count) 見送り=\(skippedCount)")
@@ -15049,7 +15254,116 @@ struct ContentView: View {
                     + " 判定待ち=\(queued)"
                     + " 見送り=\(checkBatchSkippedCount)"
                     + " 一覧組み直し（更新中）="
-                    + "\(listSnapshotBox.rebuildCount - checkBatchListRebuildsAtStart)")
+                    + "\(listSnapshotBox.rebuildCount - checkBatchListRebuildsAtStart)"
+                    + " 所要秒="
+                    + "\(checkBatchStartedAt.map { Int(Date().timeIntervalSince($0)) } ?? 0)"
+                    + " 先取り取得話数="
+                    + "\(episodeProgressBox.batch.values.reduce(0, +))"
+                    + " 画面再描画="
+                    + "\(listSnapshotBox.renderCount - checkBatchRendersAtStart)"
+                    + " 抽出待ち開始=\(checkBatchExtractionAtStart)"
+                    + " 抽出待ち最大="
+                    + "\(NovelExtractionQueueStore.pendingCounts.maximum)"
+                    + " 抽出待ち終了="
+                    + "\(NovelExtractionQueueStore.pendingCounts.current)")
+            let counters = NovelPerformanceCounters.snapshot()
+            let catalog = PageArchiveStore.catalogReadCounts
+            PageDiagnostic.record(
+                "一括内訳 目録読み=\(catalog.databaseReads)"
+                    + " 目録キャッシュ命中=\(catalog.cacheHits)"
+                    + " 目録キャッシュ外れ=\(catalog.cacheMisses)"
+                    + " ログイン判定=\(LoginPageDetector.assessmentCount)"
+                    + " 前後判定=\(counters.previousNextJudgements)"
+                    + " 判定キャッシュ命中=\(counters.judgementCacheHits)"
+                    + " HTML取り出し=\(counters.htmlExtractions)"
+                    + " 指紋計算=\(counters.fingerprintCalculations)"
+                    + " 話数再計算=\(counters.episodeNumbersRecalculations)"
+                    + " 辿ったページ=\(counters.tracedPages)"
+                    + " ドメイン枠確認=\(counters.domainGatePolls)"
+                    + " ドメイン枠書き戻し=\(counters.domainGateWrites)")
+            let reloads = counters
+                .registrationReloadsForeground
+                + counters
+                    .registrationReloadsNotification
+                + counters
+                    .registrationReloadsDeletionFinalize
+                + counters.registrationReloadsOther
+            PageDiagnostic.record(
+                "一括書き込み 再読み込み=\(reloads)"
+                    + "（前面復帰="
+                    + "\(counters.registrationReloadsForeground)"
+                    + " 通知="
+                    + "\(counters.registrationReloadsNotification)"
+                    + " 削除確定="
+                    + "\(counters.registrationReloadsDeletionFinalize)"
+                    + " その他="
+                    + "\(counters.registrationReloadsOther)"
+                    + " 反映="
+                    + "\(counters.registrationReloadsApplied)）"
+                    + " DBトランザクション="
+                    + "\(counters.databaseTransactions)"
+                    + " 登録一覧保存="
+                    + "\(counters.databaseLinkDataSaves)"
+                    + " 時刻書き換え="
+                    + "\(counters.databaseCheckMetadataWrites)"
+                    + "（変更行="
+                    + "\(counters.databaseCheckMetadataChangedRows)）"
+                    + " 話数関係保存="
+                    + "\(counters.databaseNovelSiteSaves)"
+                    + "（対象サイト="
+                    + "\(counters.databaseNovelSiteSaveTargets)"
+                    + " 全体="
+                    + "\(counters.databaseNovelWholeSaves)）"
+                    + " 話数表示保存="
+                    + "\(counters.databaseEpisodeNumberSaves)"
+                    + " 目録書き込み="
+                    + "\(counters.databaseCatalogWrites)"
+                    + "（成功="
+                    + "\(counters.databaseCatalogWriteSuccesses)）"
+                    + " 目次記録書き込み="
+                    + "\(counters.databaseContentsRecordWrites)"
+                    + "（記録="
+                    + "\(counters.databaseContentsRecords)）")
+            let accessCounts = Array(
+                counters.accessesBySite.values)
+            let accessTotal = accessCounts
+                .reduce(0, +)
+            PageDiagnostic.record(
+                "一括アクセス ドメイン待ち回数="
+                    + "\(counters.domainGateAcquires)"
+                    + " 待ち合計秒="
+                    + String(
+                        format: "%.1f",
+                        counters.domainGateWaitSeconds)
+                    + " 待ち最大秒="
+                    + String(
+                        format: "%.1f",
+                        counters
+                            .domainGateMaxWaitSeconds)
+                    + " 枠取れず="
+                    + "\(counters.domainGateAcquireFailures)"
+                    + " アクセス合計=\(accessTotal)"
+                    + "（確認=\(counters.updateAccesses)"
+                    + " 先取り="
+                    + "\(counters.prefetchAccesses)"
+                    + " 目次=\(counters.contentsAccesses)"
+                    + " 手動=\(counters.manualAccesses)"
+                    + " 保存待ち="
+                    + "\(counters.pendingAccesses)"
+                    + " 再取得="
+                    + "\(counters.refetchAccesses)"
+                    + " 名前取得="
+                    + "\(counters.titleAccesses)）"
+                    + " アクセスサイト数="
+                    + "\(accessCounts.count)"
+                    + " 1回サイト="
+                    + "\(accessCounts.filter { $0 == 1 }.count)"
+                    + " 2回サイト="
+                    + "\(accessCounts.filter { $0 == 2 }.count)"
+                    + " 3回以上サイト="
+                    + "\(accessCounts.filter { $0 >= 3 }.count)"
+                    + " 最大アクセス="
+                    + "\(accessCounts.max() ?? 0)")
             let failureMessages = Array(Set(
                 checkAllIDs.compactMap {
                     updateFailureMessages[$0]
@@ -15094,6 +15408,9 @@ struct ContentView: View {
         checkBatchFreshIDs = []
         checkBatchCacheIDs = []
         checkBatchQueuedIDs = []
+        // Let the held catalogue rows go with the
+        // batch; the next entrance reads them again.
+        PageArchiveStore.invalidateSavedPageCatalogCache()
         Task { await updateWebsiteDataSize() }
         // The list's filtering and sorting rebuild
         // once here, at the update's end — never
@@ -19149,6 +19466,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.131", ["サイトの全更新を軽くし、更新中の診断記録を詳しくしました。", "「サイトを全更新する（裏）」は何も行わないようになりました。共有したサイトはアプリを開いたときに取り込まれます。", "続き位置の話数が分かっていてURLが分からない小説を、わかっているページから辿って表示できるようにしました。", "天気で傘タスクを作るとき、雨を見る時間帯と降水確率の条件を選べるようにし、タスク名に一番高い降水確率を入れるようにしました。"]),
         ("7.130", ["タスクの編集画面で、開始・完了をその場で記録できるようにしました。", "ヘルスケアの歩数は、オンにする前の分も含めて60日前まで判定するようにしました。"]),
         ("7.129", ["小説画面のメニューがちらちらする問題を直しました。", "サイトの全更新を見直し、更新中でも画面操作が返りやすくしました。"]),
         ("7.128", ["リマインダー通知をタップしたとき、開くサイトがなければ一覧を開くようにしました。", "キャラクター画像のメモリの持ち方を見直し、使っているものだけ持つようにしました。", "小説ドメイン設定のログイン・確認は、登録サイトを先頭3件だけ表示するようにしました。", "テキスト抽出に失敗したときの通知を、本文が表示された後に出すようにしました。", "一括タグ付けで、サイトを全部選んだり全部外したりできるようにしました。", "診断画面に使用メモリを表示するようにしました。"]),
@@ -20756,6 +21074,129 @@ struct TagNamesText: View {
     }
 }
 
+/// One displayed site's live novel values,
+/// followed by this wrapper alone instead of by
+/// the whole list screen: the held episode
+/// numbers (the unread dot and the page-count
+/// text), the prefetch progress text under the
+/// spinner, and whether the site is a novel
+/// site under the current settings (the
+/// schedule list's book / globe mark). Only
+/// this site's own changes re-evaluate it: its
+/// held numbers through
+/// `episodeNumbersChangedSubject` naming this
+/// registration (or nil, every site), its
+/// prefetch progress through
+/// `progressChangedSubject` naming this site,
+/// and the settings through the settings-only
+/// observation slice. Another site's fetched
+/// page or prefetch step during a full update
+/// therefore redraws neither this row nor the
+/// list screen itself: no snapshot fingerprint
+/// check, tag bar, background, overlays,
+/// presentations, or the entries that are not
+/// on screen. Rows that are not displayed are
+/// not built (list, lazy grid and lazy shelf),
+/// so they hold no observation either; a row
+/// built later reads the values as they stand.
+///
+/// Everything else a row shows still arrives from
+/// the list screen through the content closure —
+/// the registration itself (its dates included),
+/// the spinner state, the timing label, tag colours
+/// and the actions — and those sources are observed
+/// by the list screen, so a change to any of them
+/// rebuilds the closure and this wrapper with it.
+/// The three values handed over are the only ones
+/// whose source the list screen no longer observes.
+///
+/// The held numbers are one dictionary lookup in
+/// memory: drawing or scrolling never counts
+/// episodes and never reads saved-page files or the
+/// database. They are written when a page is saved
+/// or deleted, when the reader moves, and when the
+/// base page or novel domains change; the settings
+/// observation is what makes a domain or
+/// 小説モード change reach a row that is already on
+/// screen. The prefetch text is the coordinator's
+/// own progress for this site, in the same
+/// done/total shape as before, and disappears with
+/// its entry when the prefetch ends.
+private struct LiveNovelSiteRow<Content: View>: View {
+    /// Settings alone: a domain or 小説モード
+    /// change re-evaluates the novel judgement
+    /// below, while another site's episode
+    /// numbers (the store's other published
+    /// value) no longer redraw this row.
+    @ObservedObject private var settingsObservation =
+        NovelStore.shared.settingsObservation
+    /// Bumped only when this site's own held
+    /// numbers or prefetch progress change
+    /// (the subjects below name the site), so
+    /// the body re-reads this site's dictionary
+    /// entries and no other site's step
+    /// re-evaluates it. The values themselves
+    /// are read from the store / coordinator
+    /// as they stand, never carried in the
+    /// notice, so a coalesced or missed notice
+    /// cannot leave a stale number behind once
+    /// the row is rebuilt for any other reason.
+    @State private var ownLiveVersion = 0
+    let item: LinkItem
+    let content: (
+        NovelEpisodeNumbersRecord?, String?, Bool
+    ) -> Content
+
+    var body: some View {
+        // The three triggers this body follows:
+        // the settings slice, and this site's
+        // own numbers / progress version. The
+        // judgements and lookups stay the
+        // store's and coordinator's own, read
+        // plainly without observing either
+        // whole object.
+        _ = settingsObservation.settings
+        _ = ownLiveVersion
+        let novelStore = NovelStore.shared
+        let isNovel = novelStore.isNovel(item)
+        let heldNumbers = isNovel
+            ? novelStore.heldEpisodeNumbers(for: item)
+            : nil
+        let progress = NovelPrefetchCoordinator
+            .shared.progress[item.id]
+        return content(
+            heldNumbers,
+            progress.map { "\($0.done)/\($0.total)" },
+            isNovel)
+            .onReceive(
+                NovelStore.shared
+                    .episodeNumbersChangedSubject
+            ) { changedIDs in
+                // Nil names every site (a reload,
+                // an import clear); a named set
+                // re-evaluates only its own rows.
+                // The held numbers are per
+                // registration, so this row needs
+                // no same-URL sibling's notice:
+                // a group refresh stores (and
+                // names) each registration.
+                if changedIDs == nil
+                    || changedIDs?.contains(item.id)
+                        == true {
+                    ownLiveVersion += 1
+                }
+            }
+            .onReceive(
+                NovelPrefetchCoordinator.shared
+                    .progressChangedSubject
+            ) { changedID in
+                if changedID == item.id {
+                    ownLiveVersion += 1
+                }
+            }
+    }
+}
+
 /// Blue dot on the update mark, shared by the row
 /// and card layouts: unread episodes ahead, or
 /// episodes up to the known total not saved yet.
@@ -21919,6 +22360,18 @@ struct LinkEditView: View {
     var judgesContentsWithoutSaving: Bool = false
 
     @StateObject private var draft: LinkEditDraft
+    /// Bumped when the novel settings alone change,
+    /// so the 小説モード section and the contents-URL
+    /// fields follow a domain being added or removed
+    /// while this screen is open. The settings are
+    /// followed through their publisher rather than
+    /// by observing the whole novel store: episode
+    /// numbers changing behind this screen during an
+    /// update must not redraw the form being edited.
+    /// The body reads the settings themselves through
+    /// `NovelStore.shared` as before; this only
+    /// supplies the redraw.
+    @State private var novelSettingsRevision = 0
     /// Shown when the registered URL is about to change
     /// while saved pages exist: the pages live under the
     /// old URL, so changing without deleting them would
@@ -21946,9 +22399,18 @@ struct LinkEditView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        // Read so a settings-only change below is
+        // what redraws the form sections that judge
+        // the entered URLs against the novel domains.
+        _ = novelSettingsRevision
+        return NavigationStack {
             Form {
                 editorFormSections
+            }
+            .onReceive(
+                NovelStore.shared.$settings.dropFirst()
+            ) { _ in
+                novelSettingsRevision += 1
             }
             .navigationTitle(original == nil ? "サイトを追加" : "サイトを編集")
             .navigationBarTitleDisplayMode(.inline)
@@ -22779,7 +23241,9 @@ struct LinkEditView: View {
                         settings: NovelStore.shared
                             .domainSettings(
                                 forHost: host),
-                        priority: .update)
+                        priority: .update,
+                        siteID: draft.siteID,
+                        accessKind: .title)
                 guard gateToken != nil else {
                     draft.errorMessage = "名前を取得できませんでした。手で入力してください。"
                     return
@@ -24242,7 +24706,26 @@ enum PageDiagnostic {
         var lines = (UserDefaults.standard.string(forKey: key) ?? "")
             .split(separator: "\n").map(String.init)
         lines.append("\(formatter.string(from: Date())) \(line)")
-        if lines.count > 20 { lines.removeFirst(lines.count - 20) }
+        if lines.count > 20 {
+            // The bulk start/end lines carry the
+            // counts a slow update is judged by; a
+            // large run writes enough per-site
+            // lines to push them out of a plain
+            // last-20 window, so the newest of each
+            // is kept and the rest fill the window.
+            // The newest of each bulk line: start,
+            // end, and the breakdown / writes /
+            // access lines that follow the end.
+            let keep = [
+                "一括開始", "一括終了", "一括内訳",
+                "一括書き込み", "一括アクセス"
+            ].compactMap { marker in
+                lines.last { $0.contains(marker) }
+            }
+            let rest = lines.filter { !keep.contains($0) }
+            lines = keep + Array(
+                rest.suffix(max(0, 20 - keep.count)))
+        }
         UserDefaults.standard.set(lines.joined(separator: "\n"), forKey: key)
     }
 }
@@ -24432,7 +24915,24 @@ final class BrowserSession: ObservableObject {
             }
         }
         if let existing = pages[item.id], existing.url == item.url {
-            if existing.loadFailed || existing.needsAccessPrompt {
+            if existing.loadFailed || existing.needsAccessPrompt
+                || (existing.showingFailureContent
+                    && !NovelStore.shared
+                        .readingURLUndetermined(
+                            for: item)) {
+                // A retained fixed-failure display
+                // whose reading URL has since been
+                // decided is dropped too, so this
+                // opening shows the decided page
+                // instead of the failure it replaced
+                // nothing with. While the screen is
+                // shown, the reading controller's
+                // one judgement returns it to the
+                // ordinary display instead; this
+                // drop is the receiving shape for a
+                // decision made while it was not
+                // shown, or one the judgement could
+                // not act on.
                 pages[item.id] = nil
                 PageDiagnostic.record("失敗した保持ページを破棄 host=" + (item.url?.host ?? "-") + " Wi-Fi判定=" + String(isWiFi) + " 実効タイミング=" + timing.label)
             } else {
@@ -24468,11 +24968,19 @@ final class BrowserSession: ObservableObject {
     /// entrance (opening, a retained screen shown
     /// again, coming back to the app, an episode
     /// move). Whether it fetches is judged inside
-    /// the check. It runs behind the shown page:
-    /// no spinner, and what is being read is
-    /// never replaced — only the saved copy and
-    /// the previous / next links move, so a newly
-    /// posted next episode becomes tappable. When
+    /// the check; deciding an undetermined
+    /// reading URL by walking known pages without
+    /// fetching runs either way. It runs behind
+    /// the shown page: no spinner, and what is
+    /// being read is never replaced — only the
+    /// saved copy and the previous / next links
+    /// move, so a newly posted next episode
+    /// becomes tappable. The fixed failure
+    /// content is the one exception: it is not a
+    /// body being read, and when the walk decides
+    /// a different page the reading controller
+    /// returns that screen to the ordinary
+    /// display processing. When
     /// the shown page itself is still being
     /// fetched under the display gate, that fetch
     /// is the acquisition and no second check
@@ -24967,6 +25475,17 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// never saved and the reading position does
     /// not move to it.
     private(set) var showingFailureContent = false
+    /// The placeholder page the fixed failure
+    /// content stands for, readable only while
+    /// that content is showing: the general
+    /// archive-page hold behind it serves every
+    /// display and stays private, so the one
+    /// judgement that compares the placeholder
+    /// with a decided reading page reads it
+    /// through here and nowhere else.
+    var failureContentPageURL: URL? {
+        showingFailureContent ? archivePageURL : nil
+    }
     /// A saved page is shown while its text
     /// extraction is being tried under the gate;
     /// the gate lifts only when that finishes and
@@ -25180,6 +25699,29 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             // Checking page: loadFromNetwork() performs the single load.
             isLoading = false
         } else if let loadURL = initialURL ?? url {
+            if novelGateHost != nil,
+               NovelStore.shared
+                   .readingURLUndetermined(for: item) {
+                // The reading episode is known but
+                // its page is not decided: there is
+                // no content to show, and the base
+                // page must not stand in for it.
+                // The fixed failure content shows;
+                // the display update check behind it
+                // walks from a known page without
+                // fetching whatever the fetch
+                // condition, and when that decides
+                // the page this screen returns to
+                // the ordinary display processing —
+                // the failure content is not a body
+                // being read, so showing the
+                // decided page replaces nothing.
+                PageDiagnostic.record(
+                    "続き位置URL未確定のため固定表示 host="
+                        + (loadURL.host ?? "-"))
+                _ = showFailureContent(
+                    pageURL: loadURL)
+            } else {
             // Opening follows the same saved-page rule
             // as the update check: while the site
             // setting ページが保存してある場合は再取得しない
@@ -25330,6 +25872,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 beginDisplayCover()
                 loadManualGated(request)
             }
+            }
         } else {
             isLoading = false
         }
@@ -25376,7 +25919,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         Task { @MainActor [weak self] in
             let token = await NovelDomainGate.acquire(
                 host: targetHost, settings: settings,
-                priority: .manual)
+                priority: .manual, siteID: itemID,
+                accessKind: .manual)
             guard let self else {
                 if let token {
                     NovelDomainGate.release(
@@ -27980,7 +28524,21 @@ enum SiteUpdateRequestOutcome: Equatable {
 struct BrowserView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
-    @ObservedObject private var novelStore = NovelStore.shared
+    /// Settings alone, observed: this screen's
+    /// body reads only the novel judgement, the
+    /// bar position and the font scale from the
+    /// novel store, all decided by the settings.
+    /// Observing the whole store also redrew
+    /// this screen (toolbar and menu included)
+    /// for every other site's episode numbers
+    /// changing behind the page being read
+    /// during a full update; those numbers are
+    /// the novel bar's, followed there for this
+    /// work alone. Judgements below still read
+    /// the store plainly, as they run.
+    @ObservedObject private var settingsObservation =
+        NovelStore.shared.settingsObservation
+    private let novelStore = NovelStore.shared
     // Held as plain state, not @StateObject: this view
     // must not redraw (and rebuild the toolbar menu)
     // whenever the novel controller publishes. Only
@@ -28355,7 +28913,7 @@ struct BrowserView: View {
         let isNovel = novelStore.isNovel(currentItem)
         NavigationStack {
             VStack(spacing: 0) {
-                if isNovel && novelStore.settings.barPosition == "top" {
+                if isNovel && settingsObservation.settings.barPosition == "top" {
                     NovelBarView(
                         controller: novelController)
                 }
@@ -28376,28 +28934,15 @@ struct BrowserView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .overlay(alignment: .bottom) {
-                    // One line at the bottom of the
-                    // screen, above the novel bar:
-                    // this screen's own notice
-                    // (登録済みです / 登録しました)
-                    // first, otherwise the novel
-                    // screen's update result, in the
-                    // same capsule as the list's.
-                    if let extractionFailureMessage =
-                        page.extractionFailureMessage {
-                        BottomOneLineMessage(
-                            text: extractionFailureMessage)
-                    } else if let bottomMessage {
-                        BottomOneLineMessage(
-                            text: bottomMessage)
-                    } else if isNovel,
-                              !isUnregisteredPreview,
-                              let updateResultText {
-                        BottomOneLineMessage(
-                            text: updateResultText)
-                    }
+                    BrowserBottomMessageView(
+                        page: page,
+                        bottomMessage: bottomMessage,
+                        updateResultText:
+                            isNovel
+                            && !isUnregisteredPreview
+                            ? updateResultText : nil)
                 }
-                if isNovel && novelStore.settings.barPosition != "top" {
+                if isNovel && settingsObservation.settings.barPosition != "top" {
                     NovelBarView(
                         controller: novelController)
                 }
@@ -28591,7 +29136,7 @@ struct BrowserView: View {
                         onUpdateItem: onUpdateItem,
                         globalPageZoom: globalPageZoom,
                         novelFontScale:
-                            novelStore.settings.fontScale,
+                            settingsObservation.settings.fontScale,
                         onZoomChanged: onZoomChanged,
                         latestItem: latestItem,
                         onEdit: { editingItem = $0 },
@@ -28752,6 +29297,41 @@ struct RegisteringPage: Identifiable {
     }
     var id: String {
         "\(kind)-\(url.absoluteString)"
+    }
+}
+
+/// The one line at the bottom of a browser
+/// screen, above the novel bar, in priority
+/// order: the extraction-failure notice, this
+/// screen's own notice (登録済みです /
+/// 登録しました), then the novel screen's
+/// update result, in the same capsule as the
+/// list's. This small view observes the page
+/// for the failure notice, so it appears and
+/// clears on the page's own publish instead
+/// of depending on `BrowserView` redrawing
+/// for some other reason (another site's
+/// episode numbers, before); `BrowserView`
+/// itself does not observe the page. The
+/// other two lines arrive as values, so their
+/// changes still come through `BrowserView`.
+private struct BrowserBottomMessageView: View {
+    @ObservedObject var page: WebPage
+    let bottomMessage: String?
+    let updateResultText: String?
+
+    var body: some View {
+        if let extractionFailureMessage =
+            page.extractionFailureMessage {
+            BottomOneLineMessage(
+                text: extractionFailureMessage)
+        } else if let bottomMessage {
+            BottomOneLineMessage(
+                text: bottomMessage)
+        } else if let updateResultText {
+            BottomOneLineMessage(
+                text: updateResultText)
+        }
     }
 }
 
@@ -29475,7 +30055,7 @@ private struct BrowserSiteMenuView: View, Equatable {
                                         page.showTransientMessage(
                                             "ログイン画面のためHTMLを再取得できませんでした")
                                     case .saveFailed,
-                                         .fetchFailed, nil:
+                                         .fetchFailed(_), nil:
                                         page.showTransientMessage(
                                             "HTMLを再取得できませんでした")
                                     }

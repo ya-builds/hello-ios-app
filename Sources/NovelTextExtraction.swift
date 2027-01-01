@@ -1665,6 +1665,19 @@ enum NovelBodyExtractionService {
     /// the fetched page before comparing it):
     /// carried in, the HTML is not judged again
     /// here.
+    /// `precomputedHTMLAndLogin` is the HTML
+    /// already taken out of this same
+    /// `archiveData` and the login judgement
+    /// already made over it for this same
+    /// `pageURL` (the fetch side of the unified
+    /// update makes both before queueing):
+    /// carried in, neither is made again here.
+    /// A nil `html` in it means taking the HTML
+    /// out already failed, and the preparation
+    /// fails as it does when that happens here;
+    /// an `html` with a nil `login` is judged
+    /// for login here, so the login guard is
+    /// never skipped by carrying the HTML in.
     /// `token` is the clear generation captured
     /// when the caller's operation began, carried
     /// from the fetch through the extraction queue
@@ -1677,6 +1690,10 @@ enum NovelBodyExtractionService {
         shouldRecordContentsPage: Bool = true,
         itemOverride: LinkItem? = nil,
         judgedLinks: (previous: URL?, next: URL?)? = nil,
+        precomputedHTMLAndLogin: (
+            html: String?,
+            login: LoginPageDetector.Assessment?
+        )? = nil,
         token: PageArchiveStore.SaveToken? = nil
     ) async -> Prepared {
         _ = registeredURL
@@ -1701,17 +1718,45 @@ enum NovelBodyExtractionService {
         // Reading the HTML out of the archive and
         // the login judgement over it are plain
         // computation on values: off the main
-        // actor.
-        let judged = await Task.detached(
-            priority: .userInitiated
-        ) { () -> (html: String?,
-                    login: LoginPageDetector.Assessment?) in
-            guard let html = PageArchiveStore
-                .mainResourceHTML(from: archiveData)
-            else { return (nil, nil) }
-            return (html, LoginPageDetector.assess(
-                url: pageURL, html: html))
-        }.value
+        // actor. A caller that already made both
+        // for this same archive carries them in
+        // above and neither is made again; a
+        // carried HTML without its login judgement
+        // is judged here, never passed over.
+        let judged: (html: String?,
+                     login: LoginPageDetector
+                         .Assessment?)
+        if let precomputedHTMLAndLogin,
+           precomputedHTMLAndLogin.html == nil
+               || precomputedHTMLAndLogin.login != nil {
+            judged = precomputedHTMLAndLogin
+        } else {
+            let carriedHTML =
+                precomputedHTMLAndLogin?.html
+            judged = await Task.detached(
+                priority: .userInitiated
+            ) { () -> (html: String?,
+                        login: LoginPageDetector
+                            .Assessment?) in
+                let html: String?
+                if let carriedHTML {
+                    html = carriedHTML
+                } else {
+                    NovelPerformanceCounters
+                        .recordHTMLExtraction()
+                    html = PageArchiveStore
+                        .mainResourceHTML(
+                            from: archiveData)
+                }
+                guard let html else {
+                    return (nil, nil)
+                }
+                NovelPerformanceCounters
+                    .recordLoginJudgement()
+                return (html, LoginPageDetector.assess(
+                    url: pageURL, html: html))
+            }.value
+        }
         guard let html = judged.html,
               let loginAssessment = judged.login
         else {
@@ -1891,7 +1936,9 @@ enum NovelBodyExtractionService {
         let html = await Task.detached(
             priority: .userInitiated
         ) {
-            PageArchiveStore.mainResourceHTML(
+            NovelPerformanceCounters
+                .recordHTMLExtraction()
+            return PageArchiveStore.mainResourceHTML(
                 from: saved.data)
         }.value
         guard let html else {

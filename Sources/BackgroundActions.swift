@@ -123,6 +123,25 @@ enum BackgroundSiteCheckOrder: String {
 /// saves each result as it lands, and stops starting new checks
 /// before the limit; calling it again continues with the sites
 /// that are still old enough to be targets.
+/// Thread-safe first-check timestamp for the
+/// batch preparation diagnostic.
+final class FirstCheckStartBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var first: Date?
+    func mark() {
+        lock.lock()
+        defer { lock.unlock() }
+        if first == nil { first = Date() }
+    }
+    func seconds(from start: Date) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let first else { return "-" }
+        return String(
+            format: "%.1f", first.timeIntervalSince(start))
+    }
+}
+
 enum BackgroundSiteChecker {
     /// When the last background check of a site failed, so a dead
     /// site does not stay at the front of the queue forever. Only
@@ -141,6 +160,21 @@ enum BackgroundSiteChecker {
                     order: BackgroundSiteCheckOrder) async {
         let diagnostic = BackgroundDiagnosticRun(
             entrance: "サイト全更新")
+        // いったん何も行わない。対象372件に対して全体24秒では
+        // 直しても進む量が桁違いに足りないため、サイト確認・
+        // 先取り・共有取り込み・抽出再開のどれもせずすぐ終わる。
+        // アクションとパラメータは残し、後続のホーム画面更新と
+        // バックアップへすぐ進めるようにする。
+        diagnostic.skip(
+            stage: "終了",
+            reason: "何も行わないようになっています")
+        return
+        let runStartedAt = Date()
+        // First site check start, for the end
+        // diagnostic's preparation breakdown: how
+        // long the run spent before any site's
+        // check (and its communication) began.
+        let firstCheckBox = FirstCheckStartBox()
         SiteCheckMarkStore.pruneStale()
         // Fetched-but-unfinished extraction resumes
         // here too; nothing else is scanned.
@@ -149,16 +183,19 @@ enum BackgroundSiteChecker {
         }
         // Shared sites join the list here too, not only when the
         // app opens.
+        diagnostic.stageStart("準備-共有取り込み")
         let importedShared = await MainActor.run {
             ShareSiteImporter.importInboxInBackground(
                 linkStore: LinkStore(), diagnostic: diagnostic)
         }
+        diagnostic.stageEnd("準備-共有取り込み")
         if importedShared {
             NotificationCenter.default.post(
                 name: Notification.Name("pocketLink.notificationsChanged"),
                 object: nil)
         }
         let now = Date()
+        diagnostic.stageStart("準備-対象選定")
         let defaults = UserDefaults.standard
         let globalTiming = CheckTiming(
             rawValue: AppSettings.string(.checkTiming, defaults: defaults)
@@ -261,6 +298,7 @@ enum BackgroundSiteChecker {
         // is the secondary order between equal
         // dates and among the unrecorded.
         targets = LinkItem.orderedForBulkUpdate(targets)
+        diagnostic.stageEnd("準備-対象選定")
         diagnostic.stage(
             "対象選定",
             result: targets.isEmpty ? "対象0" : "成功",
@@ -289,6 +327,7 @@ enum BackgroundSiteChecker {
         }
         // Prefetch targets in target order, by the
         // same fetch-condition judgement as before.
+        diagnostic.stageStart("準備-先取り開始")
         let prefetchItems = targets.filter { item in
             switch effectiveTiming(item) {
             case .always: return true
@@ -310,6 +349,7 @@ enum BackgroundSiteChecker {
                     items: prefetchItems, mode: .batch,
                     context: .batch, deadline: deadline,
                     diagnostic: diagnostic)
+        diagnostic.stageEnd("準備-先取り開始")
         var startedCount = 0
         var checkedCount = 0
         var checkQueuedCount = 0
@@ -353,6 +393,7 @@ enum BackgroundSiteChecker {
                             for item in works {
                                 guard Date() < deadline
                                 else { break }
+                                firstCheckBox.mark()
                                 outcome.started += 1
                                 switch await checkOne(
                                     item, deadline: deadline)
@@ -444,7 +485,13 @@ enum BackgroundSiteChecker {
         }
         PageDiagnostic.record(
             "一括終了 種別=裏全更新 機会=裏処理 対象=\(targets.count)"
-                + " 先取り対象=\(prefetchItems.count)")
+                + " 先取り対象=\(prefetchItems.count)"
+                + " 所要秒=\(Int(Date().timeIntervalSince(now)))"
+                + " 準備秒="
+                + "\(firstCheckBox.seconds(from: runStartedAt))"
+                + " 開始=\(startedCount) 成功=\(checkedCount)"
+                + " 失敗=\(checkFailedCount)"
+                + " 未開始=\(targets.count - startedCount)")
         if checkQueuedCount > 0 {
             diagnostic.stage(
                 "抽出判定", result: "判定待ち",
@@ -1752,8 +1799,6 @@ enum BackgroundHomeUpdater {
         diagnostic.stage("判定")
         let linkStore = LinkStore()
         let taskStore = TaskStore(generateOnInit: false)
-        ShareSiteImporter.importInboxInBackground(
-            linkStore: linkStore, diagnostic: diagnostic)
         // Reflect widget / Watch taps first, then generate today's
         // occurrences, so everything below shows the latest state.
         PendingActionApplier.applyInBackground(
@@ -4634,8 +4679,6 @@ enum BackgroundDayRollover {
         //    there is not treated as expired below. With Face ID
         //    lock on this stays queued until unlock, as in the
         //    foreground.
-        ShareSiteImporter.importInboxInBackground(
-            linkStore: linkStore, diagnostic: diagnostic)
         PendingActionApplier.applyInBackground(
             linkStore: linkStore, taskStore: taskStore,
             diagnostic: diagnostic)

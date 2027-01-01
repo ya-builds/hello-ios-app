@@ -23,6 +23,13 @@ import Foundation
 // settings, exactly as for a hand registration; a
 // reading position is recorded either way, so adding
 // the domain later finds the position already there.
+// `readingEpisode` alone (no `readingURL`) is also
+// accepted: the episode is known but its page URL
+// is not, so the position is recorded as
+// URL-undetermined and the update check walks from
+// a known page to decide it. The same holds when
+// `readingURL` is the base page URL while the
+// episode differs from the base page's episode.
 // Unknown fields are ignored. The app only carries
 // the import processing; the data itself always
 // comes from a file the user picks.
@@ -42,7 +49,9 @@ struct SiteImportEntry: Decodable {
     var contentsURLs: [String]?
     /// The page being read and its episode number.
     /// Both together record a reading position (and
-    /// its anchor); either alone is a problem entry.
+    /// its anchor). The episode alone records the
+    /// position with its URL undetermined; the URL
+    /// alone is a problem entry.
     var readingURL: String?
     var readingEpisode: Int?
     var totalEpisodes: Int?
@@ -57,8 +66,15 @@ struct SiteImportItem: Identifiable {
     /// imported shape; the existing registration is
     /// never replaced.
     var linkItem: LinkItem
+    /// The page being read, or the base page URL
+    /// as a placeholder when `readingURLUndetermined`
+    /// is true.
     var readingURL: URL?
     var readingEpisode: Int?
+    /// The episode is known but its page URL is
+    /// not (episode-only import, or the base page
+    /// URL written for a later episode).
+    var readingURLUndetermined: Bool = false
     var totalEpisodes: Int?
     /// Host of the registered URL, for the preview's
     /// novel-domain judgement and grouping.
@@ -167,15 +183,46 @@ enum SiteImportParser {
             }
         }
         var readingURL: URL?
+        var readingURLUndetermined = false
+        var notes: [String] = []
         if entry.readingURL != nil
             || entry.readingEpisode != nil {
-            guard let parsed = webURL(entry.readingURL),
-                  let episode = entry.readingEpisode,
+            guard let episode = entry.readingEpisode,
                   episode >= 1 else {
                 return .failure(
-                    "続き位置は readingURL と readingEpisode（1以上）を両方書いてください。")
+                    "続き位置は readingEpisode（1以上）を書いてください。readingURL は書かなくてもかまいません。")
             }
-            readingURL = parsed
+            if entry.readingURL == nil {
+                // Episode alone: the position is
+                // recorded with its URL undetermined,
+                // the base page URL standing by as
+                // the known page to walk from.
+                readingURL = url
+                readingURLUndetermined = true
+            } else if let parsed =
+                webURL(entry.readingURL) {
+                readingURL = parsed
+                // The base page URL written for a
+                // different episode names no page:
+                // one URL cannot be two episodes.
+                // An imported registration's base
+                // page is episode 1 (the import
+                // format carries no base episode).
+                if episode != 1,
+                   SharedURLNormalization.key(
+                       for: parsed)
+                       == SharedURLNormalization.key(
+                           for: url) {
+                    readingURLUndetermined = true
+                }
+            } else {
+                return .failure(
+                    "続き位置の readingURL がURLの形になっていません。")
+            }
+            if readingURLUndetermined {
+                notes.append(
+                    "続き位置のURLは未確定です。わかっているページから辿って取得します。")
+            }
         }
         var total = entry.totalEpisodes
         if let value = total, value < 1 {
@@ -216,8 +263,11 @@ enum SiteImportParser {
             linkItem: linkItem,
             readingURL: readingURL,
             readingEpisode: readingEpisode,
+            readingURLUndetermined:
+                readingURLUndetermined,
             totalEpisodes: total,
-            host: url.host ?? ""))
+            host: url.host ?? "",
+            notes: notes))
     }
 }
 

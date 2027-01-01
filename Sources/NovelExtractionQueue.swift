@@ -275,28 +275,60 @@ enum NovelExtractionQueueStore {
     /// domain gate is, so a claim taken by a
     /// night run is visible in the foreground
     /// and the queue stays serial across
-    /// processes.
+    /// processes. `queueRevision` counts queue
+    /// changes (a job or failure record added,
+    /// replaced or removed; claiming and
+    /// renewing do not count), so a process
+    /// holding the waiting list in memory can
+    /// tell from this one small record whether
+    /// another process changed the queue and
+    /// the list must be read again. It is
+    /// optional so records written before it
+    /// existed still decode (as revision 0),
+    /// and older code reading a record that
+    /// carries it simply ignores the field.
     private struct Meta: Codable {
         var nextSequence: Int64 = 1
         var claimOwner: String?
         var claimJobID: UUID?
         var claimExpiresAt: Date?
+        var queueRevision: Int64?
+    }
+
+    /// Extraction jobs still in the store —
+    /// waiting plus the one running, the same
+    /// count `jobs().count` gave, except that
+    /// a job whose file replacement was
+    /// interrupted and so has two files counts
+    /// once. `maximum` is the largest current
+    /// count seen since this process first
+    /// read the queue or since
+    /// `resetMaximumPendingJobCount()`,
+    /// whichever is later, so a measurement
+    /// can reset at its start and read the
+    /// peak and the closing count at its end.
+    struct PendingCounts: Equatable {
+        var current: Int
+        var maximum: Int
     }
 
     /// One file per job and per failure record
     /// under the app group container (the same
-    /// sharing the legacy defaults used), so
-    /// queueing, claiming, finishing or looking
-    /// up one job touches that job's file and
-    /// the file names in the directory — never
-    /// a decode or encode of every waiting job.
-    /// However long the queue grows, one job's
-    /// handling stays one job's size. The file
-    /// name carries the sort and lookup fields
-    /// (priority, sequence, kind, site, page
-    /// hash, job ID), so finding the next job
-    /// or one site's job reads names, and only
-    /// the matching job's contents.
+    /// sharing the legacy defaults used). The
+    /// waiting list itself is held in memory
+    /// (see `Index`): queueing, claiming,
+    /// finishing or looking up one job touches
+    /// that job's file, the meta record and
+    /// the in-memory list — never an
+    /// enumeration, parse or sort of every
+    /// file name, and never a decode or encode
+    /// of every waiting job. However long the
+    /// queue grows, one job's handling stays
+    /// one job's size. The file name carries
+    /// the sort and lookup fields (priority,
+    /// sequence, kind, site, page hash, job
+    /// ID), which is what the in-memory list
+    /// is built from when it is (re)read.
     private static var directory: URL? {
         let base = PhoneWidgetAppGroup.containerURL
             ?? FileManager.default.urls(
@@ -347,6 +379,42 @@ enum NovelExtractionQueueStore {
         var siteID: String
         var urlHash: String
         var jobID: String
+
+        var pageKey: String {
+            kind + "|" + siteID + "|" + urlHash
+        }
+
+        /// Claim order: priority, then sequence,
+        /// then job ID between equal sequences
+        /// (two processes can allocate the same
+        /// sequence in a race; the order between
+        /// those two is then fixed, and no job
+        /// is lost). The file name breaks the
+        /// last tie — the two files of one job
+        /// whose replacement was interrupted —
+        /// so every entry has one place in the
+        /// list; between distinct jobs it never
+        /// decides anything.
+        static func isOrderedBefore(
+            _ lhs: JobFile, _ rhs: JobFile
+        ) -> Bool {
+            if lhs.priority != rhs.priority {
+                return lhs.priority < rhs.priority
+            }
+            if lhs.sequence != rhs.sequence {
+                return lhs.sequence < rhs.sequence
+            }
+            if lhs.jobID != rhs.jobID {
+                return lhs.jobID < rhs.jobID
+            }
+            return lhs.name < rhs.name
+        }
+    }
+
+    private static func pageKey(
+        kind: String, siteID: String, urlHash: String
+    ) -> String {
+        kind + "|" + siteID + "|" + urlHash
     }
 
     private static func parseJobFileName(
@@ -369,6 +437,20 @@ enum NovelExtractionQueueStore {
             jobID: String(parts[6]))
     }
 
+    /// The site a failure file belongs to, from
+    /// its name, or nil when the name is not a
+    /// failure file this store wrote.
+    private static func failureSiteID(
+        inName name: String
+    ) -> String? {
+        guard name.hasPrefix("failure_"),
+              name.hasSuffix(".json") else { return nil }
+        let parts = name.dropLast(5)
+            .split(separator: "_", omittingEmptySubsequences: false)
+        guard parts.count >= 3 else { return nil }
+        return String(parts[1])
+    }
+
     private static func ensureDirectoryLocked() -> URL? {
         guard let directory else { return nil }
         try? FileManager.default.createDirectory(
@@ -385,24 +467,278 @@ enum NovelExtractionQueueStore {
             ?? []
     }
 
-    /// Job files in claim order: priority, then
-    /// sequence, then job ID between equal
-    /// sequences (two processes can allocate
-    /// the same sequence in a race; the order
-    /// between those two is then fixed, and no
-    /// job is lost).
-    private static func jobFilesLocked() -> [JobFile] {
-        listNamesLocked()
-            .compactMap(parseJobFileName)
-            .sorted {
-                if $0.priority != $1.priority {
-                    return $0.priority < $1.priority
-                }
-                if $0.sequence != $1.sequence {
-                    return $0.sequence < $1.sequence
-                }
-                return $0.jobID < $1.jobID
+    /// The waiting list in memory: every job
+    /// file's parsed name in claim order, with
+    /// lookups by job, by page and by site,
+    /// and the failure files' names by site.
+    /// Job contents are never held here; one
+    /// job's handling reads that job's file.
+    /// Built once when this process first
+    /// touches the queue and rebuilt only when
+    /// the meta record's queue revision says
+    /// another process changed the queue, when
+    /// a whole-queue read (backup) asks for
+    /// the files as they stand, or when a
+    /// claim finds nothing to claim (the
+    /// safety re-read in `claimNext`). This
+    /// process's own additions, replacements
+    /// and removals update it entry by entry.
+    /// Every access is under `lock`.
+    private struct Index {
+        var entriesByName: [String: JobFile] = [:]
+        var sortedNames: [String] = []
+        var namesByJobID: [String: [String]] = [:]
+        /// Names for one page and kind, in claim
+        /// order, so coalescing and page lookup
+        /// take the same first job the sorted
+        /// file list gave.
+        var namesByPage: [String: [String]] = [:]
+        var namesBySite: [String: [String]] = [:]
+        var failureNames: Set<String> = []
+        var failureNamesBySite: [String: Set<String>] = [:]
+        /// The meta queue revision this list
+        /// reflects.
+        var revision: Int64 = 0
+
+        var currentCount: Int { namesByJobID.count }
+
+        init(
+            entries: [JobFile],
+            failureNames: [String],
+            revision: Int64
+        ) {
+            self.revision = revision
+            // `entries` arrive in claim order, so
+            // each page's list is built in claim
+            // order by appending.
+            for entry in entries {
+                entriesByName[entry.name] = entry
+                sortedNames.append(entry.name)
+                namesByJobID[entry.jobID, default: []]
+                    .append(entry.name)
+                namesByPage[entry.pageKey, default: []]
+                    .append(entry.name)
+                namesBySite[entry.siteID, default: []]
+                    .append(entry.name)
             }
+            for name in failureNames {
+                insertFailure(name: name)
+            }
+        }
+
+        /// Where `entry` belongs in claim order.
+        private func insertionIndex(
+            of entry: JobFile
+        ) -> Int {
+            var low = 0
+            var high = sortedNames.count
+            while low < high {
+                let middle = (low + high) / 2
+                let other = entriesByName[
+                    sortedNames[middle]]!
+                if JobFile.isOrderedBefore(other, entry) {
+                    low = middle + 1
+                } else {
+                    high = middle
+                }
+            }
+            return low
+        }
+
+        mutating func insert(_ entry: JobFile) {
+            if entriesByName[entry.name] != nil {
+                remove(name: entry.name)
+            }
+            entriesByName[entry.name] = entry
+            sortedNames.insert(
+                entry.name, at: insertionIndex(of: entry))
+            namesByJobID[entry.jobID, default: []]
+                .append(entry.name)
+            var pageNames =
+                namesByPage[entry.pageKey] ?? []
+            let pageIndex = pageNames.firstIndex {
+                guard let other = entriesByName[$0]
+                else { return false }
+                return JobFile.isOrderedBefore(
+                    entry, other)
+            } ?? pageNames.count
+            pageNames.insert(entry.name, at: pageIndex)
+            namesByPage[entry.pageKey] = pageNames
+            namesBySite[entry.siteID, default: []]
+                .append(entry.name)
+        }
+
+        @discardableResult
+        mutating func remove(name: String) -> JobFile? {
+            guard let entry = entriesByName[name]
+            else { return nil }
+            // Position first: the search reads the
+            // entries the sorted names point at.
+            let position = insertionIndex(of: entry)
+            entriesByName[name] = nil
+            if position < sortedNames.count,
+               sortedNames[position] == name {
+                sortedNames.remove(at: position)
+            } else if let found = sortedNames
+                .firstIndex(of: name) {
+                sortedNames.remove(at: found)
+            }
+            func drop(
+                _ names: inout [String: [String]],
+                key: String
+            ) {
+                names[key]?.removeAll { $0 == name }
+                if names[key]?.isEmpty == true {
+                    names[key] = nil
+                }
+            }
+            drop(&namesByJobID, key: entry.jobID)
+            drop(&namesByPage, key: entry.pageKey)
+            drop(&namesBySite, key: entry.siteID)
+            return entry
+        }
+
+        mutating func insertFailure(name: String) {
+            failureNames.insert(name)
+            if let siteID = NovelExtractionQueueStore
+                .failureSiteID(inName: name) {
+                failureNamesBySite[siteID, default: []]
+                    .insert(name)
+            }
+        }
+
+        mutating func removeFailure(name: String) {
+            failureNames.remove(name)
+            if let siteID = NovelExtractionQueueStore
+                .failureSiteID(inName: name) {
+                failureNamesBySite[siteID]?.remove(name)
+                if failureNamesBySite[siteID]?
+                    .isEmpty == true {
+                    failureNamesBySite[siteID] = nil
+                }
+            }
+        }
+    }
+
+    private nonisolated(unsafe) static var index: Index?
+    private nonisolated(unsafe) static var
+        indexNeedsReload = false
+    private nonisolated(unsafe) static var
+        maximumPendingCount = 0
+    /// Update-check jobs removed since the
+    /// queue last drained this set, so the
+    /// pending-judgement cleanup that needs
+    /// the whole present set runs only when
+    /// such a job actually went, not after
+    /// every finished job.
+    private nonisolated(unsafe) static var
+        removedUpdateCheckJobIDs: Set<UUID> = []
+    /// The state in which a claim that found
+    /// nothing last re-read the directory, so
+    /// polling an empty or unreadable queue
+    /// does not re-read it every poll.
+    private nonisolated(unsafe) static var
+        lastEmptyReloadKey: String?
+
+    private static func notePendingCountLocked() {
+        maximumPendingCount = max(
+            maximumPendingCount,
+            index?.currentCount ?? 0)
+    }
+
+    /// Rebuilds the in-memory list from the
+    /// directory: the one place file names are
+    /// enumerated, parsed and sorted. Jobs
+    /// that were in the old list and are gone
+    /// now were finished or removed by
+    /// another process; update-check ones are
+    /// remembered for the pending-judgement
+    /// cleanup. A job file that cannot be
+    /// read stays in the list and on disk,
+    /// exactly as before.
+    private static func rebuildIndexLocked(
+        revision: Int64
+    ) {
+        let names = listNamesLocked()
+        let entries = names
+            .compactMap(parseJobFileName)
+            .sorted(by: JobFile.isOrderedBefore)
+        let failures = names.filter {
+            $0.hasPrefix("failure_")
+                && $0.hasSuffix(".json")
+        }
+        let rebuilt = Index(
+            entries: entries, failureNames: failures,
+            revision: revision)
+        if let old = index {
+            for (jobID, oldNames) in old.namesByJobID
+            where rebuilt.namesByJobID[jobID] == nil {
+                let wasUpdateCheck = oldNames.contains {
+                    old.entriesByName[$0]?.kind
+                        == NovelExtractionJob.Kind
+                            .updateCheck.rawValue
+                }
+                if wasUpdateCheck,
+                   let id = UUID(uuidString: jobID) {
+                    removedUpdateCheckJobIDs.insert(id)
+                }
+            }
+        }
+        index = rebuilt
+        indexNeedsReload = false
+        notePendingCountLocked()
+    }
+
+    /// The entrance every queue operation
+    /// takes under `lock`: migrate if needed,
+    /// read the meta record, and (re)build the
+    /// in-memory list when this process has
+    /// none yet, when migration just ran, or
+    /// when the meta queue revision moved —
+    /// another process added, replaced or
+    /// removed a job or failure record. In
+    /// the steady state this is one small
+    /// meta read and no directory listing.
+    private static func prepareLocked(
+        forceReload: Bool = false
+    ) -> Meta {
+        let meta = migrateIfNeededLocked()
+            ?? loadMetaLocked()
+        let revision = meta.queueRevision ?? 0
+        if forceReload || indexNeedsReload
+            || index == nil
+            || index!.revision != revision {
+            rebuildIndexLocked(revision: revision)
+        }
+        return meta
+    }
+
+    /// Marks a queue change this process made
+    /// in the meta record the caller is about
+    /// to save, and in the in-memory list, so
+    /// other processes re-read on their next
+    /// operation and this one does not. If
+    /// the save fails, the next operation here
+    /// sees the older revision on disk and
+    /// re-reads, so the list heals itself.
+    private static func bumpRevisionLocked(
+        _ meta: inout Meta
+    ) {
+        meta.queueRevision =
+            (meta.queueRevision ?? 0) + 1
+        index?.revision = meta.queueRevision!
+    }
+
+    /// Identifies the state a nothing-to-claim
+    /// re-read already covered.
+    private static func emptyReloadKey(
+        meta: Meta
+    ) -> String {
+        "\(meta.queueRevision ?? 0)"
+            + "|\(meta.nextSequence)"
+            + "|\(meta.claimOwner ?? "")"
+            + "|\(meta.claimJobID?.uuidString ?? "")"
+            + "|\(index?.sortedNames.count ?? 0)"
     }
 
     private static func readFileLocked<T: Decodable>(
@@ -432,6 +768,16 @@ enum NovelExtractionQueueStore {
         }
     }
 
+    private static func fileExistsLocked(
+        _ name: String
+    ) -> Bool {
+        guard let directory = ensureDirectoryLocked()
+        else { return false }
+        return FileManager.default.fileExists(
+            atPath: directory
+                .appendingPathComponent(name).path)
+    }
+
     private static func deleteFileLocked(_ name: String) {
         guard let directory = ensureDirectoryLocked()
         else { return }
@@ -453,17 +799,39 @@ enum NovelExtractionQueueStore {
     /// job whose priority rose). The new file
     /// lands before the old one goes, so an
     /// interruption leaves the job queued,
-    /// never lost.
+    /// never lost. The caller updates the
+    /// in-memory list only when this returns
+    /// true, so a failed write leaves the list
+    /// matching the files that stand.
+    @discardableResult
     private static func writeJobLocked(
         _ job: NovelExtractionJob,
         replacingName oldName: String? = nil
-    ) {
+    ) -> Bool {
         let name = jobFileName(job)
         guard writeFileLocked(job, name: name)
-        else { return }
+        else { return false }
         if let oldName, oldName != name {
             deleteFileLocked(oldName)
         }
+        return true
+    }
+
+    /// Puts a job whose file was just written
+    /// into the in-memory list, replacing the
+    /// entry of the file it superseded.
+    private static func indexWrittenJobLocked(
+        _ job: NovelExtractionJob,
+        replacingName oldName: String? = nil
+    ) {
+        if let oldName {
+            index?.remove(name: oldName)
+        }
+        if let entry = parseJobFileName(
+            jobFileName(job)) {
+            index?.insert(entry)
+        }
+        notePendingCountLocked()
     }
 
     private static func readJobLocked(
@@ -482,11 +850,19 @@ enum NovelExtractionQueueStore {
     /// legacy document itself is never deleted
     /// or rewritten. Once the meta record
     /// exists the legacy document is ignored.
-    private static func migrateIfNeededLocked() {
-        guard ensureDirectoryLocked() != nil,
-              readFileLocked(Meta.self, name: "meta.json")
-                  == nil
-        else { return }
+    /// Returns the meta record as it stands —
+    /// the one already there, or the migrated
+    /// one — so callers read it once; nil only
+    /// when there is no directory to read.
+    @discardableResult
+    private static func migrateIfNeededLocked()
+        -> Meta? {
+        guard ensureDirectoryLocked() != nil
+        else { return nil }
+        if let meta = readFileLocked(
+            Meta.self, name: "meta.json") {
+            return meta
+        }
         let legacy = StoredJSON.load(
             State.self, key: legacyKey,
             defaults: legacyDefaults) ?? State()
@@ -500,22 +876,34 @@ enum NovelExtractionQueueStore {
                     siteID: failure.siteID,
                     normalizedURL: failure.normalizedURL))
         }
-        saveMetaLocked(Meta(
+        let meta = Meta(
             nextSequence: legacy.nextSequence,
             claimOwner: legacy.claimOwner,
             claimJobID: legacy.claimJobID,
-            claimExpiresAt: legacy.claimExpiresAt))
+            claimExpiresAt: legacy.claimExpiresAt)
+        saveMetaLocked(meta)
+        // Files appeared outside the in-memory
+        // list's own updates; the next prepared
+        // operation re-reads the directory.
+        indexNeedsReload = true
+        return meta
     }
 
     /// Every waiting job in claim order. Reads
     /// every job file: for backup and other
     /// whole-queue operations only, never per
-    /// page.
+    /// page. A whole-queue read re-reads the
+    /// directory first, so it also refreshes
+    /// the in-memory list from the files as
+    /// they stand, other processes included.
     static func jobs() -> [NovelExtractionJob] {
         lock.lock()
         defer { lock.unlock() }
-        migrateIfNeededLocked()
-        return jobFilesLocked().compactMap(readJobLocked)
+        _ = prepareLocked(forceReload: true)
+        return (index?.sortedNames ?? []).compactMap {
+            index?.entriesByName[$0]
+                .flatMap(readJobLocked)
+        }
     }
 
     /// Every failure record. Whole-queue
@@ -524,17 +912,39 @@ enum NovelExtractionQueueStore {
         -> [NovelExtractionFailureRecord] {
         lock.lock()
         defer { lock.unlock() }
-        migrateIfNeededLocked()
-        return listNamesLocked()
-            .filter {
-                $0.hasPrefix("failure_")
-                    && $0.hasSuffix(".json")
-            }
-            .compactMap {
-                readFileLocked(
-                    NovelExtractionFailureRecord.self,
-                    name: $0)
-            }
+        _ = prepareLocked(forceReload: true)
+        return (index?.failureNames ?? []).compactMap {
+            readFileLocked(
+                NovelExtractionFailureRecord.self,
+                name: $0)
+        }
+    }
+
+    /// The pending count for diagnostics: the
+    /// current count and the largest seen
+    /// since the last reset (see
+    /// `PendingCounts`). Reading it checks the
+    /// meta revision like any other operation,
+    /// so a queue another process grew is
+    /// counted after the re-read that check
+    /// triggers.
+    static var pendingCounts: PendingCounts {
+        lock.lock()
+        defer { lock.unlock() }
+        _ = prepareLocked()
+        return PendingCounts(
+            current: index?.currentCount ?? 0,
+            maximum: maximumPendingCount)
+    }
+
+    /// Starts a fresh peak measurement: the
+    /// maximum becomes the current count.
+    static func resetMaximumPendingJobCount() {
+        lock.lock()
+        defer { lock.unlock() }
+        _ = prepareLocked()
+        maximumPendingCount =
+            index?.currentCount ?? 0
     }
 
     static func failure(
@@ -561,23 +971,20 @@ enum NovelExtractionQueueStore {
     static func failureKeys(
         siteIDs: Set<UUID>
     ) -> Set<String> {
-        let prefixes = siteIDs.map {
-            "failure_\($0.uuidString)_"
-        }
         lock.lock()
         defer { lock.unlock() }
-        migrateIfNeededLocked()
-        return Set(listNamesLocked()
-            .filter { name in
-                prefixes.contains {
-                    name.hasPrefix($0)
-                }
-            }
-            .compactMap {
-                readFileLocked(
-                    NovelExtractionFailureRecord.self,
-                    name: $0)?.normalizedURL
-            })
+        _ = prepareLocked()
+        var names: Set<String> = []
+        for siteID in siteIDs {
+            names.formUnion(
+                index?.failureNamesBySite[
+                    siteID.uuidString] ?? [])
+        }
+        return Set(names.compactMap {
+            readFileLocked(
+                NovelExtractionFailureRecord.self,
+                name: $0)?.normalizedURL
+        })
     }
 
     /// The waiting or running job for one page
@@ -586,20 +993,21 @@ enum NovelExtractionQueueStore {
         kind: NovelExtractionJob.Kind,
         siteID: UUID, normalizedURL: String
     ) -> NovelExtractionJob? {
-        let hash = urlHash(normalizedURL)
+        let key = pageKey(
+            kind: kind.rawValue,
+            siteID: siteID.uuidString,
+            urlHash: urlHash(normalizedURL))
         lock.lock()
         defer { lock.unlock() }
-        migrateIfNeededLocked()
-        for file in jobFilesLocked()
-        where file.kind == kind.rawValue
-            && file.siteID == siteID.uuidString
-            && file.urlHash == hash {
-            if let job = readJobLocked(file),
-               job.kind == kind,
-               job.siteID == siteID,
-               job.normalizedURL == normalizedURL {
-                return job
-            }
+        _ = prepareLocked()
+        for name in index?.namesByPage[key] ?? [] {
+            guard let file = index?.entriesByName[name],
+                  let job = readJobLocked(file),
+                  job.kind == kind,
+                  job.siteID == siteID,
+                  job.normalizedURL == normalizedURL
+            else { continue }
+            return job
         }
         return nil
     }
@@ -614,11 +1022,16 @@ enum NovelExtractionQueueStore {
             PageArchiveStore.normalizedURLKey(targetURL)
         lock.lock()
         defer { lock.unlock() }
-        migrateIfNeededLocked()
-        for file in jobFilesLocked()
-        where file.kind
-            == NovelExtractionJob.Kind.updateCheck.rawValue
-            && file.siteID == siteID.uuidString {
+        _ = prepareLocked()
+        let files = (index?.namesBySite[
+            siteID.uuidString] ?? [])
+            .compactMap { index?.entriesByName[$0] }
+            .filter {
+                $0.kind == NovelExtractionJob.Kind
+                    .updateCheck.rawValue
+            }
+            .sorted(by: JobFile.isOrderedBefore)
+        for file in files {
             guard let job = readJobLocked(file),
                   let target = job.targetURLString
                       .flatMap(URL.init(string:))
@@ -634,28 +1047,57 @@ enum NovelExtractionQueueStore {
     static func jobIDs() -> Set<UUID> {
         lock.lock()
         defer { lock.unlock() }
-        migrateIfNeededLocked()
-        return Set(jobFilesLocked().compactMap {
-            UUID(uuidString: $0.jobID)
-        })
+        _ = prepareLocked()
+        guard let index else { return [] }
+        return Set(index.namesByJobID.keys
+            .compactMap(UUID.init(uuidString:)))
     }
 
     static func contains(jobID: UUID) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        migrateIfNeededLocked()
-        return jobFilesLocked().contains {
-            $0.jobID == jobID.uuidString
+        _ = prepareLocked()
+        return index?.namesByJobID[
+            jobID.uuidString] != nil
+    }
+
+    /// Which of `candidates` are no longer in
+    /// the queue, checked against the
+    /// in-memory list in one pass over the
+    /// candidates only, so answering waiters
+    /// after each finished job does not build
+    /// the whole present set.
+    static func missingJobIDs(
+        from candidates: Set<UUID>
+    ) -> Set<UUID> {
+        lock.lock()
+        defer { lock.unlock() }
+        _ = prepareLocked()
+        return candidates.filter {
+            index?.namesByJobID[$0.uuidString] == nil
         }
+    }
+
+    /// Update-check jobs removed since the
+    /// last drain. Call after
+    /// `missingJobIDs(from:)`, whose revision
+    /// check is what notices another
+    /// process's removals and records them
+    /// here.
+    static func drainRemovedUpdateCheckJobIDs()
+        -> Set<UUID> {
+        lock.lock()
+        defer { lock.unlock() }
+        let drained = removedUpdateCheckJobIDs
+        removedUpdateCheckJobIDs = []
+        return drained
     }
 
     static func hasJobs() -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        migrateIfNeededLocked()
-        return listNamesLocked().contains {
-            parseJobFileName($0) != nil
-        }
+        _ = prepareLocked()
+        return !(index?.sortedNames.isEmpty ?? true)
     }
 
     /// Queues a job, coalescing with a waiting job
@@ -670,16 +1112,20 @@ enum NovelExtractionQueueStore {
     ) -> NovelExtractionJob {
         lock.lock()
         defer { lock.unlock() }
-        migrateIfNeededLocked()
-        var meta = loadMetaLocked()
+        var meta = prepareLocked()
         var job = job
         let hash = urlHash(job.normalizedURL)
-        let files = jobFilesLocked()
-        if let file = files.first(where: {
-            $0.kind == job.kind.rawValue
-                && $0.siteID == job.siteID.uuidString
-                && $0.urlHash == hash
-                && $0.jobID != meta.claimJobID?.uuidString
+        let key = pageKey(
+            kind: job.kind.rawValue,
+            siteID: job.siteID.uuidString,
+            urlHash: hash)
+        // This page's jobs in claim order: the
+        // first waiting one coalesces, exactly
+        // as the first matching file did.
+        let pageFiles = (index?.namesByPage[key] ?? [])
+            .compactMap { index?.entriesByName[$0] }
+        if let file = pageFiles.first(where: {
+            $0.jobID != meta.claimJobID?.uuidString
         }), var existing = readJobLocked(file),
            existing.kind == job.kind,
            existing.siteID == job.siteID,
@@ -741,15 +1187,18 @@ enum NovelExtractionQueueStore {
                     removeStagedArchiveLocked(oldStaged)
                 }
             }
-            writeJobLocked(existing, replacingName: file.name)
+            if writeJobLocked(
+                existing, replacingName: file.name) {
+                indexWrittenJobLocked(
+                    existing, replacingName: file.name)
+                bumpRevisionLocked(&meta)
+                saveMetaLocked(meta)
+            }
             return existing
         }
         if let claimJobID = meta.claimJobID,
-           let file = files.first(where: {
+           let file = pageFiles.first(where: {
                $0.jobID == claimJobID.uuidString
-                   && $0.kind == job.kind.rawValue
-                   && $0.siteID == job.siteID.uuidString
-                   && $0.urlHash == hash
            }),
            let running = readJobLocked(file),
            running.kind == job.kind,
@@ -768,8 +1217,14 @@ enum NovelExtractionQueueStore {
         // record: an interruption between them
         // reuses the sequence for a later job
         // (claim order then falls to the job ID)
-        // and loses nothing.
-        writeJobLocked(job)
+        // and loses nothing. The revision bump
+        // rides in the same record, so another
+        // process re-reads its list and sees
+        // this job on its next operation.
+        if writeJobLocked(job) {
+            indexWrittenJobLocked(job)
+        }
+        bumpRevisionLocked(&meta)
         saveMetaLocked(meta)
         return job
     }
@@ -788,38 +1243,77 @@ enum NovelExtractionQueueStore {
     ) -> NovelExtractionJob? {
         lock.lock()
         defer { lock.unlock() }
-        migrateIfNeededLocked()
-        var meta = loadMetaLocked()
+        var meta = prepareLocked()
         let now = Date()
-        let files = jobFilesLocked()
-        if let claimOwner = meta.claimOwner,
-           claimOwner != owner,
-           let expires = meta.claimExpiresAt,
-           expires > now,
-           files.contains(where: {
-               $0.jobID == meta.claimJobID?.uuidString
-           }) {
-            return nil
-        }
-        // A job file that cannot be read is left
-        // in place, never deleted here; the next
-        // readable job is claimed instead, so one
-        // damaged file cannot stall the queue.
-        guard let next = files.lazy
-            .compactMap({ readJobLocked($0) }).first
-        else {
+        // Two passes at most: the in-memory
+        // list, then — only when it held
+        // nothing claimable — one re-read of
+        // the directory. That re-read is the
+        // safety net for a queue change whose
+        // revision another process's meta save
+        // overwrote in a race (the meta record
+        // has no cross-process lock, as before):
+        // a job added that way is still picked
+        // up when this process next finds the
+        // queue empty, instead of never. The
+        // state key keeps polling an empty or
+        // unreadable queue from re-reading the
+        // directory on every poll.
+        for pass in 0...1 {
+            if let claimOwner = meta.claimOwner,
+               claimOwner != owner,
+               let expires = meta.claimExpiresAt,
+               expires > now,
+               let claimJobID = meta.claimJobID,
+               index?.namesByJobID[
+                   claimJobID.uuidString] != nil {
+                return nil
+            }
+            // A job file that cannot be read is
+            // left in place, never deleted here;
+            // the next readable job is claimed
+            // instead, so one damaged file cannot
+            // stall the queue.
+            var next: NovelExtractionJob?
+            for name in index?.sortedNames ?? [] {
+                if let file = index?.entriesByName[name],
+                   let job = readJobLocked(file) {
+                    next = job
+                    break
+                }
+            }
+            if let next {
+                meta.claimOwner = owner
+                meta.claimJobID = next.id
+                meta.claimExpiresAt = now
+                    .addingTimeInterval(
+                        max(1, leaseSeconds))
+                saveMetaLocked(meta)
+                return next
+            }
+            if pass == 0 {
+                let key = emptyReloadKey(meta: meta)
+                if key != lastEmptyReloadKey {
+                    lastEmptyReloadKey = key
+                    rebuildIndexLocked(
+                        revision:
+                            meta.queueRevision ?? 0)
+                    continue
+                }
+            }
             meta.claimOwner = nil
             meta.claimJobID = nil
             meta.claimExpiresAt = nil
             saveMetaLocked(meta)
+            // The cleared claim is the state the
+            // next poll sees; record it as
+            // already re-read so that poll does
+            // not re-read again.
+            lastEmptyReloadKey =
+                emptyReloadKey(meta: meta)
             return nil
         }
-        meta.claimOwner = owner
-        meta.claimJobID = next.id
-        meta.claimExpiresAt =
-            now.addingTimeInterval(max(1, leaseSeconds))
-        saveMetaLocked(meta)
-        return next
+        return nil
     }
 
     static func renewClaim(
@@ -828,8 +1322,12 @@ enum NovelExtractionQueueStore {
     ) {
         lock.lock()
         defer { lock.unlock() }
-        migrateIfNeededLocked()
-        var meta = loadMetaLocked()
+        // Renewing changes no job, so it does
+        // not prepare or re-read the list; the
+        // queue revision is carried through
+        // the save unchanged.
+        var meta = migrateIfNeededLocked()
+            ?? loadMetaLocked()
         guard meta.claimOwner == owner,
               meta.claimJobID == jobID else { return }
         meta.claimExpiresAt = Date()
@@ -840,17 +1338,28 @@ enum NovelExtractionQueueStore {
     static func hasClaimableWork(owner: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        migrateIfNeededLocked()
-        let files = jobFilesLocked()
-        guard !files.isEmpty else { return false }
-        let meta = loadMetaLocked()
+        let meta = prepareLocked()
+        if index?.sortedNames.isEmpty ?? true {
+            // Same safety re-read as a claim that
+            // finds nothing, under the same
+            // state key, so asking repeatedly
+            // about an empty queue stays cheap.
+            let key = emptyReloadKey(meta: meta)
+            if key != lastEmptyReloadKey {
+                lastEmptyReloadKey = key
+                rebuildIndexLocked(
+                    revision: meta.queueRevision ?? 0)
+            }
+        }
+        guard !(index?.sortedNames.isEmpty ?? true)
+        else { return false }
         if let claimOwner = meta.claimOwner,
            claimOwner != owner,
            let expires = meta.claimExpiresAt,
            expires > Date(),
-           files.contains(where: {
-               $0.jobID == meta.claimJobID?.uuidString
-           }) {
+           let claimJobID = meta.claimJobID,
+           index?.namesByJobID[
+               claimJobID.uuidString] != nil {
             return false
         }
         return true
@@ -865,17 +1374,22 @@ enum NovelExtractionQueueStore {
     ) {
         lock.lock()
         defer { lock.unlock() }
-        migrateIfNeededLocked()
-        for file in jobFilesLocked()
-        where file.jobID == job.id.uuidString {
-            deleteFileLocked(file.name)
+        var meta = prepareLocked()
+        // Every file of this job goes, including
+        // a second file left by an interrupted
+        // replacement.
+        for name in index?.namesByJobID[
+            job.id.uuidString] ?? [] {
+            deleteFileLocked(name)
+            index?.remove(name: name)
         }
-        var meta = loadMetaLocked()
+        if job.kind == .updateCheck {
+            removedUpdateCheckJobIDs.insert(job.id)
+        }
         if meta.claimJobID == job.id {
             meta.claimOwner = nil
             meta.claimJobID = nil
             meta.claimExpiresAt = nil
-            saveMetaLocked(meta)
         }
         if let staged = job.stagedArchiveFileName {
             removeStagedArchiveLocked(staged)
@@ -900,6 +1414,13 @@ enum NovelExtractionQueueStore {
              .superseded, .updateFailed:
             break
         }
+        // The job (and maybe its failure record)
+        // left the queue: other processes
+        // re-read their list on their next
+        // operation. The claim clearing rides
+        // in the same meta save as before.
+        bumpRevisionLocked(&meta)
+        saveMetaLocked(meta)
     }
 
     private static func deleteFailureLocked(
@@ -913,6 +1434,7 @@ enum NovelExtractionQueueStore {
               record.normalizedURL == normalizedURL
         else { return }
         deleteFileLocked(name)
+        index?.removeFailure(name: name)
     }
 
     private static func upsertFailureLocked(
@@ -934,65 +1456,104 @@ enum NovelExtractionQueueStore {
             normalizedURL: job.normalizedURL,
             signature: signature,
             failedAt: Date())
-        writeFileLocked(record, name: name)
+        if writeFileLocked(record, name: name) {
+            index?.insertFailure(name: name)
+        }
     }
 
-    /// Deletes the job and failure files the
-    /// predicate selects, with their staged
-    /// archives, and clears a claim whose job
-    /// went. Only matching job files are read
-    /// (for their staged archive names).
+    /// Deletes the given job and failure files,
+    /// with their staged archives, takes them
+    /// out of the in-memory list, and clears a
+    /// claim whose job went. Only the given
+    /// job files are read (for their staged
+    /// archive names). The revision bump is
+    /// left in `meta` for the caller to save,
+    /// so a restore that removes and then
+    /// writes saves the meta record once per
+    /// stage; returns whether anything was
+    /// removed.
+    @discardableResult
     private static func removeLocked(
-        jobMatches: (JobFile) -> Bool,
-        failureMatches: (String) -> Bool
-    ) {
+        entries: [JobFile],
+        failureNames: [String],
+        meta: inout Meta
+    ) -> Bool {
         var removedJobIDs: Set<String> = []
-        for file in jobFilesLocked() where jobMatches(file) {
+        for file in entries {
             if let job = readJobLocked(file),
                let staged = job.stagedArchiveFileName {
                 removeStagedArchiveLocked(staged)
             }
             deleteFileLocked(file.name)
+            index?.remove(name: file.name)
             removedJobIDs.insert(file.jobID)
+            if file.kind == NovelExtractionJob.Kind
+                .updateCheck.rawValue,
+               let id = UUID(uuidString: file.jobID) {
+                removedUpdateCheckJobIDs.insert(id)
+            }
         }
-        for name in listNamesLocked()
-        where name.hasPrefix("failure_")
-            && name.hasSuffix(".json")
-            && failureMatches(name) {
+        for name in failureNames {
             deleteFileLocked(name)
+            index?.removeFailure(name: name)
         }
-        var meta = loadMetaLocked()
         if let claimJobID = meta.claimJobID,
            removedJobIDs.contains(claimJobID.uuidString) {
             meta.claimOwner = nil
             meta.claimJobID = nil
             meta.claimExpiresAt = nil
-            saveMetaLocked(meta)
         }
+        let removedAny = !entries.isEmpty
+            || !failureNames.isEmpty
+        if removedAny {
+            bumpRevisionLocked(&meta)
+        }
+        return removedAny
+    }
+
+    /// The in-memory entries for `names`, in
+    /// the order given.
+    private static func entriesLocked(
+        names: [String]
+    ) -> [JobFile] {
+        names.compactMap { index?.entriesByName[$0] }
     }
 
     static func removeForSites(_ siteIDs: Set<UUID>) {
         guard !siteIDs.isEmpty else { return }
-        let ids = Set(siteIDs.map(\.uuidString))
         lock.lock()
         defer { lock.unlock() }
-        migrateIfNeededLocked()
-        removeLocked(
-            jobMatches: { ids.contains($0.siteID) },
-            failureMatches: { name in
-                ids.contains { name.hasPrefix(
-                    "failure_\($0)_") }
-            })
+        var meta = prepareLocked()
+        var names: [String] = []
+        var failureNames: Set<String> = []
+        for siteID in siteIDs {
+            names += index?.namesBySite[
+                siteID.uuidString] ?? []
+            failureNames.formUnion(
+                index?.failureNamesBySite[
+                    siteID.uuidString] ?? [])
+        }
+        if removeLocked(
+            entries: entriesLocked(names: names),
+            failureNames: Array(failureNames),
+            meta: &meta) {
+            saveMetaLocked(meta)
+        }
         notifyJobsChanged()
     }
 
     static func cancelAll() {
         lock.lock()
         defer { lock.unlock() }
-        migrateIfNeededLocked()
-        removeLocked(
-            jobMatches: { _ in true },
-            failureMatches: { _ in true })
+        var meta = prepareLocked()
+        if removeLocked(
+            entries: entriesLocked(
+                names: index?.sortedNames ?? []),
+            failureNames: Array(
+                index?.failureNames ?? []),
+            meta: &meta) {
+            saveMetaLocked(meta)
+        }
         notifyJobsChanged()
     }
 
@@ -1000,13 +1561,27 @@ enum NovelExtractionQueueStore {
         let ids = Set(kept.map(\.uuidString))
         lock.lock()
         defer { lock.unlock() }
-        migrateIfNeededLocked()
-        removeLocked(
-            jobMatches: { !ids.contains($0.siteID) },
-            failureMatches: { name in
-                !ids.contains { name.hasPrefix(
-                    "failure_\($0)_") }
-            })
+        var meta = prepareLocked()
+        // Keeping a set of sites is a
+        // whole-queue operation by nature; it
+        // walks the in-memory list, never the
+        // directory.
+        let entries = entriesLocked(
+            names: index?.sortedNames ?? [])
+            .filter { !ids.contains($0.siteID) }
+        var keptFailureNames: Set<String> = []
+        for siteID in ids {
+            keptFailureNames.formUnion(
+                index?.failureNamesBySite[siteID] ?? [])
+        }
+        let failureNames = (index?.failureNames ?? [])
+            .subtracting(keptFailureNames)
+        if removeLocked(
+            entries: entries,
+            failureNames: Array(failureNames),
+            meta: &meta) {
+            saveMetaLocked(meta)
+        }
         notifyJobsChanged()
     }
 
@@ -1019,25 +1594,45 @@ enum NovelExtractionQueueStore {
     ) {
         guard !siteIDs.isEmpty, !pageURLs.isEmpty
         else { return }
-        let ids = Set(siteIDs.map(\.uuidString))
-        let hashes = Set(pageURLs.map {
-            urlHash(PageArchiveStore
-                .normalizedURLKey($0))
-        })
+        let normalizedURLs = Set(pageURLs.map(
+            PageArchiveStore.normalizedURLKey))
         lock.lock()
         defer { lock.unlock() }
-        migrateIfNeededLocked()
-        removeLocked(
-            jobMatches: {
-                ids.contains($0.siteID)
-                    && hashes.contains($0.urlHash)
-            },
-            failureMatches: { name in
-                ids.contains { name.hasPrefix(
-                    "failure_\($0)_") }
-                    && hashes.contains { name.hasSuffix(
-                        "_\($0).json") }
-            })
+        var meta = prepareLocked()
+        var names: [String] = []
+        var failureNames: [String] = []
+        for siteID in siteIDs {
+            for normalizedURL in normalizedURLs {
+                let hash = urlHash(normalizedURL)
+                for kind in [
+                    NovelExtractionJob.Kind.savedPage,
+                    NovelExtractionJob.Kind.updateCheck,
+                ] {
+                    names += index?.namesByPage[pageKey(
+                        kind: kind.rawValue,
+                        siteID: siteID.uuidString,
+                        urlHash: hash)] ?? []
+                }
+                let failureName = failureFileName(
+                    siteID: siteID,
+                    normalizedURL: normalizedURL)
+                // The name is deterministic, so a
+                // failure file the list somehow
+                // missed is still removed with
+                // its page.
+                if index?.failureNames
+                    .contains(failureName) == true
+                    || fileExistsLocked(failureName) {
+                    failureNames.append(failureName)
+                }
+            }
+        }
+        if removeLocked(
+            entries: entriesLocked(names: names),
+            failureNames: failureNames,
+            meta: &meta) {
+            saveMetaLocked(meta)
+        }
         notifyJobsChanged()
     }
 
@@ -1286,38 +1881,60 @@ enum NovelExtractionQueueStore {
     ) {
         lock.lock()
         defer { lock.unlock() }
-        migrateIfNeededLocked()
-        var meta = loadMetaLocked()
+        var meta = prepareLocked()
         if let restoredJobs {
             removeLocked(
-                jobMatches: { _ in true },
-                failureMatches: { _ in false })
+                entries: entriesLocked(
+                    names: index?.sortedNames ?? []),
+                failureNames: [],
+                meta: &meta)
             let jobs = self.restoredJobs(
                 restoredJobs, sites: sites,
                 keepUnmappedSiteID: true,
                 startingSequence: meta.nextSequence)
             for job in jobs {
-                writeJobLocked(job)
+                if writeJobLocked(job) {
+                    indexWrittenJobLocked(job)
+                }
             }
             meta.nextSequence += Int64(jobs.count) + 1
             meta.claimOwner = nil
             meta.claimJobID = nil
             meta.claimExpiresAt = nil
+            bumpRevisionLocked(&meta)
             saveMetaLocked(meta)
         }
         if let restoredFailures {
-            removeLocked(
-                jobMatches: { _ in false },
-                failureMatches: { _ in true })
+            let removed = removeLocked(
+                entries: [],
+                failureNames: Array(
+                    index?.failureNames ?? []),
+                meta: &meta)
+            var changed = removed
             for failure in self.restoredFailures(
                 restoredFailures, sites: sites,
                 keepUnmappedSiteID: true) {
-                writeFileLocked(
-                    failure,
-                    name: failureFileName(
-                        siteID: failure.siteID,
-                        normalizedURL:
-                            failure.normalizedURL))
+                let name = failureFileName(
+                    siteID: failure.siteID,
+                    normalizedURL:
+                        failure.normalizedURL)
+                if writeFileLocked(
+                    failure, name: name) {
+                    index?.insertFailure(name: name)
+                    changed = true
+                }
+            }
+            if changed {
+                // `removeLocked` already bumped
+                // when it removed something; the
+                // writes above are the same stage,
+                // so one save carries both. When
+                // nothing was removed, bump now so
+                // other processes re-read.
+                if !removed {
+                    bumpRevisionLocked(&meta)
+                }
+                saveMetaLocked(meta)
             }
         }
         if restoredJobs != nil {
@@ -1338,10 +1955,16 @@ enum NovelExtractionQueueStore {
     ) {
         lock.lock()
         defer { lock.unlock() }
-        migrateIfNeededLocked()
-        var meta = loadMetaLocked()
+        var meta = prepareLocked()
         if let restoredJobs {
-            let currentKeys = Set(jobFilesLocked().map {
+            // What is already queued, from the
+            // in-memory list: a restore is a
+            // whole-queue operation, but it still
+            // does not enumerate the directory.
+            let currentEntries = index.map {
+                Array($0.entriesByName.values)
+            } ?? []
+            let currentKeys = Set(currentEntries.map {
                 $0.siteID + "|" + $0.urlHash
             })
             let additions = self.restoredJobs(
@@ -1353,28 +1976,38 @@ enum NovelExtractionQueueStore {
                         $0.siteID.uuidString + "|"
                             + urlHash($0.normalizedURL))
                 }
+            var written = false
             for job in additions {
-                writeJobLocked(job)
+                if writeJobLocked(job) {
+                    indexWrittenJobLocked(job)
+                    written = true
+                }
             }
             meta.nextSequence +=
                 Int64(additions.count) + 1
+            if written {
+                bumpRevisionLocked(&meta)
+            }
             saveMetaLocked(meta)
         }
         if let restoredFailures {
-            let currentNames = Set(listNamesLocked()
-                .filter {
-                    $0.hasPrefix("failure_")
-                        && $0.hasSuffix(".json")
-                })
+            let currentNames = index?.failureNames ?? []
+            var written = false
             for failure in self.restoredFailures(
                 restoredFailures, sites: sites,
                 keepUnmappedSiteID: false) {
                 let name = failureFileName(
                     siteID: failure.siteID,
                     normalizedURL: failure.normalizedURL)
-                if !currentNames.contains(name) {
-                    writeFileLocked(failure, name: name)
+                if !currentNames.contains(name),
+                   writeFileLocked(failure, name: name) {
+                    index?.insertFailure(name: name)
+                    written = true
                 }
+            }
+            if written {
+                bumpRevisionLocked(&meta)
+                saveMetaLocked(meta)
             }
         }
     }
@@ -1757,7 +2390,8 @@ final class NovelExtractionQueue {
                 resumeCancellableWaiter(
                     waiterID, result: result)
             }
-            resumeWaitersForRemovedJobs()
+            resumeWaitersForRemovedJobs(
+                finishedJobID: job.id)
         }
     }
 
@@ -1765,17 +2399,47 @@ final class NovelExtractionQueue {
     /// someone waited on it never finishes; its
     /// waiters are answered as superseded instead
     /// of waiting under a cover forever.
-    private func resumeWaitersForRemovedJobs() {
-        let present =
-            NovelExtractionQueueStore.jobIDs()
-        enqueuedAt = enqueuedAt.filter {
-            present.contains($0.key)
+    private func resumeWaitersForRemovedJobs(
+        finishedJobID: UUID? = nil
+    ) {
+        // Only the jobs someone here is waiting
+        // on or timing are checked, against the
+        // in-memory list; this runs after every
+        // finished job, so it must not build
+        // the whole present set. The pending
+        // update judgements are the exception:
+        // their cleanup takes the present set,
+        // so it runs only when an update-check
+        // job was actually removed since the
+        // last check (a finished one clears its
+        // own judgement in
+        // `completeQueuedUpdateCheck`).
+        var candidates = Set(waiters.keys)
+        candidates.formUnion(
+            cancellableWaiters.values.map(\.jobID))
+        candidates.formUnion(enqueuedAt.keys)
+        let missing = NovelExtractionQueueStore
+            .missingJobIDs(from: candidates)
+        for jobID in missing {
+            enqueuedAt[jobID] = nil
         }
-        NovelStore.shared
-            .clearPendingUpdateJudgements(
-                notIn: present)
+        var removedUpdateChecks =
+            NovelExtractionQueueStore
+                .drainRemovedUpdateCheckJobIDs()
+        // The job that just finished cleared its
+        // own judgement; only removals beyond
+        // it need the whole-set cleanup.
+        if let finishedJobID {
+            removedUpdateChecks.remove(finishedJobID)
+        }
+        if !removedUpdateChecks.isEmpty {
+            NovelStore.shared
+                .clearPendingUpdateJudgements(
+                    notIn: NovelExtractionQueueStore
+                        .jobIDs())
+        }
         for jobID in Array(waiters.keys)
-        where !present.contains(jobID) {
+        where missing.contains(jobID) {
             for continuation in
                 waiters.removeValue(forKey: jobID)
                     ?? [] {
@@ -1785,7 +2449,7 @@ final class NovelExtractionQueue {
             }
         }
         for (waiterID, waiter) in cancellableWaiters
-        where !present.contains(waiter.jobID) {
+        where missing.contains(waiter.jobID) {
             resumeCancellableWaiter(
                 waiterID,
                 result: NovelExtractionResult(
@@ -1854,8 +2518,44 @@ final class NovelExtractionQueue {
                 outcome: hasText
                     ? .extracted : .noArchive)
         }
-        guard let fingerprint = PageArchiveStore
-            .htmlFingerprint(archiveData: saved.data)
+        // The HTML, the login judgement over it
+        // and its fingerprint are made once,
+        // off the main actor: the fingerprint
+        // is the identity the install below is
+        // guarded by, and the HTML and login
+        // judgement are handed to the
+        // preparation instead of it taking the
+        // HTML out of the same archive and
+        // judging login a second time. A login
+        // screen is still the preparation's
+        // judgement to return; nothing is
+        // decided from it here. The install's
+        // own identity re-check inside
+        // `replaceNovelText` stays: it reads
+        // the archive as it stands at install
+        // time, which may have changed since.
+        let judged = await Task.detached(
+            priority: .userInitiated
+        ) { () -> (
+            html: String?,
+            login: LoginPageDetector.Assessment?,
+            fingerprint: PageArchiveStore
+                .ContentFingerprint?
+        ) in
+            NovelPerformanceCounters
+                .recordHTMLExtraction()
+            guard let html = PageArchiveStore
+                .mainResourceHTML(from: saved.data)
+            else { return (nil, nil, nil) }
+            return (
+                html: html,
+                login: NovelLinkDetector
+                    .loginAssessment(
+                        url: pageURL, html: html),
+                fingerprint: NovelLinkDetector
+                    .htmlFingerprint(html: html))
+        }.value
+        guard let fingerprint = judged.fingerprint
         else {
             return NovelExtractionResult(
                 outcome: .failed,
@@ -1871,6 +2571,9 @@ final class NovelExtractionQueue {
                 archiveData: saved.data,
                 shouldRecordContentsPage: false,
                 itemOverride: job.itemOverride,
+                precomputedHTMLAndLogin: (
+                    html: judged.html,
+                    login: judged.login),
                 token: job.saveToken)
         // Deleted while preparing (site, saved
         // page, cleanup, restore): install and
