@@ -5928,6 +5928,14 @@ struct ContentView: View {
     @State private var checkBatchFreshIDs: Set<UUID> = []
     @State private var checkBatchCacheIDs: Set<UUID> = []
     @State private var checkBatchQueuedIDs: Set<UUID> = []
+    /// One failure reason per bulk target whose
+    /// check failed, for the diagnostic's
+    /// breakdown. A target whose prefetch body
+    /// failed after a successful check is
+    /// classified at the batch end instead, so
+    /// each failed site contributes one reason.
+    @State private var checkBatchFailureReasons:
+        [UUID: UpdateFailureReason] = [:]
     @State private var checkResultText: String?
     @State private var checkResultToken = UUID()
     @State private var lastPrefetchSkippedNoticeDay = ""
@@ -16816,6 +16824,7 @@ struct ContentView: View {
         checkBatchFreshIDs = []
         checkBatchCacheIDs = []
         checkBatchQueuedIDs = []
+        checkBatchFailureReasons = [:]
         successfulCheckIDs.subtract(checkAllIDs)
         let prefetchItems = prefetchEligibleItems(
             targets, context: .bulk)
@@ -17083,17 +17092,46 @@ struct ContentView: View {
         let queued = checkBatchQueuedIDs
             .intersection(checkAllIDs)
             .subtracting(bodyFailed).count
-        let failed = max(
-            0, checkAllIDs.count - fresh - cache
-                - queued
-                - checkBatchSkippedTargetIDs
-                    .intersection(checkAllIDs).count)
+        let failedIDs = checkAllIDs
+            .subtracting(checkBatchFreshIDs
+                .intersection(checkAllIDs)
+                .subtracting(bodyFailed))
+            .subtracting(checkBatchCacheIDs
+                .intersection(checkAllIDs)
+                .subtracting(bodyFailed))
+            .subtracting(checkBatchQueuedIDs
+                .intersection(checkAllIDs)
+                .subtracting(bodyFailed))
+            .subtracting(checkBatchSkippedTargetIDs
+                .intersection(checkAllIDs))
+        let failed = failedIDs.count
+        // One reason per failed site: the check's
+        // own reason wins when it failed; a site
+        // whose check succeeded but whose
+        // prefetch body could not be kept is
+        // 先取り保存失敗; a stopped site with no
+        // recorded reason is 停止; anything else
+        // left over is その他. The breakdown
+        // therefore adds up to the failure count.
+        var failureReasonCounts:
+            [UpdateFailureReason: Int] = [:]
+        for id in failedIDs {
+            let reason = checkBatchFailureReasons[id]
+                ?? (bodyFailed.contains(id)
+                    ? .prefetchSaveFailure
+                    : (stoppedCheckIDs.contains(id)
+                        ? .stopped : .other))
+            failureReasonCounts[reason, default: 0] += 1
+        }
         prefetchBodyFailureIDs.subtract(checkAllIDs)
         if checkBatchTargetCount > 0 {
             PageDiagnostic.record(
                 "一括終了 種別=サイト更新 機会=\(checkBatchManual ? "手動" : "自動")"
                     + " 対象=\(checkBatchTargetCount) 取得=\(fresh)"
                     + " キャッシュ=\(cache) 失敗=\(failed)"
+                    + UpdateFailureReason.breakdownSuffix(
+                        failed: failed,
+                        counts: failureReasonCounts)
                     + " 判定待ち=\(queued)"
                     + " 見送り=\(checkBatchSkippedCount)"
                     + " 一覧組み直し（更新中）="
@@ -17254,6 +17292,7 @@ struct ContentView: View {
         checkBatchFreshIDs = []
         checkBatchCacheIDs = []
         checkBatchQueuedIDs = []
+        checkBatchFailureReasons = [:]
         // Let the held catalogue rows go with the
         // batch; the next entrance reads them again.
         PageArchiveStore.invalidateSavedPageCatalogCache()
@@ -19768,6 +19807,11 @@ struct ContentView: View {
                         })
                 let stopped = Task.isCancelled
                     || stoppedUpdateWorkIDs.contains(workID)
+                if stopped, !individual,
+                   checkAllIDs.contains(item.id) {
+                    checkBatchFailureReasons[item.id] =
+                        .stopped
+                }
                 if !stopped {
                     switch outcome.kind {
                     case .fresh:
@@ -19802,6 +19846,13 @@ struct ContentView: View {
                             checkBatchSkippedCount += 1
                         }
                     case .failed:
+                        if !individual,
+                           checkAllIDs.contains(item.id) {
+                            checkBatchFailureReasons[
+                                item.id] =
+                                outcome.failureReason
+                                ?? .other
+                        }
                         if let failureMessage =
                             outcome.failureMessage {
                             updateFailureMessages[item.id] =
@@ -19845,6 +19896,12 @@ struct ContentView: View {
                         prefetchBodyFailureIDs.formUnion(failed)
                     }
                 }
+                if !individual,
+                   let session = checkBatchPrefetchSession {
+                    novelPrefetch.noteNewSavedPages(
+                        session, itemID: item.id,
+                        done: budget.done)
+                }
                 novelUpdateCheckTasks[workID] = nil
                 novelUpdateCheckGenerations[workID] = nil
                 SiteCheckMarkStore.release(
@@ -19869,6 +19926,7 @@ struct ContentView: View {
             }
             return true
         }
+        let ordinaryCheckStartedAt = Date()
         let generation = browserSession.check(
             item,
             timing: store.effectiveTiming(
@@ -19885,6 +19943,25 @@ struct ContentView: View {
                     store.applyLinkBrokenResults(
                         [id: broken])
                 }
+                if !individual,
+                   checkAllIDs.contains(id),
+                   checkBatchFailureReasons[id] == nil {
+                    // The ordinary check's response
+                    // judgement: an error status, a
+                    // login screen (or a cookie wait
+                    // to the deadline), or a page
+                    // that came back but could not
+                    // be kept.
+                    checkBatchFailureReasons[id] =
+                        broken == true
+                        ? .errorResponse
+                        : (broken == nil
+                            ? (checkBatchDeadline.map {
+                                Date() >= $0
+                            } == true
+                                ? .timeLimit : .login)
+                            : .other)
+                }
             },
             onChecked: { id, date, kind in
                 handleChecked(
@@ -19892,6 +19969,38 @@ struct ContentView: View {
                     countsTowardBatch: !individual)
             },
             onFinished: {
+                if !individual,
+                   checkAllIDs.contains(item.id),
+                   checkBatchFailureReasons[item.id]
+                       == nil,
+                   !checkBatchSuccessIDs
+                       .contains(item.id),
+                   !checkBatchQueuedIDs
+                       .contains(item.id),
+                   !checkBatchSkippedTargetIDs
+                       .contains(item.id) {
+                    // No response judgement arrived:
+                    // stopped by hand, cut by the
+                    // check's own limit or the batch
+                    // deadline, or a plain fetch
+                    // failure.
+                    let limit = TimeInterval(
+                        TimeoutSettingsStore
+                            .parameters(for: .screen)
+                            .updateCheckSeconds)
+                    checkBatchFailureReasons[item.id] =
+                        stoppedCheckIDs.contains(item.id)
+                        || stoppedUpdateWorkIDs
+                            .contains(workID)
+                        ? .stopped
+                        : (Date().timeIntervalSince(
+                            ordinaryCheckStartedAt)
+                            >= limit
+                            || checkBatchDeadline.map {
+                                Date() >= $0
+                            } == true
+                            ? .timeLimit : .fetchFailure)
+                }
                 SiteCheckMarkStore.release(
                     item.id, token: markToken)
                 siteCheckMarkTokens[workID] = nil
@@ -21698,6 +21807,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.142", ["小説の登録直後や画面を開き直したときも、選んだ表示方法で表示するようにしました。", "診断記録に、先取りで新しく保存できたページ数を出すようにしました。", "診断記録に、更新に失敗した理由の内訳を出すようにしました。"]),
         ("7.141", ["『サイトを全更新する（裏）』を再開し、制限時間の中で進められる分だけ確認と先取りを行うようにしました。", "設定のデータ画面で、お掃除確認の計算中もスクロールできるようにしました。", "更新中のサイトを一覧で確認して止められるようにし、コンテンツ取得失敗の画面に取得した話数を表示するようにしました。"]),
         ("7.140", ["続き位置のURLが未確定の小説を辿る取得も、先取り件数の中で数えるようにしました。", "コンテンツ取得失敗の画面で更新中のとき、ぐるぐると『現在、コンテンツを更新しています。』を表示するようにしました。", "一括タグ付けで、選んだタグが付いているサイトを非表示にできるようにしました。"]),
         ("7.139", ["更新を途中で止めた場合でも、保存できたページがあれば行の最終確認日時に反映するようにしました。"]),
@@ -27779,6 +27889,7 @@ final class BrowserSession: ObservableObject {
     /// registered site's opened page, in place.
     func adoptPreviewPage(
         _ item: LinkItem,
+        timing: CheckTiming,
         shownBelongsToRegistration: Bool = true,
         onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void
     ) {
@@ -27790,6 +27901,20 @@ final class BrowserSession: ObservableObject {
                 shownBelongsToRegistration:
                     shownBelongsToRegistration)
             pages[item.id] = page
+        } else if pages[item.id] == nil {
+            // The preview page could not be handed
+            // over (for example it was dropped while
+            // the registration sheet was up). The
+            // registered site opens as a registered
+            // site — resume page, display settings,
+            // saving and update check as usual —
+            // never as a new unregistered preview
+            // of the base page, which showed the
+            // first episode in page display whatever
+            // the settings said.
+            _ = page(
+                for: item, timing: timing,
+                onChecked: onChecked)
         }
         if !openedIDs.contains(item.id) {
             openedIDs.append(item.id)
@@ -27971,6 +28096,51 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// the one recorded choice. Every entrance
     /// that shows a page reads this one value.
     var novelTextPriority = false
+
+    /// The one display decision for this page
+    /// now, read from the registration and the
+    /// scene at the moment of deciding. A
+    /// contents page is page display; the
+    /// recorded choice itself is untouched.
+    /// Every held-page, recovery and extraction
+    /// entrance reads this instead of a session
+    /// flag or a caller-named preference.
+    func currentDisplayDecision(
+        pageURL: URL? = nil
+    ) -> NovelDisplayDecision {
+        guard !isUnregisteredPreview,
+              let item = NovelStore.shared
+                  .registration(for: itemID)
+        else { return .page }
+        if let pageURL,
+           NovelStore.shared.isContentsURL(
+               pageURL, for: item) {
+            return .page
+        }
+        return NovelStore.shared
+            .displayDecision(for: item)
+    }
+
+    /// The novel background colour belongs to
+    /// body-text display only. Page display
+    /// keeps the site's own colours, overscroll
+    /// included, so the web view background
+    /// follows the form actually shown.
+    func updateWebViewBackgroundForDisplay() {
+        if showingNovelText,
+           let hex = NovelStore.shared.settings
+               .backgroundHex {
+            webView.backgroundColor =
+                UIColor(Color(hex: hex.background))
+            webView.isOpaque = true
+            webView.underPageBackgroundColor =
+                UIColor(Color(hex: hex.background))
+        } else {
+            webView.backgroundColor = nil
+            webView.isOpaque = true
+            webView.underPageBackgroundColor = nil
+        }
+    }
     /// The fixed failure content is on screen:
     /// it is not a page of the work, so it is
     /// never saved and the reading position does
@@ -28173,13 +28343,15 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 isWiFi: isWiFi, isOnline: true)
         url = item.url
         self.timing = timing
-        // An unregistered preview is always page
-        // display, whatever the domain / site
-        // opening-display settings say.
-        novelTextPriority = isUnregisteredPreview
-            ? false
-            : NovelStore.shared
-                .openingDisplay(for: item).isText
+        // The one display decision, by scene:
+        // unregistered web surfing is page
+        // display; reading follows the settings.
+        novelTextPriority = NovelStore.shared
+            .displayDecision(
+                for: item,
+                scene: isUnregisteredPreview
+                    ? .unregisteredBrowsing
+                    : .reading).isText
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .default()
         configuration.allowsInlineMediaPlayback = true
@@ -28193,15 +28365,11 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         super.init()
         webView.navigationDelegate = self
         webView.uiDelegate = self
-        if novelGateHost != nil,
-           let hex = NovelStore.shared.settings
-               .backgroundHex {
-            webView.backgroundColor =
-                UIColor(Color(hex: hex.background))
-            webView.isOpaque = true
-            webView.underPageBackgroundColor =
-                UIColor(Color(hex: hex.background))
-        }
+        // No novel background on the web view
+        // itself: page display keeps the site's
+        // own colours, overscroll included. Body
+        // text display sets it when it shows
+        // (updateWebViewBackgroundForDisplay).
         webView.allowsBackForwardNavigationGestures = true
         webView.pageZoom = item.pageZoom ?? globalPageZoom
         if deferInitialLoad {
@@ -28274,9 +28442,13 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             // saved page first and switching after
             // judgement. Without a record the page
             // shows as before, setting untouched.
-            let openingIsText = !isUnregisteredPreview
-                && NovelStore.shared
-                    .openingDisplay(for: item).isText
+            let openingDecision = NovelStore.shared
+                .displayDecision(
+                    for: item,
+                    scene: isUnregisteredPreview
+                        ? .unregisteredBrowsing
+                        : .reading)
+            let openingIsText = openingDecision.isText
             var savedNovelText = showsSavedOnOpen
                 ? groupSavedNovelText(expectedURL: loadURL)
                 : nil
@@ -28352,14 +28524,10 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                     url: effectiveLoadURL,
                     saved: savedPage,
                     novelText: savedNovelText?.record,
-                    preferNovelText: openingIsText,
+                    decision: openingDecision,
                     restoreOnlineAfterDisplay:
                         mayFetchOnOpen,
-                    isOpeningDisplay: true,
-                    novelTextShowImages:
-                        NovelStore.shared
-                            .openingTextShowsImages(
-                                for: item))
+                    isOpeningDisplay: true)
             } else {
                 installStorageBridge(for: effectiveLoadURL)
                 lastNetworkURL = effectiveLoadURL
@@ -28603,6 +28771,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         }
         showingNovelText = false
         showingFailureContent = false
+        updateWebViewBackgroundForDisplay()
         loadedFromArchive = false
         offlineArchiveMode = false
         pageOrigin = .manual
@@ -28690,8 +28859,12 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             return
         }
         displayExtractionPending = false
-        isDisplayCovered = false
+        // The decided display goes out first;
+        // the spinner cover comes off after it,
+        // so the form that was not chosen never
+        // shows for a frame between the two.
         webView.isHidden = false
+        isDisplayCovered = false
         if let coverStartedAt {
             displayStage?.coverSeconds +=
                 Date().timeIntervalSince(coverStartedAt)
@@ -28730,7 +28903,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// is fetched.
     @discardableResult
     func beginDisplayExtraction(
-        pageURL: URL
+        pageURL: URL,
+        showReasonOnNoText: Bool = false
     ) -> Bool {
         // The page's own host decides, through the
         // registered-domain judgement extraction
@@ -28809,17 +28983,78 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 self.showNovelText(
                     text.record, pageURL: text.pageURL,
                     showImages: NovelStore.shared
-                        .openingTextShowsImages(
-                            for: item))
+                        .displayDecision(for: item)
+                        .showsImages)
             } else {
                 self.finishDisplayStage(
                     result: result.outcome == .failed
                         ? "失敗（抽出）" : "表示完了")
                 self.endDisplayCover(
                     generation: coverGeneration)
+                if showReasonOnNoText,
+                   result.outcome != .login,
+                   result.outcome != .failed {
+                    self.showTransientMessage(
+                        "このページの本文テキストは"
+                            + "抽出されていません")
+                }
             }
         }
         return true
+    }
+
+    /// Text display was chosen for the page being
+    /// shown and no text is held yet (the display
+    /// switch, registration): the gate rises at
+    /// once so the page display does not stay
+    /// showing, the shown page is saved if it is
+    /// not held yet, and extraction from that
+    /// saved copy decides. Nothing is fetched;
+    /// a finished extraction with no text shows
+    /// the page with the reason.
+    func beginDisplayExtractionFromShownPage(
+        pageURL: URL
+    ) {
+        beginDisplayCover()
+        let coverGeneration = displayCoverGeneration
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if PageArchiveStore.load(
+                itemID: self.itemID,
+                registeredURL: self.url,
+                expectedURL: pageURL) == nil,
+               !self.showingNovelText,
+               !self.showingFailureContent {
+                _ = await self.saveArchiveIfNeeded(
+                    pageURL: pageURL,
+                    statusCode:
+                        self.lastFinishedStatusCode,
+                    origin: .manual)
+            }
+            guard self.displayCoverGeneration
+                    == coverGeneration
+            else { return }
+            if let text = self.groupSavedNovelText(
+                expectedURL: pageURL),
+               let item = NovelStore.shared
+                   .registration(for: self.itemID) {
+                self.showNovelText(
+                    text.record, pageURL: text.pageURL,
+                    showImages: NovelStore.shared
+                        .displayDecision(for: item)
+                        .showsImages)
+                return
+            }
+            if !self.beginDisplayExtraction(
+                pageURL: pageURL,
+                showReasonOnNoText: true) {
+                self.endDisplayCover(
+                    generation: coverGeneration)
+                self.showTransientMessage(
+                    "このページの本文テキストは"
+                        + "抽出されていません")
+            }
+        }
     }
 
     /// Nothing displayable is held and fetching
@@ -28839,6 +29074,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         displayLoadGeneration += 1
         showingFailureContent = true
         showingNovelText = novelTextPriority
+        updateWebViewBackgroundForDisplay()
         pageOrigin = .archive
         loadedFromArchive = true
         offlineArchiveMode = true
@@ -28883,7 +29119,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         guard novelGateHost != nil else { return }
         controller.addUserScript(
             NovelLinkDetector.styleUserScript(
-                settings: NovelStore.shared.settings))
+                settings: NovelStore.shared.settings,
+                applyBackground: showingNovelText))
     }
 
     /// Reinstalls the user scripts with the
@@ -29210,6 +29447,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         restoreOnlineAfterArchiveDisplay = false
         showingFailureContent = false
         showingNovelText = true
+        updateWebViewBackgroundForDisplay()
         loadedFromArchive = true
         archivePageURL = pageURL
         // The body-text HTML is a local display
@@ -29871,8 +30109,9 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                             text.record,
                             pageURL: text.pageURL,
                             showImages: NovelStore.shared
-                                .openingTextShowsImages(
-                                    for: item))
+                                .displayDecision(
+                                    for: item)
+                                .showsImages)
                     } else if outcome == .saveFailed,
                               self.beginDisplayExtraction(
                                   pageURL: targetURL) {
@@ -30069,9 +30308,11 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
 
     /// The registration was saved from this
     /// preview screen: from here the page is the
-    /// registered site's page. It stays in page
-    /// display for this screen; the opening-display
-    /// settings apply from the next opening.
+    /// registered site's page, and the display
+    /// settings decide from this moment. The
+    /// controller raises the gate and finishes
+    /// the decision once the shown page is
+    /// saved.
     func convertToRegistered(
         _ item: LinkItem,
         shownBelongsToRegistration: Bool = true
@@ -30083,7 +30324,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         allowArchive = true
         url = item.url
         itemTitle = item.title
-        novelTextPriority = false
+        novelTextPriority = NovelStore.shared
+            .displayDecision(for: item).isText
         pendingNetworkCheck = false
         if let pageURL = webView.url,
            pageURL.scheme == "http"
@@ -30151,6 +30393,24 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         clearPendingExtractionFailureMessage(
             unlessShowing: saved.pageURL)
         archiveFallbackAttempted = true
+        // Recovery from a failed saved-page load
+        // goes through the same display decision
+        // as every entrance: text held shows as
+        // text, no text yet extracts under the
+        // gate, and only a finished extraction
+        // with no text shows this HTML as the
+        // page. The HTML is never put straight
+        // on screen under a text choice.
+        let decision = currentDisplayDecision(
+            pageURL: saved.pageURL)
+        if decision.isText,
+           let text = groupSavedNovelText(
+               expectedURL: saved.pageURL) {
+            return showSavedNovelText(
+                text.record, url: text.pageURL,
+                restoreOnlineAfterDisplay: false,
+                decision: decision)
+        }
         pageOrigin = .archive
         loadedFromArchive = true
         offlineArchiveMode = true
@@ -30158,10 +30418,31 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         isLoading = true
         loadFailed = false
         needsAccessPrompt = false
+        showingNovelText = false
+        showingFailureContent = false
+        archivePageURL = saved.pageURL
+        updateWebViewBackgroundForDisplay()
         installStorageBridge(for: saved.pageURL)
         supersedeDisplayCoverIfCovered()
-        issueLoad(webView.loadHTMLString(
-            html, baseURL: saved.pageURL))
+        if decision.isText {
+            // Gate first, HTML load under it:
+            // extraction decides before anything
+            // of the page shows.
+            beginDisplayCover()
+            issueLoad(webView.loadHTMLString(
+                html, baseURL: saved.pageURL))
+            if !beginDisplayExtraction(
+                pageURL: saved.pageURL,
+                showReasonOnNoText: true) {
+                endDisplayCover()
+                showTransientMessage(
+                    "このページの本文テキストは"
+                        + "抽出されていません")
+            }
+        } else {
+            issueLoad(webView.loadHTMLString(
+                html, baseURL: saved.pageURL))
+        }
         return true
     }
 
@@ -30177,15 +30458,14 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// the caller decides whether to fetch.
     @discardableResult
     func showSavedPageIfHeld(
-        url: URL, preferNovelText: Bool? = nil
+        url: URL
     ) -> Bool {
         guard savedPageOwnerID(for: url) != nil
         else { return false }
         return loadSavedPage(
             url: url,
             restoreOnlineAfterDisplay:
-                !offlineArchiveMode,
-            preferNovelText: preferNovelText)
+                !offlineArchiveMode)
     }
 
     /// Fetches an unsaved page an explicit move
@@ -30202,6 +30482,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         displayLoadGeneration += 1
         restoreOnlineAfterArchiveDisplay = false
         showingNovelText = false
+        updateWebViewBackgroundForDisplay()
         loadedFromArchive = false
         offlineArchiveMode = false
         archiveFallback = nil
@@ -30227,18 +30508,20 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     @discardableResult
     func loadSavedPage(
         url: URL, ownerID: UUID? = nil,
-        restoreOnlineAfterDisplay: Bool = false,
-        preferNovelText: Bool? = nil
+        restoreOnlineAfterDisplay: Bool = false
     ) -> Bool {
         clearPendingExtractionFailureMessage(
             unlessShowing: url)
         endNetworkActivity()
-        // Every entrance shows the chosen display
-        // method unless a caller names one: a
-        // tapped link, back / forward and a new
-        // window all read the session priority.
-        let preferNovelText = preferNovelText
-            ?? novelTextPriority
+        // Every entrance decides from the
+        // settings at this moment, through the
+        // one decision: a tapped link, back /
+        // forward, a new window and an episode
+        // move alike. No caller names a form.
+        let decision = currentDisplayDecision(
+            pageURL: url)
+        novelTextPriority = decision.isText
+        let preferNovelText = decision.isText
         // Body-text display carries across episode
         // moves: when the caller is in text
         // display and a record is held, show the
@@ -30258,7 +30541,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             return displaySavedPage(
                 url: url, saved: nil,
                 novelText: record,
-                preferNovelText: preferNovelText,
+                decision: decision,
                 restoreOnlineAfterDisplay:
                     restoreOnlineAfterDisplay)
         }
@@ -30275,7 +30558,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         return displaySavedPage(
             url: url, saved: saved,
             novelText: record,
-            preferNovelText: preferNovelText,
+            decision: decision,
             restoreOnlineAfterDisplay:
                 restoreOnlineAfterDisplay)
     }
@@ -30303,18 +30586,17 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         url: URL,
         saved: (data: Data, pageURL: URL)?,
         novelText: NovelExtractedPage?,
-        preferNovelText: Bool,
+        decision: NovelDisplayDecision,
         restoreOnlineAfterDisplay: Bool,
-        isOpeningDisplay: Bool = false,
-        novelTextShowImages: Bool? = nil
+        isOpeningDisplay: Bool = false
     ) -> Bool {
-        if preferNovelText, let novelText {
+        if decision.isText, let novelText {
             return showSavedNovelText(
                 novelText, url: url,
                 restoreOnlineAfterDisplay:
                     restoreOnlineAfterDisplay,
                 isOpeningDisplay: isOpeningDisplay,
-                openingShowImages: novelTextShowImages)
+                decision: decision)
         }
         guard let saved else {
             guard let novelText else { return false }
@@ -30323,14 +30605,14 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 restoreOnlineAfterDisplay:
                     restoreOnlineAfterDisplay,
                 isOpeningDisplay: isOpeningDisplay,
-                openingShowImages: novelTextShowImages)
+                decision: decision)
         }
         let shown = showSavedArchive(
             saved,
             restoreOnlineAfterDisplay:
                 restoreOnlineAfterDisplay,
             isOpeningDisplay: isOpeningDisplay)
-        if shown, preferNovelText {
+        if shown, decision.isText {
             // No text record is held: extraction
             // from the saved data decides, under
             // the gate, before anything shows.
@@ -30348,7 +30630,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         _ record: NovelExtractedPage, url: URL,
         restoreOnlineAfterDisplay: Bool,
         isOpeningDisplay: Bool = false,
-        openingShowImages: Bool? = nil
+        decision: NovelDisplayDecision? = nil
     ) -> Bool {
         clearPendingExtractionFailureMessage(
             unlessShowing: url)
@@ -30371,16 +30653,12 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         isLoading = true
         showingFailureContent = false
         showingNovelText = true
-        // Opening decides the images from the
-        // item being opened, as it always did;
-        // every other entrance reads the
-        // registration, as it always did.
-        let showImages = openingShowImages
-            ?? NovelStore.shared
-                .registration(for: itemID).map {
-                    NovelStore.shared
-                        .openingTextShowsImages(for: $0)
-                } ?? true
+        // Images come from the same decision as
+        // the form, read at deciding time.
+        let showImages = (decision
+            ?? currentDisplayDecision(pageURL: url))
+            .showsImages
+        updateWebViewBackgroundForDisplay()
         let issueDisplayLoad = { [weak self] in
             guard let self,
                   self.displayLoadGeneration
@@ -30426,6 +30704,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             restoreOnlineAfterDisplay
         showingFailureContent = false
         showingNovelText = false
+        updateWebViewBackgroundForDisplay()
         pageOrigin = .archive
         loadedFromArchive = true
         offlineArchiveMode = true
@@ -30492,7 +30771,10 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         // can be shown: with body text chosen, a
         // held text record shows even when the
         // page data is also held.
-        if novelTextPriority,
+        let decision = currentDisplayDecision(
+            pageURL: targetURL)
+        novelTextPriority = decision.isText
+        if decision.isText,
            let novelText = groupSavedNovelText(
                expectedURL: targetURL) {
             savedPageFallbackAttempted = true
@@ -30517,11 +30799,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             if let message {
                 showTransientMessage(message)
             }
-            let showImages = NovelStore.shared
-                .registration(for: itemID).map {
-                    NovelStore.shared
-                        .openingTextShowsImages(for: $0)
-                } ?? true
+            let showImages = decision.showsImages
+            updateWebViewBackgroundForDisplay()
             installStorageBridge(for: novelText.pageURL)
             supersedeDisplayCoverIfCovered()
             issueLoad(webView.loadHTMLString(
@@ -30560,11 +30839,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             if let message {
                 showTransientMessage(message)
             }
-            let showImages = NovelStore.shared
-                .registration(for: itemID).map {
-                    NovelStore.shared
-                        .openingTextShowsImages(for: $0)
-                } ?? true
+            let showImages = decision.showsImages
+            updateWebViewBackgroundForDisplay()
             installStorageBridge(for: novelText.pageURL)
             supersedeDisplayCoverIfCovered()
             issueLoad(webView.loadHTMLString(
@@ -30602,7 +30878,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         installStorageBridge(for: saved.pageURL)
         supersedeDisplayCoverIfCovered()
         issueLoad(webView.load(saved.data, mimeType: "application/x-webarchive", characterEncodingName: "utf-8", baseURL: saved.pageURL))
-        if novelTextPriority {
+        if decision.isText {
             beginDisplayExtraction(
                 pageURL: saved.pageURL)
         }
@@ -31247,7 +31523,7 @@ struct BrowserView: View {
     }
 
     private func shownPage() -> WebPage {
-        if unregisteredPreview != nil {
+        if isUnregisteredPreview {
             return session.previewPage(
                 for: currentItem,
                 globalPageZoom: globalPageZoom,
@@ -31357,6 +31633,7 @@ struct BrowserView: View {
             }
         session.adoptPreviewPage(
             saved,
+            timing: effectiveTiming(saved),
             shownBelongsToRegistration:
                 shownBelongsToRegistration,
             onChecked: onChecked)
@@ -31382,6 +31659,8 @@ struct BrowserView: View {
                 if shownBelongsToRegistration {
                     novelController
                         .recordShownPageAfterRegistration()
+                    novelController
+                        .finishRegistrationDisplay()
                 }
                 session.requestDisplayUpdateCheck(
                     saved,
@@ -31441,8 +31720,9 @@ struct BrowserView: View {
             novelController.start(
                 item: currentItem, page: shownPage(),
                 isUnregisteredPreview: isPreview,
-                forcePageDisplay:
-                    unregisteredPreview != nil)
+                scene: isPreview
+                    ? .unregisteredBrowsing
+                    : .reading)
         } else {
             novelController.stop(
                 save: !isUnregisteredPreview)
@@ -31823,7 +32103,25 @@ struct BrowserView: View {
                 let groupInfo = editGroupInfo(item)
                 LinkEditView(
                     item: item, categories: editCategories,
-                    onSave: { onUpdateItem($0) },
+                    onSave: { saved in
+                        onUpdateItem(saved)
+                        // Editing from the reading
+                        // screen: a display-switch
+                        // change applies to the page
+                        // being read when the edit
+                        // returns. Other edits leave
+                        // the shown display as it is.
+                        if saved.id == currentItem.id,
+                           saved.novelOpeningDisplay
+                               != item
+                                   .novelOpeningDisplay,
+                           novelStore.isNovel(saved),
+                           !isUnregisteredPreview {
+                            novelController
+                                .applyDisplaySwitch(
+                                    item: saved)
+                        }
+                    },
                     onCardChanged: onCardChanged,
                     otherRegistrationsDeleteScope:
                         groupInfo.0,
@@ -32616,7 +32914,8 @@ private struct BrowserSiteMenuView: View, Equatable {
                                     switch outcome {
                                     case .saved(_):
                                         if controller
-                                            .isTextDisplay {
+                                            .currentDisplayDecision()
+                                            .isText {
                                             // The re-fetched
                                             // episode's
                                             // extraction

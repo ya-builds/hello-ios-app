@@ -654,7 +654,8 @@ enum BackgroundSiteChecker {
             "一括開始 種別=裏全更新 機会=裏処理 対象=\(targets.count)")
         guard !targets.isEmpty else {
             PageDiagnostic.record(
-                "一括終了 種別=裏全更新 機会=裏処理 対象=0")
+                "一括終了 種別=裏全更新 機会=裏処理 対象=0"
+                    + " 新規保存ページ=0")
             // No site to check, but queued saved pages due
             // at this update opportunity are still fetched.
             await BackgroundDiagnosticRun.$current
@@ -705,6 +706,9 @@ enum BackgroundSiteChecker {
         var checkQueuedCount = 0
         var checkFailedCount = 0
         var checkSkippedCount = 0
+        var failureReasonCounts:
+            [UpdateFailureReason: Int] = [:]
+        var newSavedPageCount = 0
         diagnostic.stage(
             "サイト確認", result: "開始",
             counts: "対象=\(targets.count)")
@@ -837,8 +841,10 @@ enum BackgroundSiteChecker {
                                     outcome.skipped += 1
                                 case .skippedUpdating:
                                     outcome.skipped += 1
-                                case .failed:
+                                case .failed(let reason):
                                     outcome.failed += 1
+                                    outcome.failureReasons[
+                                        reason, default: 0] += 1
                                 }
                                 // This site's prefetch,
                                 // right after its check
@@ -874,6 +880,20 @@ enum BackgroundSiteChecker {
                                             in: prefetchSession,
                                             budget: budget)
                                 }
+                                let budgetDone =
+                                    await MainActor.run {
+                                        budget.done
+                                    }
+                                outcome.newSavedPages +=
+                                    budgetDone
+                                if let prefetchSession {
+                                    await NovelPrefetchCoordinator
+                                        .shared
+                                        .noteNewSavedPages(
+                                            prefetchSession,
+                                            itemID: item.id,
+                                            done: budgetDone)
+                                }
                                 await MainActor.run {
                                     SiteUpdateActivityCenter
                                         .shared.finish(workID)
@@ -897,6 +917,13 @@ enum BackgroundSiteChecker {
                             checkQueuedCount += outcome.queued
                             checkFailedCount += outcome.failed
                             checkSkippedCount += outcome.skipped
+                            for (reason, count)
+                                in outcome.failureReasons {
+                                failureReasonCounts[
+                                    reason, default: 0] += count
+                            }
+                            newSavedPageCount +=
+                                outcome.newSavedPages
                         }
                     }
                 }
@@ -949,8 +976,12 @@ enum BackgroundSiteChecker {
                 + "\(firstCheckBox.seconds(from: runStartedAt))"
                 + " 開始=\(startedCount) 成功=\(checkedCount)"
                 + " 失敗=\(checkFailedCount)"
+                + UpdateFailureReason.breakdownSuffix(
+                    failed: checkFailedCount,
+                    counts: failureReasonCounts)
                 + " 見送り=\(checkSkippedCount)"
-                + " 未開始=\(targets.count - startedCount)")
+                + " 未開始=\(targets.count - startedCount)"
+                + " 新規保存ページ=\(newSavedPageCount)")
         if checkQueuedCount > 0 {
             diagnostic.stage(
                 "抽出判定", result: "判定待ち",
@@ -977,7 +1008,8 @@ enum BackgroundSiteChecker {
     /// 見送り, never a failure), or failed.
     private enum CheckOutcome: Equatable {
         case confirmed, queued, skipped
-        case skippedUpdating, failed
+        case skippedUpdating
+        case failed(UpdateFailureReason)
     }
 
     /// One host lane's tally for the diagnostic:
@@ -988,6 +1020,8 @@ enum BackgroundSiteChecker {
         var queued = 0
         var skipped = 0
         var failed = 0
+        var failureReasons: [UpdateFailureReason: Int] = [:]
+        var newSavedPages = 0
     }
 
     private static func checkOne(
@@ -1013,10 +1047,12 @@ enum BackgroundSiteChecker {
             SiteCheckMarkStore.release(
                 item.id, token: markToken)
         }
-        guard let url = item.url else { return .failed }
+        guard let url = item.url
+        else { return .failed(.other) }
         guard let cap = UpdateDeadline.timeout(
             configured: perSiteTimeout,
-            deadline: deadline), cap > 1 else { return .failed }
+            deadline: deadline), cap > 1
+        else { return .failed(.timeLimit) }
 
         let outcome: CheckOutcome = await withTaskGroup(
             of: CheckOutcome.self
@@ -1033,9 +1069,10 @@ enum BackgroundSiteChecker {
             }
             group.addTask {
                 try? await Task.sleep(for: .seconds(cap))
-                return .failed
+                return .failed(.timeLimit)
             }
-            let first = await group.next() ?? .failed
+            let first = await group.next()
+                ?? .failed(.other)
             group.cancelAll()
             return first
         }
@@ -1044,7 +1081,7 @@ enum BackgroundSiteChecker {
         // next run moves on to other sites. A queued
         // judgement is neither: its result is not
         // decided yet.
-        if outcome == .failed {
+        if case .failed = outcome {
             recordFailure(item.id)
         }
         return outcome
@@ -1109,12 +1146,14 @@ enum BackgroundSiteChecker {
                         itemID: item.id, checkedAt: nil,
                         broken: broken)
                 }
-                return .failed
+                return .failed(
+                    outcome.failureReason ?? .other)
             }
         }
         guard let headTimeout = UpdateDeadline.timeout(
             configured: perSiteTimeout,
-            deadline: deadline) else { return .failed }
+            deadline: deadline)
+        else { return .failed(.timeLimit) }
         var request = URLRequest(url: url, timeoutInterval: headTimeout)
         request.httpMethod = "HEAD"
         request.cachePolicy = .reloadIgnoringLocalCacheData
@@ -1126,7 +1165,8 @@ enum BackgroundSiteChecker {
             if http.statusCode == 405 || http.statusCode == 501 {
                 guard let getTimeout = UpdateDeadline.timeout(
                     configured: perSiteTimeout,
-                    deadline: deadline) else { return .failed }
+                    deadline: deadline)
+                else { return .failed(.timeLimit) }
                 var getRequest = URLRequest(url: url, timeoutInterval: getTimeout)
                 getRequest.httpMethod = "GET"
                 getRequest.cachePolicy = .reloadIgnoringLocalCacheData
@@ -1137,7 +1177,11 @@ enum BackgroundSiteChecker {
                 }
             }
         }
-        guard let statusCode else { return .failed }
+        guard let statusCode else {
+            return .failed(
+                Date() >= deadline
+                    ? .timeLimit : .fetchFailure)
+        }
         let broken = UpdateLinkBrokenJudgement
             .isBroken(statusCode: statusCode)
         guard !UpdateLinkBrokenJudgement
@@ -1151,7 +1195,7 @@ enum BackgroundSiteChecker {
                     itemID: item.id, checkedAt: nil,
                     broken: broken)
             }
-            return .failed
+            return .failed(.errorResponse)
         }
         applyResult(itemID: item.id, checkedAt: Date(), broken: false)
         clearFailure(item.id)

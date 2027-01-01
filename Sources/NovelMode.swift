@@ -175,10 +175,41 @@ enum NovelOpeningDisplay: String, Codable,
     /// carries its kept images. Page display says
     /// nothing about images; the caller decides
     /// that case (see
-    /// NovelStore.openingTextShowsImages).
+    /// NovelStore.displayDecision).
     var showsImages: Bool {
         self == .textWithImages
     }
+}
+
+/// The scene a page is shown in. Display is
+/// decided by scene first: reading a registered
+/// novel follows the display settings, while
+/// unregistered web surfing and the domain
+/// settings confirmation browser are page
+/// display whatever the settings say. An
+/// unregistered page is not necessarily a page
+/// about to be registered — searching the site,
+/// tapping another novel and opening another
+/// domain all happen in that scene.
+enum NovelDisplayScene {
+    case reading
+    case unregisteredBrowsing
+    case domainConfirmation
+}
+
+/// The one display decision every entrance
+/// reads: which form is chosen, and whether
+/// body text under that choice shows its kept
+/// images. Decided once, in
+/// `NovelStore.displayDecision`, so the form
+/// and the images never come from different
+/// readings of the settings.
+struct NovelDisplayDecision {
+    let choice: NovelOpeningDisplay
+    let showsImages: Bool
+    var isText: Bool { choice.isText }
+    static let page = NovelDisplayDecision(
+        choice: .page, showsImages: true)
 }
 
 /// Which update occasion a prefetch count applies
@@ -188,6 +219,78 @@ enum NovelPrefetchContext {
     case batch
     case bulk
     case individual
+}
+
+/// Why one site's update check failed, for the
+/// diagnostic's one-line breakdown. The screen
+/// bulk update and the background update share
+/// this one classification; a site contributes
+/// exactly one reason, decided where its check
+/// actually stopped. A walk to an undetermined
+/// reading position and a contents-only first
+/// episode resolution keep their stage's reason
+/// whatever stopped them inside the stage.
+enum UpdateFailureReason: Equatable, CaseIterable {
+    case readingPosition
+    case contents
+    case timeLimit
+    case fetchFailure
+    case errorResponse
+    case login
+    case prefetchSaveFailure
+    case stopped
+    case other
+
+    var label: String {
+        switch self {
+        case .readingPosition: return "続き位置確定"
+        case .contents: return "目次確定"
+        case .timeLimit: return "時間切れ"
+        case .fetchFailure: return "取得失敗"
+        case .errorResponse: return "エラー応答"
+        case .login: return "ログイン判定"
+        case .prefetchSaveFailure:
+            return "先取り保存失敗"
+        case .stopped: return "停止"
+        case .other: return "その他"
+        }
+    }
+
+    /// The parenthesised breakdown after a
+    /// failure count, in the fixed order above,
+    /// omitting zero reasons. Any shortfall
+    /// against the failure count is その他, so
+    /// the reasons always add up to the count;
+    /// an excess is trimmed from その他 first,
+    /// then from the last reasons, for the same
+    /// guarantee if a caller double-counted.
+    static func breakdownSuffix(
+        failed: Int, counts: [UpdateFailureReason: Int]
+    ) -> String {
+        guard failed > 0 else { return "" }
+        var counts = counts.filter { $0.value > 0 }
+        var total = counts.values.reduce(0, +)
+        if total < failed {
+            counts[.other, default: 0] += failed - total
+            total = failed
+        }
+        if total > failed {
+            var excess = total - failed
+            for reason in allCases.reversed() {
+                guard excess > 0 else { break }
+                let cut = min(excess, counts[reason] ?? 0)
+                counts[reason, default: 0] -= cut
+                excess -= cut
+            }
+        }
+        let parts = allCases.compactMap { reason in
+            (counts[reason] ?? 0) > 0
+                ? "\(reason.label)\(counts[reason] ?? 0)"
+                : nil
+        }
+        return parts.isEmpty
+            ? "" : "（" + parts.joined(separator: "・") + "）"
+    }
 }
 
 /// The one episode-fetch budget for one site's
@@ -6087,7 +6190,7 @@ final class NovelStore: ObservableObject {
     /// when the domain never chose). The menu switch
     /// while reading is separate and never writes
     /// either setting.
-    func openingDisplay(
+    private func openingDisplayChoice(
         for item: LinkItem
     ) -> NovelOpeningDisplay {
         if let raw = item.novelOpeningDisplay,
@@ -6114,7 +6217,7 @@ final class NovelStore: ObservableObject {
     /// says nothing about images, so the older
     /// value decides there too, for the menu
     /// switch into body text while reading.
-    func openingTextShowsImages(
+    private func openingTextShowsImagesChoice(
         for item: LinkItem
     ) -> Bool {
         if let raw = item.novelOpeningDisplay,
@@ -6131,6 +6234,31 @@ final class NovelStore: ObservableObject {
             return false
         }
         return item.novelShowImages ?? true
+    }
+
+    /// The one display decision for a site in a
+    /// scene: the form and the image choice read
+    /// together from the same settings, at the
+    /// moment of deciding. Every entrance —
+    /// opening, a retained screen shown again,
+    /// an episode move, the display switch,
+    /// registration, a saved-page recovery —
+    /// reads this and nothing else for which
+    /// form to show. Scenes other than reading
+    /// are page display by scene, not by
+    /// ignoring a setting.
+    func displayDecision(
+        for item: LinkItem,
+        scene: NovelDisplayScene = .reading
+    ) -> NovelDisplayDecision {
+        guard scene == .reading else {
+            return .page
+        }
+        return NovelDisplayDecision(
+            choice: openingDisplayChoice(for: item),
+            showsImages:
+                openingTextShowsImagesChoice(
+                    for: item))
     }
 
     /// Adds the initial domains that are not registered
@@ -7064,6 +7192,12 @@ final class NovelStore: ObservableObject {
         /// Nil for ordinary failures, which the
         /// update result counts as 失敗.
         var failureMessage: String? = nil
+        /// The diagnostic failure classification,
+        /// set on every `.failed` outcome the
+        /// check itself decides. Nil only where
+        /// an older construction site did not
+        /// classify; callers count that as その他.
+        var failureReason: UpdateFailureReason? = nil
     }
 
     /// How an update check was entered. A manual
@@ -7218,7 +7352,8 @@ final class NovelStore: ObservableObject {
         // instead of putting the page back.
         let saveToken = PageArchiveStore.saveToken()
         let failed = NovelUpdateCheckOutcome(
-            kind: .failed, isLinkBroken: nil)
+            kind: .failed, isLinkBroken: nil,
+            failureReason: .other)
         guard isNovel(item),
               let initialTargetURL =
                   updateCheckTargetURL(for: item),
@@ -7284,7 +7419,8 @@ final class NovelStore: ObservableObject {
                 return NovelUpdateCheckOutcome(
                     kind: .failed, isLinkBroken: nil,
                     failureMessage:
-                        resolution.failureMessage)
+                        resolution.failureMessage,
+                    failureReason: .contents)
             }
             item = resolution.item
         }
@@ -7376,7 +7512,9 @@ final class NovelStore: ObservableObject {
                         + " 辿った=\(walked)"
                         + " 取得=\(fetched) 結果=途中")
                 onSiteAccessFinished?()
-                return failed
+                return NovelUpdateCheckOutcome(
+                    kind: .failed, isLinkBroken: nil,
+                    failureReason: .readingPosition)
             case .budgetReached(
                 let fetched, let walked):
                 PageDiagnostic.record(
@@ -7407,7 +7545,8 @@ final class NovelStore: ObservableObject {
                     isLinkBroken: statusCode.flatMap {
                         UpdateLinkBrokenJudgement
                             .isBroken(statusCode: $0)
-                    })
+                    },
+                    failureReason: .readingPosition)
             }
         } else if displayMayFetch == false {
             // Nothing to decide without fetching,
@@ -7580,8 +7719,13 @@ final class NovelStore: ObservableObject {
         saveToken: PageArchiveStore.SaveToken,
         onSiteAccessFinished: (() -> Void)? = nil
     ) async -> NovelUpdateCheckOutcome {
-        let failed = NovelUpdateCheckOutcome(
-            kind: .failed, isLinkBroken: nil)
+        func failed(
+            _ reason: UpdateFailureReason
+        ) -> NovelUpdateCheckOutcome {
+            NovelUpdateCheckOutcome(
+                kind: .failed, isLinkBroken: nil,
+                failureReason: reason)
+        }
         var siteAccessFinished = false
         func finishSiteAccess() {
             guard !siteAccessFinished else { return }
@@ -7595,7 +7739,7 @@ final class NovelStore: ObservableObject {
                 isContentsURL($0, for: item) ? nil : $0
             }
         guard let gateHost = targetURL.host
-        else { return failed }
+        else { return failed(.other) }
         func isCurrentGeneration() -> Bool {
             updateCheckGenerations[key] == generation
         }
@@ -7607,7 +7751,12 @@ final class NovelStore: ObservableObject {
                 priority: fetchPriority, mode: mode,
                 deadline: deadline, siteID: item.id,
                 accessKind: .update)
-        else { return failed }
+        else {
+            return failed(
+                Task.isCancelled ? .stopped
+                    : (deadline.map { Date() >= $0 }
+                        == true ? .timeLimit : .other))
+        }
         var gateReleased = false
         func releaseGate() {
             guard !gateReleased else { return }
@@ -7617,7 +7766,8 @@ final class NovelStore: ObservableObject {
             finishSiteAccess()
         }
         defer { releaseGate() }
-        guard !Task.isCancelled else { return failed }
+        guard !Task.isCancelled
+        else { return failed(.stopped) }
 
         // What is held for the checked page, before
         // fetching. Missing size/hash records are
@@ -7781,7 +7931,8 @@ final class NovelStore: ObservableObject {
                 .updateCheckSeconds)
         guard let timeout = UpdateDeadline.timeout(
             configured: configuredTimeout,
-            deadline: deadline) else { return failed }
+            deadline: deadline)
+        else { return failed(.timeLimit) }
         // The one fetch. The archive is captured
         // unsaved: nothing is overwritten until the
         // queued judgement says the page changed.
@@ -7798,19 +7949,28 @@ final class NovelStore: ObservableObject {
                     && !Task.isCancelled
                     && isCurrentGeneration()
             })
-        else { return failed }
-        guard !Task.isCancelled else { return failed }
+        else {
+            return failed(
+                Task.isCancelled ? .stopped
+                    : (deadline.map { Date() >= $0 }
+                        == true
+                        ? .timeLimit : .fetchFailure))
+        }
+        guard !Task.isCancelled
+        else { return failed(.stopped) }
         if let statusCode = loaded.statusCode,
            UpdateLinkBrokenJudgement.isErrorStatus(statusCode) {
             return NovelUpdateCheckOutcome(
                 kind: .failed,
                 isLinkBroken: UpdateLinkBrokenJudgement
-                    .isBroken(statusCode: statusCode))
+                    .isBroken(statusCode: statusCode),
+                failureReason: .errorResponse)
         }
         guard let archiveData = loaded.archiveData
         else {
             return NovelUpdateCheckOutcome(
-                kind: .failed, isLinkBroken: false)
+                kind: .failed, isLinkBroken: false,
+                failureReason: .fetchFailure)
         }
         // Taking the HTML out of the archive, the
         // login judgement over it and its
@@ -7851,7 +8011,8 @@ final class NovelStore: ObservableObject {
               let htmlFingerprint = fetched.fingerprint
         else {
             return NovelUpdateCheckOutcome(
-                kind: .failed, isLinkBroken: false)
+                kind: .failed, isLinkBroken: false,
+                failureReason: .fetchFailure)
         }
         LoginPageDetector.recordDiagnostic(
             url: loaded.finalURL,
@@ -7859,12 +8020,12 @@ final class NovelStore: ObservableObject {
             entrance: PageArchiveStore.SaveOrigin
                 .autoUpdate.rawValue)
         guard !loginAssessment.isLikelyLoginPage else {
-            return failed
+            return failed(.login)
         }
         guard isCurrentGeneration(),
               NovelDomainGate.isLeaseValid(
                   host: gateHost, token: gateToken)
-        else { return failed }
+        else { return failed(.stopped) }
         let judgement = await NovelLinkDetector
             .judgementOffMain(
                 html: html, currentURL: loaded.finalURL,
@@ -7877,7 +8038,7 @@ final class NovelStore: ObservableObject {
         // longer the one to queue or record.
         guard isCurrentGeneration(),
               !Task.isCancelled
-        else { return failed }
+        else { return failed(.stopped) }
         // Extraction and the changed-or-not
         // judgement are queued separately from the
         // site slot: stage the fetched archive,
@@ -7917,7 +8078,8 @@ final class NovelStore: ObservableObject {
             }).value
         else {
             return NovelUpdateCheckOutcome(
-                kind: .failed, isLinkBroken: false)
+                kind: .failed, isLinkBroken: false,
+                failureReason: .prefetchSaveFailure)
         }
         guard isCurrentGeneration(),
               PageArchiveStore.isCurrent(saveToken)
@@ -7929,7 +8091,7 @@ final class NovelStore: ObservableObject {
                     at: directory.appendingPathComponent(
                         staged))
             }
-            return failed
+            return failed(.stopped)
         }
         let job = NovelExtractionQueueStore.enqueue(
             NovelExtractionJob(
@@ -9770,20 +9932,38 @@ enum NovelLinkDetector {
     /// switching. The post-load apply stays for
     /// settings changed while reading.
     static func styleUserScript(
-        settings: NovelSettings
+        settings: NovelSettings,
+        applyBackground: Bool = false
     ) -> WKUserScript {
         WKUserScript(
-            source: styleScript(settings: settings),
+            source: styleScript(
+                settings: settings,
+                applyBackground: applyBackground),
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true)
     }
 
-    static func styleScript(settings: NovelSettings) -> String {
+    /// The reading style for one shown form.
+    /// Font size applies to page display and
+    /// contents alike, as decided; the novel
+    /// background colour is for body-text
+    /// display only. Page display keeps the
+    /// site's own colours: applying the novel
+    /// background to html/body alone left inner
+    /// containers in the site's colours, and
+    /// light text on a light container read as
+    /// washed out.
+    static func styleScript(
+        settings: NovelSettings,
+        applyBackground: Bool = false
+    ) -> String {
         let percent = Int((settings.fontScale * 100).rounded())
-        let background =
-            settings.backgroundHex?.background ?? ""
-        let foreground =
-            settings.backgroundHex?.foreground ?? ""
+        let background = applyBackground
+            ? settings.backgroundHex?.background ?? ""
+            : ""
+        let foreground = applyBackground
+            ? settings.backgroundHex?.foreground ?? ""
+            : ""
         let colorRules = background.isEmpty ? "" : """
         html, body { background-color: \(background) !important; color: \(foreground) !important; }
         body p, body li { color: \(foreground) !important; }
@@ -10104,12 +10284,34 @@ final class NovelBrowserController: ObservableObject {
     /// `pageBelongsToRegistration`.
     private var shownPageDetachedFromRegistration =
         false
-    /// Page display for this screen regardless of
-    /// the opening-display settings: while
-    /// unregistered, and after registering from
-    /// that screen until it is closed and the site
-    /// is opened again.
-    private var forcePageDisplay = false
+    /// The scene this screen is in. Unregistered
+    /// web surfing is page display by scene;
+    /// registering ends that scene at once, and
+    /// the registered screen reads the display
+    /// settings from that moment.
+    private var displayScene:
+        NovelDisplayScene = .reading
+
+    /// Reads the one display decision for this
+    /// screen's scene and keeps the session
+    /// values (form, images, the page's
+    /// priority) in step with it. Every entrance
+    /// that decides a form goes through here,
+    /// so a setting changed since the last
+    /// decision applies and no entrance keeps a
+    /// stale reading.
+    @discardableResult
+    private func applyDisplayDecision(
+        for item: LinkItem
+    ) -> NovelDisplayDecision {
+        let decision = NovelStore.shared
+            .displayDecision(
+                for: item, scene: displayScene)
+        isTextDisplay = decision.isText
+        textShowsImages = decision.showsImages
+        page?.novelTextPriority = decision.isText
+        return decision
+    }
 
     private func requestDisplayCheck(_ item: LinkItem) {
         guard !isUnregisteredPreview else { return }
@@ -10147,6 +10349,18 @@ final class NovelBrowserController: ObservableObject {
     private var textShowsImages = true
 
     var currentItem: LinkItem? { item }
+
+    /// The display decision for this screen now,
+    /// for entrances outside the controller (the
+    /// site menu's explicit actions) so they read
+    /// the same one decision instead of a session
+    /// flag a menu result may have left behind.
+    func currentDisplayDecision()
+        -> NovelDisplayDecision {
+        guard let item else { return .page }
+        return NovelStore.shared.displayDecision(
+            for: item, scene: displayScene)
+    }
     var contentsURLs: [URL] {
         item.map { NovelStore.shared.contentsURLs(for: $0) }
             ?? []
@@ -10445,17 +10659,13 @@ final class NovelBrowserController: ObservableObject {
     func applyDisplaySwitch(item updated: LinkItem) {
         guard !isUnregisteredPreview,
               item?.id == updated.id else { return }
-        // An explicit switch ends the page-display
-        // pinning of the registration screen.
-        forcePageDisplay = false
+        displayScene = .reading
         item = updated
-        let display = NovelStore.shared
-            .openingDisplay(for: updated)
-        textShowsImages = NovelStore.shared
-            .openingTextShowsImages(for: updated)
+        let decision = applyDisplayDecision(
+            for: updated)
+        let display = decision.choice
         guard let page, let pageURL = currentPageURL
         else {
-            isTextDisplay = display.isText
             wake()
             return
         }
@@ -10512,13 +10722,21 @@ final class NovelBrowserController: ObservableObject {
             return
         }
         guard let record = currentNovelText else {
-            // Same: the recorded choice stays,
-            // this page shows as a page, and a
-            // later episode with text switches.
+            // No text yet is not the finished
+            // no-text state: extraction from the
+            // shown page or its saved copy runs
+            // under the gate (spinner only, the
+            // page display not left showing), and
+            // its result decides. Nothing is
+            // fetched for the switch itself; the
+            // update check behind it is the
+            // ordinary one. Only a finished
+            // extraction with no text shows this
+            // page as a page, with the reason,
+            // the recorded choice untouched.
             isTextDisplay = keepTextChoice
-            page.showTransientMessage(
-                "このページの本文テキストは"
-                    + "抽出されていません")
+            page.beginDisplayExtractionFromShownPage(
+                pageURL: pageURL)
             return
         }
         pendingTextScrollRatio =
@@ -10532,91 +10750,49 @@ final class NovelBrowserController: ObservableObject {
         wake()
     }
 
-    /// Page display / body-text display switch,
-    /// kept for showing held text after a menu
-    /// action (HTML削除 / テキスト抽出): the
-    /// reading menu itself switches through
-    /// 表示切替. Without an extraction the page
-    /// stays and the reason is shown; a text-only
-    /// page cannot go back to page data it no
-    /// longer holds.
-    func toggleTextDisplay() {
-        guard let page, let item else { return }
-        // Act on the page being shown, judged or not:
-        // waiting for the link judgement (scan) made
-        // this menu item silently do nothing while a
-        // page was still loading or its judgement had
-        // not run yet.
-        guard let pageURL = currentPageURL else {
-            page.showTransientMessage(
-                "ページの読み込みが終わっていないため、"
-                    + "表示を切り替えられません")
-            return
-        }
-        if !page.showingNovelText,
-           NovelStore.shared.isContentsURL(
-               pageURL, for: item) {
-            page.showTransientMessage(
-                "目次ページではテキスト表示に"
-                    + "切り替えられません")
-            return
-        }
-        // The shown display decides the direction,
-        // not the session flag: a text-only page can
-        // be on screen while the flag still says page
-        // display (before the first judgement), and
-        // switching "to text" then changed nothing.
-        if page.showingNovelText {
-            if switchToPageDisplay(
-                page: page, pageURL: pageURL) {
-                isTextDisplay = false
-                isBrowsingContents = false
-                // Judgement restarts for the page
-                // display; the loop may be waiting.
-                wake()
-            } else {
-                isTextDisplay = true
-                page.showTransientMessage(
-                    "ページデータは残っていないため、"
-                        + "本文テキストを表示しています")
-            }
-            return
-        }
-        // Failing to switch this page (no text
-        // held) must not cancel a text choice
-        // already in force: the next episode
-        // would then open as HTML and stay there,
-        // although text display is still chosen.
-        switchToTextDisplay(
-            page: page, pageURL: pageURL, item: item,
-            keepTextChoice: isTextDisplay)
-    }
-
     /// After the site menu deleted this page's HTML
     /// side, or re-extracted its text: show the held
-    /// body text (switching to it when the page itself
-    /// was shown, so the deleted HTML is not left on
-    /// screen to be saved again on leaving).
+    /// body text as this action's result, for this
+    /// page only (switching to it when the page
+    /// itself was shown, so the deleted HTML is not
+    /// left on screen to be saved again on leaving).
+    /// The session display decision is untouched:
+    /// the next episode move or reopening decides
+    /// from the settings again, so an explicit
+    /// action's result never carries its form into
+    /// later pages.
     func showHeldTextAfterMenuAction() {
-        if page?.showingNovelText == true {
-            reloadTextDisplay()
-        } else {
-            toggleTextDisplay()
+        guard let page, let item,
+              let pageURL = currentPageURL,
+              let record = currentNovelText else {
+            return
         }
+        let decision = NovelStore.shared
+            .displayDecision(for: item)
+        pendingTextScrollRatio =
+            scrollMetrics(page: page).ratio
+        pendingPageScrollRatio = nil
+        page.showNovelText(
+            record, pageURL: pageURL,
+            showImages: decision.showsImages)
+        wake()
     }
 
     /// Re-shows the body text after the site's
     /// image-display setting changed, keeping the
     /// reading place by ratio.
     private func reloadTextDisplay() {
-        guard let page, let pageURL = currentPageURL,
+        guard let page, let item,
+              let pageURL = currentPageURL,
               page.showingNovelText,
               let record = currentNovelText else { return }
         pendingTextScrollRatio =
             scrollMetrics(page: page).ratio
         page.showNovelText(
             record, pageURL: pageURL,
-            showImages: textShowsImages)
+            showImages: NovelStore.shared
+                .displayDecision(for: item)
+                .showsImages)
         wake()
     }
 
@@ -11005,7 +11181,7 @@ final class NovelBrowserController: ObservableObject {
     /// decision itself handles it, and a page
     /// display choice is never overridden.
     private func showTextIfRecordArrived() {
-        guard !forcePageDisplay,
+        guard displayScene == .reading,
               let page, let item, let currentURL,
               isTextDisplay, isDetermined,
               links.isEpisodePage, !isBrowsingContents,
@@ -11059,13 +11235,13 @@ final class NovelBrowserController: ObservableObject {
     func start(
         item: LinkItem, page: WebPage,
         isUnregisteredPreview: Bool = false,
-        forcePageDisplay: Bool = false
+        scene: NovelDisplayScene = .reading
     ) {
         if self.item?.id == item.id, self.page === page, task != nil {
             self.isUnregisteredPreview =
                 isUnregisteredPreview
-            self.forcePageDisplay =
-                forcePageDisplay || isUnregisteredPreview
+            self.displayScene = isUnregisteredPreview
+                ? .unregisteredBrowsing : scene
             // A retained screen shown again is a
             // display entrance: the opening
             // display is re-read and applied to
@@ -11073,15 +11249,9 @@ final class NovelBrowserController: ObservableObject {
             // unified check runs behind it.
             self.item = item
             refreshHeldEpisodeNumbers()
-            isTextDisplay = self.forcePageDisplay
-                ? false
-                : NovelStore.shared
-                    .openingDisplay(for: item).isText
-            textShowsImages = NovelStore.shared
-                .openingTextShowsImages(for: item)
-            page.novelTextPriority = isTextDisplay
+            applyDisplayDecision(for: item)
             if currentURL != nil,
-               !self.forcePageDisplay {
+               self.displayScene == .reading {
                 applyOpeningDisplayToCurrentPage()
             }
             requestDisplayCheck(item)
@@ -11098,8 +11268,8 @@ final class NovelBrowserController: ObservableObject {
             page.shownPageDetachedFromRegistration
         self.isUnregisteredPreview =
             isUnregisteredPreview
-        self.forcePageDisplay =
-            forcePageDisplay || isUnregisteredPreview
+        self.displayScene = isUnregisteredPreview
+            ? .unregisteredBrowsing : scene
         self.item = item
         self.page = page
         refreshHeldEpisodeNumbers()
@@ -11127,12 +11297,7 @@ final class NovelBrowserController: ObservableObject {
         // still shows the page itself (the scan
         // only switches when a record is held), and
         // a text-only page shows its text as before.
-        isTextDisplay = self.forcePageDisplay
-            ? false
-            : NovelStore.shared
-                .openingDisplay(for: item).isText
-        textShowsImages = NovelStore.shared
-            .openingTextShowsImages(for: item)
+        applyDisplayDecision(for: item)
         pendingTextScrollRatio = nil
         pendingPageScrollRatio = nil
         pendingBaseShift = nil
@@ -11180,32 +11345,37 @@ final class NovelBrowserController: ObservableObject {
     }
 
     /// The registration was saved from the
-    /// unregistered preview screen. The same page
-    /// keeps showing in page display; when the
-    /// page being shown is a registered contents
-    /// page it is contents browsing, so the
-    /// reading position never moves to it and
-    /// 本文 returns to the base page.
+    /// unregistered preview screen. Registration
+    /// is a display entrance like any other, not
+    /// an exception: the browsing scene ends and
+    /// the display settings decide from this
+    /// moment. A shown contents page is contents
+    /// browsing (page display, reading position
+    /// unmoved, 本文 returns to the base page).
+    /// A shown episode under a text choice goes
+    /// under the gate at once — spinner only —
+    /// until the shown page is saved and its
+    /// extraction decides, in
+    /// `finishRegistrationDisplay`. A shown page
+    /// that is not part of the registration stays
+    /// as the browsing page it was until it
+    /// belongs; nothing is recorded from it.
     func didRegister(
         item: LinkItem, page: WebPage,
         shownIsContents: Bool,
         shownBelongsToRegistration: Bool = true
     ) {
         if self.item?.id != item.id || self.page !== page {
-            start(
-                item: item, page: page,
-                forcePageDisplay: true)
+            start(item: item, page: page)
         }
         isUnregisteredPreview = false
         shownPageDetachedFromRegistration =
             !shownBelongsToRegistration
-        forcePageDisplay = true
+        displayScene = .reading
         self.item = item
         refreshHeldEpisodeNumbers()
-        isTextDisplay = false
-        page.novelTextPriority = false
-        textShowsImages = NovelStore.shared
-            .openingTextShowsImages(for: item)
+        let decision = applyDisplayDecision(
+            for: item)
         let shownURL = currentPageURL
         if shownIsContents
             || shownURL.map({
@@ -11226,9 +11396,50 @@ final class NovelBrowserController: ObservableObject {
             isBrowsingContents = false
             isAtTop = false
             canReturnFromTop = false
+            if decision.isText,
+               shownBelongsToRegistration,
+               !page.showingNovelText {
+                page.beginDisplayCover()
+            }
         }
         updateCurrentEpisode()
         wake()
+    }
+
+    /// The shown page has been saved under the
+    /// new registration: finish the registration
+    /// display decision. Text held shows as
+    /// text; otherwise extraction from the saved
+    /// copy decides under the gate, and a
+    /// finished extraction with no text shows
+    /// the page with the reason. Contents
+    /// browsing and a detached shown page keep
+    /// the page they show.
+    func finishRegistrationDisplay() {
+        guard !isUnregisteredPreview,
+              !isBrowsingContents,
+              !shownPageDetachedFromRegistration,
+              let page, let item,
+              let pageURL = currentPageURL,
+              !NovelStore.shared.isContentsURL(
+                  pageURL, for: item)
+        else { return }
+        let decision = applyDisplayDecision(
+            for: item)
+        guard decision.isText,
+              !page.showingNovelText else { return }
+        if let record = currentNovelText {
+            pendingTextScrollRatio =
+                scrollMetrics(page: page).ratio
+            pendingPageScrollRatio = nil
+            page.showNovelText(
+                record, pageURL: pageURL,
+                showImages: decision.showsImages)
+            wake()
+            return
+        }
+        page.beginDisplayExtractionFromShownPage(
+            pageURL: pageURL)
     }
 
     /// Records the episode being read once the
@@ -11669,17 +11880,11 @@ final class NovelBrowserController: ObservableObject {
               let item, let url = entry.url else {
             return false
         }
-        isTextDisplay = forcePageDisplay
-            ? false
-            : NovelStore.shared
-                .openingDisplay(for: item).isText
-        textShowsImages = NovelStore.shared
-            .openingTextShowsImages(for: item)
+        // Choosing the episode already shown
+        // changes nothing: not a new display.
         if let currentURL,
            NovelLinkDetector.isSamePage(currentURL, url),
            links.isEpisodePage {
-            applyOpeningDisplayToCurrentPage()
-            requestDisplayCheck(item)
             return true
         }
         // Same judgement as every explicit move.
@@ -11713,7 +11918,13 @@ final class NovelBrowserController: ObservableObject {
     /// only the display may need to follow the
     /// opening-display settings.
     private func applyOpeningDisplayToCurrentPage() {
-        guard let page, let currentURL else { return }
+        guard let page, let currentURL, let item,
+              !page.isDisplayCovered,
+              !isBrowsingContents,
+              !shownPageDetachedFromRegistration,
+              !NovelStore.shared.isContentsURL(
+                  currentURL, for: item)
+        else { return }
         if isTextDisplay {
             if !page.showingNovelText {
                 if let record = currentNovelText {
@@ -11729,7 +11940,8 @@ final class NovelBrowserController: ObservableObject {
                     // the gate, before the page
                     // shows as the fallback.
                     page.beginDisplayExtraction(
-                        pageURL: currentURL)
+                        pageURL: currentURL,
+                        showReasonOnNoText: true)
                 }
             }
         } else if page.showingNovelText,
@@ -11749,6 +11961,15 @@ final class NovelBrowserController: ObservableObject {
         allowUnsavedFetch: Bool = false
     ) -> Bool {
         guard let url, let page, !page.isLoading else { return false }
+        // Every move to another page decides its
+        // form from the settings at this moment,
+        // through the one decision. An explicit
+        // menu action's result on the page being
+        // left, and any stale session reading,
+        // end here.
+        if let item {
+            applyDisplayDecision(for: item)
+        }
         // Offline saved-page display can only move to pages that are
         // saved. Starting the navigation anyway would be cancelled
         // by the page, and the rescan of the current page would
@@ -11797,9 +12018,7 @@ final class NovelBrowserController: ObservableObject {
             // a re-fetch. Only an unsaved page is
             // fetched here, through the page's own
             // navigation policy and fetch condition.
-            if !page.showSavedPageIfHeld(
-                    url: url,
-                    preferNovelText: self.isTextDisplay) {
+            if !page.showSavedPageIfHeld(url: url) {
                 if allowUnsavedFetch {
                     page.loadUnsavedPage(url: url)
                 } else {
@@ -11998,9 +12217,10 @@ final class NovelBrowserController: ObservableObject {
                 }
             }
         }
-        if page.showingNovelText, !forcePageDisplay,
+        if page.showingNovelText,
+           displayScene == .reading,
            NovelStore.shared
-               .openingDisplay(for: item).isText {
+               .displayDecision(for: item).isText {
             isTextDisplay = true
         }
         scannedURL = url
@@ -12317,7 +12537,7 @@ final class NovelBrowserController: ObservableObject {
 
     private func applyStyleIfNeeded(page: WebPage, force: Bool = false) async {
         let settings = NovelStore.shared.settings
-        let signature = "\(settings.fontScale)-\(settings.background)"
+        let signature = "\(settings.fontScale)-\(settings.background)-\(page.showingNovelText)"
         // Force means "a scan ran", not "restyle the
         // document being read": injecting the style
         // again shifts layout under the reader.
@@ -12330,7 +12550,7 @@ final class NovelBrowserController: ObservableObject {
         lastStyleSignature = signature
         lastStyledURL = url
         page.refreshNovelStyleUserScript()
-        _ = try? await page.webView.evaluateJavaScript(NovelLinkDetector.styleScript(settings: settings))
+        _ = try? await page.webView.evaluateJavaScript(NovelLinkDetector.styleScript(settings: settings, applyBackground: page.showingNovelText))
     }
 
     private func restoreScroll(page: WebPage, currentURL: URL, y: Double) async {
@@ -13469,6 +13689,22 @@ final class NovelPrefetchCoordinator: ObservableObject {
         fileprivate let plannedTargetCount: Int
         fileprivate var plannedTotal = 0
         fileprivate var standaloneDone: [UUID: Int] = [:]
+        /// Newly saved pages per site in this
+        /// run, noted by the caller from the
+        /// site's shared budget when its
+        /// check-then-prefetch unit ends. The
+        /// budget is the one count for the walk
+        /// and the prefetch together, so noting
+        /// its done here covers a walk whose
+        /// prefetch never ran (deadline, priority
+        /// wait) and an undetermined novel the
+        /// fetch condition kept out of prefetch,
+        /// without counting any page twice: one
+        /// entry per site, the largest done seen.
+        fileprivate var recordedDone: [UUID: Int] = [:]
+        /// Newly saved pages in the whole run,
+        /// settled by `finishRun`.
+        var newSavedPageCount = 0
         fileprivate var reporter:
             ((UUID, Int, Int) -> Void)?
         /// Novel works registered in this run.
@@ -13644,9 +13880,37 @@ final class NovelPrefetchCoordinator: ObservableObject {
     /// is recorded, and the sites that failed
     /// to keep a fetched page as the saved body
     /// are returned (see `bodyFailureIDs`).
+    /// Notes one site's newly saved pages in
+    /// this run from its shared budget (see
+    /// `RunSession.recordedDone`).
+    func noteNewSavedPages(
+        _ session: RunSession, itemID: UUID, done: Int
+    ) {
+        session.recordedDone[itemID] = max(
+            session.recordedDone[itemID] ?? 0, done)
+    }
+
     @discardableResult
     func finishRun(_ session: RunSession) -> Set<UUID> {
         let novels = session.novels
+        // Newly saved pages: the largest done
+        // seen per site across the caller's
+        // budget note, the finished progress and
+        // the standalone progress, summed over
+        // distinct sites. The walk and the
+        // prefetch share one budget, so its done
+        // already counts both together and a
+        // site appearing twice still counts once.
+        var doneBySite = session.recordedDone
+        for item in novels {
+            doneBySite[item.id] = max(
+                doneBySite[item.id] ?? 0,
+                finishedProgressDone[item.id] ?? 0,
+                progress[item.id]?.done ?? 0,
+                session.standaloneDone[item.id] ?? 0)
+        }
+        session.newSavedPageCount =
+            doneBySite.values.reduce(0, +)
         for item in novels {
             progressReporters[item.id] = nil
             finishedProgressDone[item.id] = nil
@@ -13659,7 +13923,8 @@ final class NovelPrefetchCoordinator: ObservableObject {
         PageDiagnostic.record(
             "一括終了 種別=先取り 機会=\(session.mode == .batch ? "裏処理" : "画面")"
                 + " 対象=\(session.plannedTargetCount)"
-                + " 開始対象=\(novels.count) 失敗=\(failures.count)")
+                + " 開始対象=\(novels.count) 失敗=\(failures.count)"
+                + " 新規保存ページ=\(session.newSavedPageCount)")
         let timedOut = Date() >= session.deadline
         session.diagnostic?.stage(
             "先取り",
@@ -13670,7 +13935,8 @@ final class NovelPrefetchCoordinator: ObservableObject {
                 ? "全体期限超過"
                 : (failures.isEmpty ? nil : "取得失敗"),
             counts: "対象=\(session.plannedTargetCount)"
-                + " 開始対象=\(novels.count) 失敗=\(failures.count)")
+                + " 開始対象=\(novels.count) 失敗=\(failures.count)"
+                + " 新規保存ページ=\(session.newSavedPageCount)")
         return failures
     }
 
