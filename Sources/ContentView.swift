@@ -799,6 +799,18 @@ struct TimingLineValues {
     }
 }
 
+extension Text {
+    /// 取消線は実績あり完了の名前だけ、という
+    /// 1つの判定。タスクとサイト、行とカードと
+    /// 予定一覧で同じ形にする。本棚の縦書きは
+    /// 薄く表示する今の形のままで、ここを通らない。
+    func completedNameStrikethrough(
+        _ isCompleted: Bool
+    ) -> Text {
+        strikethrough(isCompleted)
+    }
+}
+
 /// Clock text shared by the timing line and the
 /// schedule list's timeline, so both write the same
 /// form.
@@ -1161,9 +1173,15 @@ struct ScheduleTimingInput {
 
     /// Entries with a start time or an estimate gather
     /// at the top with a timeline; entries with neither
-    /// gather below without one.
+    /// gather below without one. A running or completed
+    /// entry with an actual start gathers above too,
+    /// even with no scheduled start and no estimate,
+    /// so its actual time shows at the right edge.
     var isUpper: Bool {
-        scheduledStart != nil || values.estimateMinutes != nil
+        scheduledStart != nil
+            || values.estimateMinutes != nil
+            || values.runningStartedAt != nil
+            || values.actualStartedAt != nil
     }
 }
 
@@ -1341,12 +1359,33 @@ enum ScheduleTimelineCalculator {
                     } ?? false,
                     endIsLate: endIsLate))
                 freeTimes.append(nil)
-            case .unstarted, .skipped:
+            case .skipped:
+                // 実績なし完了 (今日はやらない・期限切れ):
+                // the scheduled start and the estimate
+                // past it, exactly as scheduled — never
+                // shifted by the previous entry's end or
+                // by now, never red, and never shifting
+                // the next entry, the free time or the
+                // summary. No scheduled start, no
+                // timeline; no estimate, the start only.
+                // The row itself is dimmed, so these
+                // times read pale, with no strikethrough.
+                if let start = input.scheduledStart {
+                    timelines.append(ScheduleTimeline(
+                        start: start,
+                        end: values.estimateMinutes.map {
+                            start.addingTimeInterval(
+                                TimeInterval($0 * 60))
+                        }))
+                } else {
+                    timelines.append(nil)
+                }
+                freeTimes.append(nil)
+            case .unstarted:
                 let planned = plannedTimeline(
                     input: input, now: now, cursor: cursor)
                 var freeTime: ScheduleFreeTime?
-                if input.state == .unstarted,
-                   let lastEnd,
+                if let lastEnd,
                    let start = planned.start,
                    start > now,
                    start.timeIntervalSince(lastEnd)
@@ -1355,8 +1394,7 @@ enum ScheduleTimelineCalculator {
                     freeTime = ScheduleFreeTime(
                         start: lastEnd, end: start)
                 }
-                if input.state == .unstarted,
-                   let end = planned.end {
+                if let end = planned.end {
                     cursor = end
                     lastEnd = max(lastEnd ?? end, end)
                 }
@@ -1475,7 +1513,7 @@ enum ScheduleTimelineCalculator {
                 .max())
     }
 
-    /// An unstarted (or skipped) entry's planned
+    /// An unstarted entry's planned
     /// points: from the scheduled start, from now when
     /// that start is already past or there is none, and
     /// never before the stacked cursor. The displayed
@@ -5933,8 +5971,16 @@ struct ContentView: View {
     /// targets are only gathered when 今日の残りだけ is on,
     /// as before; the list snapshot passes the targets it
     /// already gathered for the progress bar.
+    /// `applyDoneDisplay` is off for the list entries
+    /// themselves: 済み・やらないの表示 is applied once,
+    /// over tasks and sites together, by
+    /// `applyingDoneDisplay`, so the ordering sees
+    /// every entry. It stays on for the bulk-update
+    /// targets (`visibleItems`), whose membership the
+    /// display state has always decided.
     private func filteredVisibleItems(
-        todayTargetIDs: @autoclosure () -> Set<UUID>
+        todayTargetIDs: @autoclosure () -> Set<UUID>,
+        applyDoneDisplay: Bool = true
     ) -> [LinkItem] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let filtered = store.sortedItems.filter { item in
@@ -5952,19 +5998,16 @@ struct ContentView: View {
             let targetIDs = todayTargetIDs()
             return sorted.filter { targetIDs.contains($0.id) && !$0.isDoneToday && !$0.isSkippedToday }
         }
-        if hideDoneToday {
-            switch finishedTodayDisplay {
-            case .hidden:
-                return sorted.filter { !$0.isDoneToday && !$0.isSkippedToday }
-            case .mixed:
-                return sorted
-            case .bottom:
-                return sorted.filter { !$0.isDoneToday && !$0.isSkippedToday }
-                    + sorted.filter { $0.isDoneToday || $0.isSkippedToday }
-            }
+        guard applyDoneDisplay else { return sorted }
+        switch doneDisplayState {
+        case .hidden:
+            return sorted.filter { !$0.isDoneToday && !$0.isSkippedToday }
+        case .mixed, .stay:
+            return sorted
+        case .bottom:
+            return sorted.filter { !$0.isDoneToday && !$0.isSkippedToday }
+                + sorted.filter { $0.isDoneToday || $0.isSkippedToday }
         }
-        guard moveDoneToBottom else { return sorted }
-        return sorted.filter { !$0.isDoneToday && !$0.isSkippedToday } + sorted.filter { $0.isDoneToday || $0.isSkippedToday }
     }
 
     private var visibleTaskCards: [TaskCardData] {
@@ -6069,7 +6112,65 @@ struct ContentView: View {
 
     private var visibleEntries: [VisibleEntry] {
         makeVisibleEntries(
-            items: visibleItems, taskCards: visibleTaskCards)
+            items: filteredVisibleItems(
+                todayTargetIDs:
+                    Set(badgeTargetItems.map(\.id)),
+                applyDoneDisplay: false),
+            taskCards: visibleTaskCards)
+    }
+
+    /// 済み・やらないの表示の状態, the one judgement
+    /// every display form and the bulk-update targets
+    /// share: 設定「そのまま」, 設定「下へ移動」,
+    /// 設定「今日は消す」の非表示・混ざった表示・
+    /// 下に表示. The legacy booleans stay in step
+    /// with the setting, as before.
+    private enum DoneDisplayState {
+        case stay, mixed, bottom, hidden
+    }
+
+    private var doneDisplayState: DoneDisplayState {
+        if hideDoneToday {
+            switch finishedTodayDisplay {
+            case .hidden: return .hidden
+            case .mixed: return .mixed
+            case .bottom: return .bottom
+            }
+        }
+        return moveDoneToBottom ? .bottom : .stay
+    }
+
+    /// The moment an entry is placed by in 直近順 and
+    /// the schedule list, from the one timing input
+    /// tasks and sites share. Running: the actual
+    /// start. 実績あり完了: the actual start in the
+    /// mixed display and in the gathered-below order,
+    /// the scheduled start under 設定「そのまま」
+    /// (the actual start when there is no scheduled
+    /// start; an old completion with no recorded
+    /// actual start places by its completion moment,
+    /// which is never shown as a start). 未開始 and
+    /// 実績なし完了 (今日はやらない・期限切れ): the
+    /// scheduled start.
+    private func positionTime(
+        of input: ScheduleTimingInput,
+        gatheredBelow: Bool = false
+    ) -> Date? {
+        switch input.state {
+        case .running:
+            return input.values.runningStartedAt
+        case .completed:
+            if doneDisplayState == .stay && !gatheredBelow {
+                return input.scheduledStart
+                    ?? input.values.actualStartedAt
+                    ?? input.values.completedAt
+            }
+            return input.values.actualStartedAt
+                ?? input.values.completedAt
+                ?? input.scheduledStart
+        case .unstarted, .skipped:
+            return input.scheduledStart
+        }
     }
 
     /// The one entry ordering for every display form.
@@ -6084,83 +6185,153 @@ struct ContentView: View {
         applyDoneDisplay: Bool = true
     ) -> [VisibleEntry] {
         var entries = taskCards.map(VisibleEntry.task) + items.map(VisibleEntry.site)
-        if forceNear || sortModeRaw == "near"
-            || sortModeRaw == "nearUpdated" {
+        let nearOrdering = forceNear || sortModeRaw == "near"
+            || sortModeRaw == "nearUpdated"
+        if nearOrdering {
             // 直近順 mixes tasks and sites, using the same
             // range/priority rule as the Live Activity and the
-            // widget. Started entries come first in their
-            // current order; done and skipped entries and sites
-            // without a start time are not near candidates and
-            // keep their current order behind the near entries
-            // (tasks first, then sites).
+            // widget, over the position time above: a
+            // finished entry is a near candidate by that
+            // moment, so 混ざった表示 and そのまま place it
+            // among the unfinished instead of behind them.
+            // Started entries come first in their current
+            // order in the other forms; in the schedule
+            // list (forceNear) they take their actual
+            // start's place like everything else. Entries
+            // with no position time (an estimate-only or
+            // dateless unstarted entry) are not near
+            // candidates and keep their current order
+            // behind the near entries (tasks first, then
+            // sites), as before.
             let settings = pomodoroSettings
             let boundary = DayBoundary(
                 minutes: taskStore.dayBoundaryMinutes)
-            let logicalToday = boundary.logicalDate(for: Date())
-            func scheduledStartAt(_ entry: VisibleEntry) -> Date? {
-                switch entry {
-                case .task(let card):
-                    return card.effective.scheduledStartDate(
-                        effectiveDay: card.occurrence.effectiveDay,
-                        boundary: boundary)
-                case .site(let item):
-                    return item.scheduledStart(
-                        on: logicalToday, boundary: boundary)
-                }
+            let inputsByID = Dictionary(
+                uniqueKeysWithValues: entries.map {
+                    ($0.id, scheduleTimingInput(for: $0))
+                })
+            func input(of entry: VisibleEntry)
+                -> ScheduleTimingInput {
+                // Every entry is in the dictionary,
+                // built from these same entries.
+                inputsByID[entry.id]!
             }
             func deadlineAt(_ entry: VisibleEntry) -> Date? {
+                // 期限優先: an unstarted entry compares
+                // by its deadline (its scheduled start
+                // when it has no deadline), and a
+                // running, completed or skipped entry by
+                // its position time, so the two kinds
+                // still meet in one order. 開始時刻優先
+                // keeps the deadline as the tie-break
+                // for unstarted entries only, as before.
+                let input = input(of: entry)
+                guard input.state == .unstarted else {
+                    return settings.remainingNearPriority
+                        == .deadline
+                        ? positionTime(of: input) : nil
+                }
+                let deadline: Date?
                 switch entry {
                 case .task(let card):
-                    return card.effective.deadlineDate(
+                    deadline = card.effective.deadlineDate(
                         effectiveDay: card.occurrence.effectiveDay,
                         boundary: boundary)
                 case .site:
-                    return nil
+                    deadline = nil
                 }
+                return settings.remainingNearPriority
+                    == .deadline
+                    ? (deadline ?? input.scheduledStart)
+                    : deadline
             }
-            let started = entries.filter(\.isStarted)
-            let waiting = entries.filter { !$0.isStarted }
+            let started = forceNear
+                ? [] : entries.filter(\.isStarted)
+            let waiting = forceNear
+                ? entries
+                : entries.filter { !$0.isStarted }
             entries = started + NearOrdering.ordered(
                 waiting,
                 rangeMinutes: settings.remainingNearMinutes,
                 priority: settings.remainingNearPriority,
                 now: Date(),
                 isCandidate: { entry in
-                    switch entry {
-                    case .task(let card):
-                        return card.isRemainingToday
-                            && card.occurrence.startedAt == nil
-                    case .site(let item):
-                        return !item.isDoneToday
-                            && !item.isSkippedToday
-                            && !item.isStartedToday
-                            && item.hasStartTime
+                    let input = input(of: entry)
+                    if input.state == .unstarted {
+                        switch entry {
+                        case .task(let card):
+                            return card.isRemainingToday
+                                && card.occurrence.startedAt == nil
+                        case .site(let item):
+                            return !item.isStartedToday
+                                && item.hasStartTime
+                        }
                     }
+                    return positionTime(of: input) != nil
                 },
-                scheduledStartAt: scheduledStartAt,
+                scheduledStartAt: {
+                    positionTime(of: input(of: $0))
+                },
                 deadlineAt: deadlineAt)
         }
         return applyDoneDisplay
-            ? applyingDoneDisplay(to: entries) : entries
+            ? applyingDoneDisplay(
+                to: entries,
+                sortFinishedByPosition: nearOrdering)
+            : entries
     }
 
     /// 済み・やらないの表示, shared by every display
-    /// form: hidden, mixed in place, or gathered below
-    /// the unfinished entries, keeping the current
-    /// order within each part and adding no heading.
+    /// form: hidden, mixed in place, そのまま in
+    /// place, or gathered below the unfinished
+    /// entries, adding no heading. In 直近順 and the
+    /// schedule list the gathered-below part orders
+    /// by the position time (実績あり完了 by its
+    /// actual start, 実績なし完了 by its scheduled
+    /// start, no moment last, current order between
+    /// equals); in the other sort modes it keeps
+    /// that mode's order, as the mixed and そのまま
+    /// forms do everywhere.
     private func applyingDoneDisplay(
-        to entries: [VisibleEntry]
+        to entries: [VisibleEntry],
+        sortFinishedByPosition: Bool
     ) -> [VisibleEntry] {
-        if hideDoneToday && finishedTodayDisplay == .hidden {
+        switch doneDisplayState {
+        case .hidden:
             return entries.filter { !$0.isDone && !$0.isSkipped }
-        } else if hideDoneToday && finishedTodayDisplay == .mixed {
-            // Finished entries stay mixed in place, as now.
+        case .mixed, .stay:
             return entries
-        } else if moveDoneToBottom
-            || (hideDoneToday && finishedTodayDisplay == .bottom) {
-            return entries.filter { !$0.isDone && !$0.isSkipped } + entries.filter { $0.isDone || $0.isSkipped }
+        case .bottom:
+            let unfinished = entries.filter {
+                !$0.isDone && !$0.isSkipped
+            }
+            var finished = entries.filter {
+                $0.isDone || $0.isSkipped
+            }
+            if sortFinishedByPosition {
+                let positions = finished.map {
+                    positionTime(
+                        of: scheduleTimingInput(for: $0),
+                        gatheredBelow: true)
+                }
+                finished = finished.enumerated().sorted {
+                    let left = positions[$0.offset]
+                    let right = positions[$1.offset]
+                    switch (left, right) {
+                    case let (left?, right?)
+                        where left != right:
+                        return left < right
+                    case (_?, nil):
+                        return true
+                    case (nil, _?):
+                        return false
+                    default:
+                        return $0.offset < $1.offset
+                    }
+                }.map(\.element)
+            }
+            return unfinished + finished
         }
-        return entries
     }
 
     /// One schedule-list row's timing input, built the
@@ -6261,7 +6432,8 @@ struct ContentView: View {
         return (
             entries: applyingDoneDisplay(
                 to: upperPairs.map { $0.0 }
-                    + lowerPairs.map { $0.0 }),
+                    + lowerPairs.map { $0.0 },
+                sortFinishedByPosition: true),
             summaryInputs: upperPairs.map { $0.1 }
                 + lowerPairs.map { $0.1 })
     }
@@ -6413,7 +6585,8 @@ struct ContentView: View {
         let optionalItems = makeOptionalTargetItems(
             tags: badgeTags)
         let items = filteredVisibleItems(
-            todayTargetIDs: Set(targets.map(\.id)))
+            todayTargetIDs: Set(targets.map(\.id)),
+            applyDoneDisplay: false)
         let taskCards = filteredVisibleTaskCards(
             allCards: allCards,
             todayTargetIDs: Set(taskTargets.map(\.id)))
@@ -13241,7 +13414,7 @@ struct ContentView: View {
         return ScheduleRow(
             name: (item.isLinkBroken == true ? "⚠️ " : "")
                 + item.title,
-            nameStrikethrough: false,
+            nameStrikethrough: item.isDoneToday,
             durationText: scheduleDurationText(input: input),
             icon: icon,
             iconAccessibilityName: item.title,
@@ -19510,6 +19683,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.133", ["予定一覧と一覧で、済み・やらないの並び順と時刻表示を見直し、実績あり完了のサイトの名前にも取消線を付けるようにしました。"]),
         ("7.132", ["タスクの編集画面で、開始・完了アイコンを実績の見出しの右端へ移し、開始しても画面を閉じないようにしました。"]),
         ("7.131", ["サイトの全更新を軽くし、更新中の診断記録を詳しくしました。", "「サイトを全更新する（裏）」は何も行わないようになりました。共有したサイトはアプリを開いたときに取り込まれます。", "続き位置の話数が分かっていてURLが分からない小説を、わかっているページから辿って表示できるようにしました。", "天気で傘タスクを作るとき、雨を見る時間帯と降水確率の条件を選べるようにし、タスク名に一番高い降水確率を入れるようにしました。"]),
         ("7.130", ["タスクの編集画面で、開始・完了をその場で記録できるようにしました。", "ヘルスケアの歩数は、オンにする前の分も含めて60日前まで判定するようにしました。"]),
@@ -21364,6 +21538,7 @@ struct LinkRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
                     Text((item.isLinkBroken == true ? "⚠️ " : "") + item.title)
+                        .completedNameStrikethrough(item.isDoneToday)
                         .font(.body.weight(.semibold))
                         .foregroundStyle(palette.text)
                         .lineLimit(2)
@@ -21641,7 +21816,7 @@ struct ScheduleRow: View {
                 Text(name)
                     .font(.body.weight(.semibold))
                     .foregroundStyle(palette.text)
-                    .strikethrough(nameStrikethrough)
+                    .completedNameStrikethrough(nameStrikethrough)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity,
@@ -21891,6 +22066,7 @@ struct LinkCard: View {
                     .foregroundStyle(palette.secondary)
             }
             Text((item.isLinkBroken == true ? "⚠️ " : "") + item.title)
+                .completedNameStrikethrough(item.isDoneToday)
                 .font(.headline)
                 .foregroundStyle(palette.text)
                 .multilineTextAlignment(.leading)
