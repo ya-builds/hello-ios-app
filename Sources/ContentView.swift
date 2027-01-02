@@ -22087,6 +22087,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.147", ["小説画面のメニューから、今読んでいる話のWebページを別画面で見られるようにしました。"]),
         ("7.146", ["タグの「すべて」に含める判定を変え、オンのタグが1つでも付いていれば「すべて」に出るようにしました。"]),
         ("7.145", ["テキスト版の目次で話をタップしたときに移動前に確認するようにし、保存状態をアイコンで表示して、話タイトルの折り返し表示も切り替えられるようにしました。", "テキスト版の目次の話数と話タイトルを、本文と同じ文字の大きさにしました。", "小説の文字サイズの「大」「特大」「最大」を、今までより大きくしました。", "小説画面で先取り中にメニューがちらちらし、スクロール位置が一番上へ戻る問題を直しました。"]),
         ("7.144", ["小説画面右上の再読み込みボタンで続き位置が1話目へ戻らないよう、登録済み小説では「このサイトを更新」と同じ処理を行うようにしました。", "更新や本文テキスト抽出の途中で端末の熱状態が変わったとき、診断記録に実行中・順番待ち・通信中・抽出中・抽出待ちと作業内容を残すようにしました。", "起動時に「最後のサイト」が開かない原因を調べられるよう、起動時判定と入口処理後の状態を診断記録に残すようにしました。", "予定一覧でも検索でサイトとタスクを絞り込み、積み上げ・空き時間・合計などを表示されている分だけで計算するようにしました。", "一括タグ付けで「適用」を押しても画面を閉じず、サイトの選択だけを外して続けてタグ付けできるようにしました。", "一括タグ付け画面の小説サイトに、現在の話数と総数、必要なときは保存済みの先も表示するようにしました。"]),
@@ -31907,6 +31908,14 @@ struct BrowserView: View, Equatable {
     /// popup to the new-registration screen.
     @State private var registeringPage:
         RegisteringPage?
+    /// 「Webページを見る」: the episode being
+    /// read, opened in its own sheet. Held here,
+    /// outside the site menu, so the menu closing
+    /// never closes the sheet with it. The target
+    /// and the fetch judgement are fixed when
+    /// the menu item is chosen.
+    @State private var webPageSheet:
+        NovelWebPageSheetRequest?
 
     init(
         item: LinkItem,
@@ -32345,6 +32354,7 @@ struct BrowserView: View, Equatable {
                 // Never leave the previous site's title popup
                 // over the newly shown site.
                 showingSiteTitle = false
+                webPageSheet = nil
                 startNovelControllerIfNeeded()
             }
             .onChange(of: currentItem) { _, newItem in
@@ -32562,6 +32572,29 @@ struct BrowserView: View, Equatable {
                                 showingAllSitesUpdateAccessPrompt =
                                     true
                             }
+                        },
+                        onViewWebPage: { targetURL in
+                            // The fetch judgement is
+                            // read now, when the item
+                            // is chosen, through the
+                            // same explicit-fetch
+                            // judgement as an unsaved
+                            // move (online first).
+                            webPageSheet =
+                                NovelWebPageSheetRequest(
+                                    item: latestItem(
+                                        currentItem.id)
+                                        ?? currentItem,
+                                    targetURL: targetURL,
+                                    decision:
+                                        novelController
+                                            .webPageViewDecision(
+                                                to: targetURL),
+                                    decisionForReload: {
+                                        novelController
+                                            .webPageViewDecision(
+                                                to: $0)
+                                    })
                         })
                     .equatable()
                 }
@@ -32684,6 +32717,10 @@ struct BrowserView: View, Equatable {
                     },
                     onCardChanged: onCardChanged)
                     .id(registering.id)
+            }
+            .sheet(item: $webPageSheet) { request in
+                NovelWebPageSheetView(request: request)
+                    .id(request.id)
             }
         }
     }
@@ -33300,6 +33337,11 @@ private struct BrowserSiteMenuView: View, Equatable {
     /// unified update check and no prefetch.
     var onUpdateThisSite: (LinkItem) -> Void = { _ in }
     var onUpdateAllSites: () -> Void = {}
+    /// 「Webページを見る」: opens the episode
+    /// being read in its own sheet, held by the
+    /// owner outside this menu. The target is
+    /// the one captured when this menu opened.
+    var onViewWebPage: (URL) -> Void = { _ in }
     @State private var showingNovelTextSample = false
     @State private var showingHTMLDeleteConfirm = false
     /// What the saved-state items (本文テキストを
@@ -33320,6 +33362,17 @@ private struct BrowserSiteMenuView: View, Equatable {
     }
     @State private var openedSavedState:
         OpenedSavedState?
+    /// The 「Webページを見る」 target captured
+    /// when this menu was opened, like the saved
+    /// state above: the episode being read at
+    /// that moment, even while the contents page
+    /// is being browsed. Nil while there is no
+    /// such page (not a novel, an unregistered
+    /// preview, or the reading URL undetermined),
+    /// and the item is not offered then.
+    @State private var openedWebPageTargetURL: URL?
+    @State private var capturedWebPageTargetItemID:
+        UUID?
 
     /// The site as it stands right now; the copy
     /// this menu holds only while the site is not
@@ -33361,6 +33414,26 @@ private struct BrowserSiteMenuView: View, Equatable {
     /// is opened.
     private func captureOpenedSavedState() {
         openedSavedState = currentSavedState()
+        openedWebPageTargetURL =
+            isNovel && !isUnregisteredPreview
+            && !isReadingURLUndetermined
+            ? controller.webPageViewTargetURL : nil
+        capturedWebPageTargetItemID = item.id
+    }
+
+    /// The 「Webページを見る」 target the item
+    /// is decided from: the one captured when
+    /// the menu opened, or as it stands now
+    /// before the menu is opened, like the
+    /// saved state above.
+    private var menuWebPageTargetURL: URL? {
+        guard isNovel, !isUnregisteredPreview,
+              !isReadingURLUndetermined
+        else { return nil }
+        if capturedWebPageTargetItemID == item.id {
+            return openedWebPageTargetURL
+        }
+        return controller.webPageViewTargetURL
     }
 
     /// The saved state the menu items are decided
@@ -33497,6 +33570,24 @@ private struct BrowserSiteMenuView: View, Equatable {
                    !isReadingURLUndetermined {
                     Divider()
                     displaySwitchMenu
+                    // The episode being read as the
+                    // web page itself, in its own
+                    // sheet: the display setting,
+                    // reading position and saved
+                    // pages are untouched, in page
+                    // display too (the latest page
+                    // over a held saved one).
+                    if let targetURL =
+                        menuWebPageTargetURL {
+                        Button {
+                            openedSavedState = nil
+                            onViewWebPage(targetURL)
+                        } label: {
+                            Label(
+                                "Webページを見る",
+                                systemImage: "globe")
+                        }
+                    }
                 }
                 if !isUnregisteredPreview {
                     Button {
@@ -33774,6 +33865,727 @@ private struct BrowserSiteMenuView: View, Equatable {
                 Text("今開いているページのHTML側の保存データだけを削除します。抽出した本文テキストとメタデータは残ります。")
             }
         }
+    }
+}
+
+/// 「Webページを見る」 handed from the site
+/// menu to the sheet the owner holds: the site,
+/// the episode being read when the menu opened,
+/// and the fetch judgement read at that moment.
+struct NovelWebPageSheetRequest: Identifiable {
+    let id = UUID()
+    let item: LinkItem
+    let targetURL: URL
+    let decision: NovelUnsavedMoveDecision
+    /// The same judgement read again, for the
+    /// bottom bar's reload from a saved page or
+    /// the reason message.
+    let decisionForReload:
+        (URL) -> NovelUnsavedMoveDecision
+}
+
+/// The episode being read as the web page
+/// itself, in its own sheet like the saved
+/// contents. Nothing here saves, extracts,
+/// queues or records: the display setting,
+/// reading position, total and prefetch of the
+/// novel screen behind it are untouched, and
+/// closing returns to the same episode, scroll
+/// position and display form. Online first;
+/// when the web page cannot be reached the
+/// held saved page shows instead, and with no
+/// saved page either, a message naming the
+/// reason shows in this sheet.
+private struct NovelWebPageSheetView: View {
+    let request: NovelWebPageSheetRequest
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize)
+    private var dynamicTypeSize
+    @StateObject private var model:
+        NovelWebPageSheetModel
+
+    init(request: NovelWebPageSheetRequest) {
+        self.request = request
+        _model = StateObject(
+            wrappedValue: NovelWebPageSheetModel(
+                request: request))
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                if model.showsSavedPage {
+                    // Fixed under the title, never
+                    // fading: this is not the latest
+                    // web page. The reason is not
+                    // written here; it is written
+                    // only when no saved page shows.
+                    Text("保存ページを表示しています")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(.bar)
+                        .accessibilityLabel(
+                            "保存ページを表示しています")
+                }
+                ZStack {
+                    NovelWebPageWebView(
+                        webView: model.webView)
+                    if let message = model.message {
+                        ContentUnavailableView(
+                            message,
+                            systemImage:
+                                "wifi.slash")
+                            .frame(
+                                maxWidth: .infinity,
+                                maxHeight: .infinity)
+                            .background(
+                                Color(
+                                    .systemBackground))
+                    } else if model.isBusy {
+                        ProgressView()
+                    }
+                }
+                .frame(
+                    maxWidth: .infinity,
+                    maxHeight: .infinity)
+                bottomBar
+            }
+            .navigationTitle("Webページ")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(
+                    placement: .cancellationAction
+                ) {
+                    Button("閉じる") { dismiss() }
+                }
+            }
+            .alert(
+                "アクセスしますか？",
+                isPresented: Binding(
+                    get: { model.isConfirming },
+                    set: {
+                        if !$0 {
+                            model.cancelConfirmation()
+                        }
+                    })
+            ) {
+                Button("やめる", role: .cancel) {
+                    model.cancelConfirmation()
+                }
+                Button("アクセスする") {
+                    model.confirmAccess()
+                }
+            } message: {
+                Text(model.confirmationMessage ?? "")
+            }
+            .onAppear { model.start() }
+            .onDisappear { model.stop() }
+        }
+    }
+
+    /// The same shape as the novel screen's
+    /// bottom bar: back / forward (dimmed while
+    /// unusable) and 閉じる, beside the
+    /// back / forward gestures. The title and
+    /// the top-left 閉じる stay as they are.
+    private var bottomBar: some View {
+        HStack(spacing: 0) {
+            barButton(
+                title: "戻る",
+                systemImage: "chevron.left",
+                enabled: model.canGoBack) {
+                    model.goBack()
+                }
+            barButton(
+                title: "進む",
+                systemImage: "chevron.right",
+                enabled: model.canGoForward) {
+                    model.goForward()
+                }
+            barButton(
+                title: "再読み込み",
+                systemImage: "arrow.clockwise",
+                enabled: !model.isConfirming) {
+                    model.reload()
+                }
+            barButton(
+                title: "閉じる",
+                systemImage: "xmark",
+                enabled: true) {
+                    dismiss()
+                }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(.bar)
+        .overlay(alignment: .top) { Divider() }
+    }
+
+    private func barButton(
+        title: String, systemImage: String,
+        enabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(spacing: 1) {
+                Image(systemName: systemImage)
+                    .font(.body.weight(.semibold))
+                if !dynamicTypeSize
+                    .isLargerThanStandard {
+                    Text(title).font(.caption2)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 3)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.35)
+        .accessibilityLabel(title)
+    }
+}
+
+private struct NovelWebPageWebView:
+    UIViewRepresentable
+{
+    let webView: WKWebView
+    func makeUIView(context: Context) -> WKWebView {
+        webView
+    }
+    func updateUIView(
+        _ webView: WKWebView, context: Context
+    ) {}
+}
+
+/// The sheet's own small web view and its
+/// loading. Deliberately separate from the
+/// reading screen's page: no display decision,
+/// saving, extraction, saved-pending queue,
+/// reading-position recording, novel font /
+/// background scripts or saved-page storage
+/// bridge is carried here, so merely looking
+/// rewrites nothing. Cookies and the login
+/// state are the app's own, shared through the
+/// default data store. Online loads — the
+/// first page and link moves inside alike —
+/// take a domain slot with manual priority,
+/// the same as a manual move on the reading
+/// screen; a page outside the registered
+/// domains takes no slot, also as there.
+@MainActor
+private final class NovelWebPageSheetModel:
+    NSObject, ObservableObject,
+    WKNavigationDelegate, WKUIDelegate
+{
+    /// Why the web page could not be reached,
+    /// for the message when no saved page shows
+    /// either.
+    private enum FallbackReason {
+        case offline
+        case mobileDeclined
+        case fetchFailed
+        case errorStatus
+
+        var message: String {
+            switch self {
+            case .offline:
+                return "オフラインのためWebページへ"
+                    + "行けず、保存ページもありません。"
+            case .mobileDeclined:
+                return "モバイル通信で開くのを"
+                    + "やめたためWebページへ行けず、"
+                    + "保存ページもありません。"
+            case .fetchFailed:
+                return "Webページの取得に失敗し、"
+                    + "保存ページもありません。"
+            case .errorStatus:
+                return "Webページがエラー応答のため"
+                    + "表示できず、"
+                    + "保存ページもありません。"
+            }
+        }
+    }
+
+    let webView: WKWebView
+    @Published private(set) var isBusy = true
+    @Published private(set) var showsSavedPage =
+        false
+    @Published private(set) var message: String?
+    @Published private(set) var isConfirming =
+        false
+    @Published private(set) var canGoBack = false
+    @Published private(set) var canGoForward =
+        false
+    private(set) var confirmationMessage: String?
+
+    private let request: NovelWebPageSheetRequest
+    private var started = false
+    private var stopped = false
+    /// Online loads issued by this sheet, by
+    /// generation: a superseded load's late
+    /// callbacks decide nothing.
+    private var loadGeneration = 0
+    private var gateTask: Task<Void, Never>?
+    private var gateHost: String?
+    private var gateToken: String?
+    /// The online page being fetched, for the
+    /// saved-page fallback when it fails.
+    private var pendingOnlineURL: URL?
+    /// Showing a held saved page: no network
+    /// navigation leaves it. A saved target
+    /// opens from storage; an unsaved target
+    /// does nothing (never queued).
+    private var showingArchive = false
+    /// The one local archive navigation about
+    /// to arrive, by its page, consumed by it.
+    private var allowedArchivePageURL: URL?
+    /// The saved page being shown, and the page
+    /// the reason message is about, for the
+    /// bottom bar's reload judging again.
+    private var currentArchiveURL: URL?
+    private var messageURL: URL?
+    /// The page the mobile-data confirmation is
+    /// about (the first page, or the reload's).
+    private var confirmationTargetURL: URL?
+
+    init(request: NovelWebPageSheetRequest) {
+        self.request = request
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .default()
+        configuration.allowsInlineMediaPlayback =
+            true
+        webView = WKWebView(
+            frame: .zero,
+            configuration: configuration)
+        super.init()
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        webView.allowsBackForwardNavigationGestures =
+            true
+    }
+
+    func start() {
+        guard !started else { return }
+        started = true
+        switch request.decision {
+        case .fetch:
+            loadOnline(
+                URLRequest(url: request.targetURL))
+        case .confirm(let message):
+            confirmationMessage = message
+            confirmationTargetURL = request.targetURL
+            isConfirming = true
+        case .queue:
+            // No usable network path. Nothing is
+            // queued for saving here.
+            fallBack(
+                reason: .offline,
+                url: request.targetURL)
+        case .savedPage:
+            // The judgement for this entrance
+            // never reads the saved page first;
+            // if it ever did, the held page is
+            // what shows.
+            fallBack(
+                reason: .fetchFailed,
+                url: request.targetURL)
+        }
+    }
+
+    func confirmAccess() {
+        guard isConfirming else { return }
+        isConfirming = false
+        loadOnline(URLRequest(
+            url: confirmationTargetURL
+                ?? request.targetURL))
+    }
+
+    func cancelConfirmation() {
+        // The alert binding also reports
+        // dismissal after アクセスする; that is
+        // not a cancel.
+        guard isConfirming else { return }
+        isConfirming = false
+        // Cancelling queues nothing for saving.
+        // From a saved page (the reload's
+        // confirmation), the saved page simply
+        // stays, banner and all.
+        if showingArchive {
+            isBusy = false
+            return
+        }
+        fallBack(
+            reason: .mobileDeclined,
+            url: confirmationTargetURL
+                ?? request.targetURL)
+    }
+
+    /// The bottom bar's reload. Online, the
+    /// page being shown is read again online
+    /// through a domain slot, saving nothing.
+    /// From a saved page or the reason message,
+    /// whether the web page can be reached is
+    /// judged again from the fetch condition:
+    /// reachable switches to the online page,
+    /// unreachable leaves the saved page (or
+    /// the message) as it is.
+    func reload() {
+        guard !stopped, !isConfirming else { return }
+        if showingArchive {
+            judgeAgain(
+                url: currentArchiveURL
+                    ?? request.targetURL)
+        } else if message != nil {
+            judgeAgain(
+                url: messageURL ?? request.targetURL)
+        } else if let url = pendingOnlineURL
+            ?? webView.url {
+            loadOnline(URLRequest(url: url))
+        }
+    }
+
+    private func judgeAgain(url: URL) {
+        switch request.decisionForReload(url) {
+        case .fetch:
+            loadOnline(URLRequest(url: url))
+        case .confirm(let message):
+            confirmationMessage = message
+            confirmationTargetURL = url
+            isConfirming = true
+        case .queue:
+            // Still cannot go online: the saved
+            // page stays, or the message is read
+            // again with the offline reason.
+            if !showingArchive {
+                fallBack(reason: .offline, url: url)
+            }
+        case .savedPage:
+            if !showingArchive {
+                fallBack(
+                    reason: .fetchFailed, url: url)
+            }
+        }
+    }
+
+    func goBack() {
+        guard webView.canGoBack else { return }
+        webView.goBack()
+    }
+
+    func goForward() {
+        guard webView.canGoForward else { return }
+        webView.goForward()
+    }
+
+    func stop() {
+        stopped = true
+        gateTask?.cancel()
+        gateTask = nil
+        releaseGate()
+        webView.stopLoading()
+    }
+
+    // MARK: - Online loading
+
+    private func loadOnline(_ urlRequest: URLRequest) {
+        guard !stopped, let url = urlRequest.url
+        else { return }
+        showingArchive = false
+        showsSavedPage = false
+        currentArchiveURL = nil
+        message = nil
+        messageURL = nil
+        isBusy = true
+        pendingOnlineURL = url
+        loadGeneration += 1
+        let generation = loadGeneration
+        gateTask?.cancel()
+        releaseGate()
+        guard let host = url.host,
+              NovelStore.shared.registeredDomain(
+                  forHost: host) != nil else {
+            webView.load(urlRequest)
+            return
+        }
+        let settings = NovelStore.shared
+            .domainSettings(forHost: host)
+        let itemID = request.item.id
+        gateTask = Task { @MainActor [weak self] in
+            let token = await NovelDomainGate.acquire(
+                host: host, settings: settings,
+                priority: .manual, siteID: itemID,
+                accessKind: .manual)
+            guard let self, !self.stopped,
+                  generation == self.loadGeneration
+            else {
+                if let token {
+                    NovelDomainGate.release(
+                        host: host, token: token)
+                }
+                return
+            }
+            guard let token else {
+                // Cancelled while waiting for the
+                // slot: the sheet is closing, or a
+                // newer load took over.
+                return
+            }
+            self.gateHost = host
+            self.gateToken = token
+            self.webView.load(urlRequest)
+        }
+    }
+
+    private func releaseGate() {
+        if let gateHost, let gateToken {
+            NovelDomainGate.release(
+                host: gateHost, token: gateToken)
+        }
+        gateHost = nil
+        gateToken = nil
+    }
+
+    private func refreshHistoryButtons() {
+        canGoBack = webView.canGoBack
+        canGoForward = webView.canGoForward
+    }
+
+    // MARK: - Saved-page fallback
+
+    /// The web page could not be reached: the
+    /// held saved page of that page shows, or
+    /// a message naming the reason. Page data
+    /// discarded after extraction reads as no
+    /// saved page here, as it should.
+    private func fallBack(
+        reason: FallbackReason, url: URL
+    ) {
+        guard !stopped else { return }
+        releaseGate()
+        pendingOnlineURL = nil
+        if let saved = PageArchiveStore.load(
+            itemID: request.item.id,
+            registeredURL: request.item.url,
+            expectedURL: url) {
+            showArchive(saved)
+        } else {
+            showingArchive = false
+            showsSavedPage = false
+            currentArchiveURL = nil
+            isBusy = false
+            message = reason.message
+            messageURL = url
+            refreshHistoryButtons()
+        }
+    }
+
+    private func showArchive(
+        _ saved: (data: Data, pageURL: URL)
+    ) {
+        showingArchive = true
+        showsSavedPage = true
+        currentArchiveURL = saved.pageURL
+        message = nil
+        messageURL = nil
+        isBusy = true
+        allowedArchivePageURL = saved.pageURL
+        webView.load(
+            saved.data,
+            mimeType: "application/x-webarchive",
+            characterEncodingName: "utf-8",
+            baseURL: saved.pageURL)
+    }
+
+    // MARK: - Navigation
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction:
+            WKNavigationAction,
+        decisionHandler: @escaping (
+            WKNavigationActionPolicy
+        ) -> Void
+    ) {
+        let targetURL = navigationAction.request.url
+        let isMainFrame =
+            navigationAction.targetFrame?.isMainFrame
+            == true
+        let isHTTP = targetURL?.scheme == "http"
+            || targetURL?.scheme == "https"
+        // The local archive load arrives as a
+        // main-frame navigation to the page's
+        // own address; only that one page, and
+        // the allowance is consumed by it.
+        if let allowedArchivePageURL, let targetURL,
+           isHTTP, isMainFrame,
+           navigationAction.navigationType == .other,
+           NovelLinkDetector.samePath(
+               targetURL, allowedArchivePageURL) {
+            self.allowedArchivePageURL = nil
+            decisionHandler(.allow)
+            return
+        }
+        if showingArchive {
+            // No network navigation leaves a held
+            // saved page. A saved target opens
+            // from storage; an unsaved target
+            // does nothing and is never queued.
+            // Subframe resources are not fetched.
+            if isMainFrame, isHTTP, let targetURL,
+               let saved = PageArchiveStore.load(
+                   itemID: request.item.id,
+                   registeredURL: request.item.url,
+                   expectedURL: targetURL) {
+                decisionHandler(.cancel)
+                showArchive(saved)
+                return
+            }
+            decisionHandler(
+                isHTTP ? .cancel : .allow)
+            return
+        }
+        guard isMainFrame, isHTTP, let targetURL
+        else {
+            decisionHandler(.allow)
+            return
+        }
+        // A move inside the shown page (only the
+        // fragment differs) fetches nothing.
+        if let currentURL = webView.url,
+           PageArchiveStore.normalizedPageKey(
+               currentURL)
+               == PageArchiveStore.normalizedPageKey(
+                   targetURL),
+           currentURL.fragment != targetURL.fragment {
+            decisionHandler(.allow)
+            return
+        }
+        // A user move (link, back / forward,
+        // form) takes its own domain slot with
+        // manual priority, like the first page;
+        // the issued load's own redirects and
+        // script navigations ride its slot.
+        switch navigationAction.navigationType {
+        case .linkActivated, .backForward,
+             .formSubmitted, .formResubmitted:
+            decisionHandler(.cancel)
+            loadOnline(navigationAction.request)
+        default:
+            decisionHandler(.allow)
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationResponse:
+            WKNavigationResponse,
+        decisionHandler: @escaping (
+            WKNavigationResponsePolicy
+        ) -> Void
+    ) {
+        // 400 and above is not the work's page:
+        // the server's page never shows. The
+        // held saved page of that page shows
+        // instead, or the reason message. A
+        // login page (200) shows as it is, for
+        // signing in.
+        if !showingArchive,
+           navigationResponse.isForMainFrame,
+           let http = navigationResponse.response
+               as? HTTPURLResponse,
+           UpdateLinkBrokenJudgement.isErrorStatus(
+               http.statusCode) {
+            decisionHandler(.cancel)
+            fallBack(
+                reason: .errorStatus,
+                url: http.url ?? pendingOnlineURL
+                    ?? request.targetURL)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didFinish navigation: WKNavigation!
+    ) {
+        releaseGate()
+        isBusy = false
+        if showingArchive {
+            showsSavedPage = true
+        } else {
+            showsSavedPage = false
+            pendingOnlineURL = nil
+        }
+        refreshHistoryButtons()
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didFail navigation: WKNavigation!,
+        withError error: Error
+    ) {
+        handleFailure(error)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didFailProvisionalNavigation
+            navigation: WKNavigation!,
+        withError error: Error
+    ) {
+        handleFailure(error)
+    }
+
+    private func handleFailure(_ error: Error) {
+        let nsError = error as NSError
+        // Our own cancellations (the domain-slot
+        // re-issue, an error response refused,
+        // closing the sheet) decide nothing.
+        guard nsError.code != NSURLErrorCancelled
+        else { return }
+        if showingArchive {
+            isBusy = false
+            showsSavedPage = false
+            message = "保存ページを表示できませんでした。"
+            refreshHistoryButtons()
+            return
+        }
+        fallBack(
+            reason: .fetchFailed,
+            url: pendingOnlineURL
+                ?? request.targetURL)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration:
+            WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        // A new-window link is a link like any
+        // other: it opens in this sheet, through
+        // the same saved-page / domain-slot
+        // handling as a tapped link.
+        if let url = navigationAction.request.url,
+           url.scheme == "http"
+               || url.scheme == "https" {
+            if showingArchive {
+                if let saved = PageArchiveStore.load(
+                    itemID: request.item.id,
+                    registeredURL: request.item.url,
+                    expectedURL: url) {
+                    showArchive(saved)
+                }
+            } else {
+                loadOnline(navigationAction.request)
+            }
+        }
+        return nil
     }
 }
 

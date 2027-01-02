@@ -10448,6 +10448,68 @@ final class NovelBrowserController: ObservableObject {
     func unsavedMoveDecision(
         to url: URL
     ) -> NovelUnsavedMoveDecision {
+        explicitFetchDecision(
+            to: url, savedPageFirst: true,
+            confirmMessage: nil)
+    }
+
+    /// The same judgement for 「Webページを見る」:
+    /// the online page comes first even when the
+    /// episode is held saved, so the saved page
+    /// is never read first here, and the
+    /// mobile-data confirmation names opening
+    /// the web page instead of fetching an
+    /// unsaved episode (nothing is saved). The
+    /// caller reads `.queue` as "cannot go
+    /// online" and falls back to the saved page
+    /// or a message; cancelling the confirmation
+    /// queues nothing either.
+    func webPageViewDecision(
+        to url: URL
+    ) -> NovelUnsavedMoveDecision {
+        explicitFetchDecision(
+            to: url, savedPageFirst: false,
+            confirmMessage:
+                "モバイル通信でWebページを開きますか？")
+    }
+
+    /// The page 「Webページを見る」 opens: the
+    /// episode being read, fixed when the menu
+    /// is opened. While the contents page is
+    /// being browsed the shown address is the
+    /// contents, so the reading position's page
+    /// is opened instead, never the contents
+    /// being looked at. Otherwise the shown
+    /// page's own address (the redirect target).
+    var webPageViewTargetURL: URL? {
+        guard !isUnregisteredPreview,
+              !isReadingURLUndetermined,
+              let item else { return nil }
+        if isBrowsingContents {
+            guard let readingURL =
+                    NovelStore.shared
+                        .progress(for: item)
+                        .flatMap({
+                            URL(string: $0.urlString)
+                        }),
+                  !NovelStore.shared.isContentsURL(
+                      readingURL, for: item)
+            else { return nil }
+            return readingURL
+        }
+        return currentPageURL
+    }
+
+    /// The one explicit-fetch judgement behind
+    /// both entrances above. Only whether a held
+    /// saved page is read first, and the
+    /// confirmation wording, differ by entrance;
+    /// the fetch condition, connectivity and
+    /// mobile-data judgement are the same.
+    private func explicitFetchDecision(
+        to url: URL, savedPageFirst: Bool,
+        confirmMessage: String?
+    ) -> NovelUnsavedMoveDecision {
         guard let item else { return .queue }
         if isUnregisteredPreview {
             // Explicit moves fetch the page itself;
@@ -10458,7 +10520,8 @@ final class NovelBrowserController: ObservableObject {
                 ? .fetch(allowUnsavedFetch: true)
                 : .queue
         }
-        if PageArchiveStore.hasSavedPage(
+        if savedPageFirst,
+           PageArchiveStore.hasSavedPage(
             itemID: item.id, registeredURL: item.url,
             pageURL: url) {
             return .savedPage
@@ -10489,6 +10552,9 @@ final class NovelBrowserController: ObservableObject {
         guard NovelStore.shared.settings
             .confirmUnsavedEpisodeOnMobile
         else { return .fetch(allowUnsavedFetch: true) }
+        if let confirmMessage {
+            return .confirm(message: confirmMessage)
+        }
         let message: String
         switch context.timing {
         case .always:
