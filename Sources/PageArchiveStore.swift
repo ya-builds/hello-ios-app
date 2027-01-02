@@ -1142,8 +1142,8 @@ enum PageArchiveStore {
 
     /// Whether the domain's shared set stands
     /// and was already judged today, read before
-    /// a fetch decides between the light fetch
-    /// (no script / CSS / font) and the fetch as
+    /// a fetch decides between the
+    /// text-material-only fetch and the fetch as
     /// before: with no set held, or before the
     /// day's first save judged it, the fetch as
     /// before runs so the set can be written.
@@ -8298,8 +8298,8 @@ enum PageSaver {
     /// one of the off-screen fetches (update check,
     /// prefetch, walking to the reading position,
     /// contents fetch including the editor's button,
-    /// saved-page pending) the domain's light fetch
-    /// applies to. It is never guessed from the save
+    /// saved-page pending) the domain's
+    /// text-material-only fetch applies to. It is never guessed from the save
     /// origin: the editor's contents fetch carries the
     /// manual origin and still counts, while HTML再取得
     /// passes false and always fetches as before, like
@@ -8318,7 +8318,8 @@ enum PageSaver {
                      acceptResult: @escaping () -> Bool = { true })
         async -> LoadedPage? {
         let startedAt = Date()
-        // The light fetch applies only while every
+        // Text-material-only fetch applies only
+        // while every
         // condition stands: an off-screen fetch, novel
         // mode on, a registered domain whose setting
         // is on, and the domain's shared parts already
@@ -8327,7 +8328,8 @@ enum PageSaver {
         // the fetch as before runs so the set can be
         // written; a manual display earlier that day
         // records the judged day, so later off-screen
-        // fetches go light on their own.
+        // fetches go text-material-only on
+        // their own.
         let store = NovelStore.shared
         let item = itemOverride
             ?? store.registration(for: itemID)
@@ -8335,21 +8337,23 @@ enum PageSaver {
             forHost: url.host)
         let settings = store.domainSettings(
             forHost: url.host)
-        var lightRuleList: WKContentRuleList?
+        var textMaterialOnlyRuleList: WKContentRuleList?
         if offScreenFetch, store.settings.enabled,
            let domain,
-           settings.skipsScriptStyleFontFetch,
+           settings.excludesNonTextMaterial,
            PageArchiveStore.hasCurrentSharedParts(
                domain: domain) {
-            lightRuleList = await LightFetchRuleList
+            textMaterialOnlyRuleList = await TextMaterialOnlyRuleList
                 .compiled()
         }
-        let lightFetch = lightRuleList != nil
+        let textMaterialOnlyFetch = textMaterialOnlyRuleList != nil
 
         func attempt(
-            light: Bool, timeout: TimeInterval
+            textMaterialOnly: Bool,
+            timeout: TimeInterval
         ) async -> LoadedPage? {
-            // A light load that would save captures
+            // A text-material-only load that would
+            // save captures
             // the archive unsaved instead, so the
             // retry judgement below stands before
             // anything is written or the reading
@@ -8360,31 +8364,33 @@ enum PageSaver {
                 origin: origin,
                 itemOverride: itemOverride,
                 token: saveToken,
-                lightFetch: light,
-                lightRuleList: light
-                    ? lightRuleList : nil)
+                textMaterialOnlyFetch: textMaterialOnly,
+                textMaterialOnlyRuleList:
+                    textMaterialOnly
+                    ? textMaterialOnlyRuleList : nil)
             return await loader.load(
                 url: url, timeout: timeout,
-                save: light ? false : save,
+                save: textMaterialOnly ? false : save,
                 captureArchiveData:
                     captureArchiveData
-                    || (light && save),
+                    || (textMaterialOnly && save),
                 acceptResult: acceptResult)
         }
 
         var loaded = await attempt(
-            light: lightFetch, timeout: timeout)
-        if lightFetch, let domain,
-           let lightLoaded = loaded,
-           lightLoaded.statusCode.map({
+            textMaterialOnly: textMaterialOnlyFetch,
+            timeout: timeout)
+        if textMaterialOnlyFetch, let domain,
+           let textMaterialOnlyLoaded = loaded,
+           textMaterialOnlyLoaded.statusCode.map({
                !UpdateLinkBrokenJudgement
                    .isErrorStatus($0)
            }) ?? true,
            acceptResult(),
-           let reason = await lightFetchRetryReason(
-               loaded: lightLoaded, item: item,
+           let reason = await textMaterialOnlyRetryReason(
+               loaded: textMaterialOnlyLoaded, item: item,
                settings: settings, store: store) {
-            LightFetchRetryDiagnostic.record(
+            TextMaterialOnlyRetryDiagnostic.record(
                 domain: domain, reason: reason)
             // One retry, the way as before, inside
             // the same domain slot the caller holds.
@@ -8400,54 +8406,55 @@ enum PageSaver {
             }
             if retryTimeout > 0 {
                 loaded = await attempt(
-                    light: false,
+                    textMaterialOnly: false,
                     timeout: retryTimeout)
             } else {
                 loaded = nil
             }
-        } else if lightFetch, save,
-                  var lightLoaded = loaded,
-                  lightLoaded.statusCode.map({
+        } else if textMaterialOnlyFetch, save,
+                  var textMaterialOnlyLoaded = loaded,
+                  textMaterialOnlyLoaded.statusCode.map({
                       !UpdateLinkBrokenJudgement
                           .isErrorStatus($0)
                   }) ?? true {
-            // The light page stands: save the held
+            // The text-material-only page stands:
+            // save the held
             // archive through the one save judgement,
             // exactly as the loader's own save would.
-            if let archiveData = lightLoaded.archiveData,
+            if let archiveData = textMaterialOnlyLoaded.archiveData,
                !archiveData.isEmpty, let saveToken {
                 let result = await saveArchiveData(
                     itemID: itemID,
                     registeredURL: registeredURL,
-                    pageURL: lightLoaded.finalURL,
+                    pageURL: textMaterialOnlyLoaded.finalURL,
                     data: archiveData,
-                    statusCode: lightLoaded.statusCode,
-                    etag: lightLoaded.etag,
+                    statusCode: textMaterialOnlyLoaded.statusCode,
+                    etag: textMaterialOnlyLoaded.etag,
                     lastModified:
-                        lightLoaded.lastModified,
+                        textMaterialOnlyLoaded.lastModified,
                     token: saveToken,
                     origin: origin,
                     itemOverride: itemOverride,
                     acceptResult: acceptResult)
-                lightLoaded.saveSucceeded =
+                textMaterialOnlyLoaded.saveSucceeded =
                     result.outcome == .saved
-                if lightLoaded.saveSucceeded {
-                    lightLoaded.savedState =
+                if textMaterialOnlyLoaded.saveSucceeded {
+                    textMaterialOnlyLoaded.savedState =
                         PageArchiveStore.savedPageState(
                             itemID: itemID,
                             registeredURL: registeredURL,
-                            pageURL: lightLoaded.finalURL)
-                    lightLoaded.saveSucceeded =
-                        lightLoaded.savedState?
+                            pageURL: textMaterialOnlyLoaded.finalURL)
+                    textMaterialOnlyLoaded.saveSucceeded =
+                        textMaterialOnlyLoaded.savedState?
                         .isComplete == true
                 }
             } else {
-                lightLoaded.saveSucceeded = false
+                textMaterialOnlyLoaded.saveSucceeded = false
             }
             if !captureArchiveData {
-                lightLoaded.archiveData = nil
+                textMaterialOnlyLoaded.archiveData = nil
             }
-            loaded = lightLoaded
+            loaded = textMaterialOnlyLoaded
         }
         // A page that loaded normally (no error
         // status) before the whole update's
@@ -8470,7 +8477,8 @@ enum PageSaver {
         return loaded
     }
 
-    /// Why a light fetch must be fetched again the
+    /// Why a text-material-only fetch must be
+    /// fetched again the
     /// way as before, or nil when it stands. Only
     /// three judgements retry: a login screen, a
     /// contents page naming no episode link, and
@@ -8483,7 +8491,7 @@ enum PageSaver {
     /// extracts nothing by design, so it never
     /// retries on the body either.
     @MainActor
-    private static func lightFetchRetryReason(
+    private static func textMaterialOnlyRetryReason(
         loaded: LoadedPage, item: LinkItem?,
         settings: NovelDomainSettings,
         store: NovelStore
@@ -8538,17 +8546,25 @@ enum PageSaver {
     }
 }
 
-/// The compiled content rule list the light
-/// fetch loads with: external script, CSS and
-/// font resources are blocked, images are not.
-/// Compiled once and kept; a compile failure
-/// answers nil and the fetch runs as before
-/// instead of failing. Page scripts are stopped
-/// separately by the web view's own setting, so
-/// inline script neither runs nor is fetched
-/// around.
+/// The compiled content rule list the
+/// text-material-only fetch loads with: only
+/// the page's own HTML, images and SVG are
+/// fetched. The first rule blocks every other
+/// resource kind; the second blocks a document
+/// loaded inside a frame (embedded HTML),
+/// while an SVG opened as a document is a
+/// different kind and stands, as does the
+/// page itself in the top frame. Compiled once
+/// and kept under the original identifier, so
+/// recompiling overwrites the old list and no
+/// old rule stands. A compile failure answers
+/// nil, records one diagnostic line, and the
+/// fetch runs as before instead of failing.
+/// Page scripts are stopped separately by the
+/// web view's own setting, so inline script
+/// neither runs nor is fetched around.
 @MainActor
-enum LightFetchRuleList {
+enum TextMaterialOnlyRuleList {
     private static var compiledList: WKContentRuleList?
     private static var compileFailed = false
 
@@ -8556,40 +8572,50 @@ enum LightFetchRuleList {
         if let compiledList { return compiledList }
         if compileFailed { return nil }
         let rules = """
-        [{"trigger":{"url-filter":".*","resource-type":["script","style-sheet","font"]},"action":{"type":"block"}}]
+        [{"trigger":{"url-filter":".*","resource-type":["script","style-sheet","font","media","raw","popup","ping","fetch","websocket","csp-report","other"]},"action":{"type":"block"}},{"trigger":{"url-filter":".*","resource-type":["document"],"load-context":["child-frame"]},"action":{"type":"block"}}]
         """
-        let list = await withCheckedContinuation {
-            (continuation:
-                CheckedContinuation<
-                    WKContentRuleList?, Never>) in
-            WKContentRuleListStore.default()
-                .compileContentRuleList(
-                    forIdentifier:
-                        "pocketLink.lightFetch",
-                    encodedContentRuleList: rules
-                ) { list, _ in
-                    continuation.resume(returning: list)
-                }
-        }
+        let (list, error) =
+            await withCheckedContinuation {
+                (continuation:
+                    CheckedContinuation<
+                        (WKContentRuleList?, Error?),
+                        Never>) in
+                WKContentRuleListStore.default()
+                    .compileContentRuleList(
+                        forIdentifier:
+                            "pocketLink.lightFetch",
+                        encodedContentRuleList: rules
+                    ) { list, error in
+                        continuation.resume(
+                            returning: (list, error))
+                    }
+            }
         if let list {
             compiledList = list
         } else {
             compileFailed = true
+            PageDiagnostic.record(
+                "テキスト素材以外を除外する指定の"
+                    + "作成に失敗したため、今までの"
+                    + "取得で進みます 理由="
+                    + (error?.localizedDescription
+                        ?? "不明"))
         }
         return list
     }
 }
 
-/// How often the light fetch had to fetch again
-/// the way as before, by domain and reason,
+/// How often the text-material-only fetch had
+/// to fetch again the way as before, by domain
+/// and reason,
 /// counted for this run of the app alone: a
 /// domain that retries every time is visible in
 /// the diagnostic instead of silently costing
-/// two fetches, and nothing stops the light
-/// fetch automatically however often it
-/// retries.
+/// two fetches, and nothing stops the
+/// text-material-only fetch automatically
+/// however often it retries.
 @MainActor
-enum LightFetchRetryDiagnostic {
+enum TextMaterialOnlyRetryDiagnostic {
     private static var counts: [String: Int] = [:]
 
     static func record(domain: String, reason: String) {
@@ -8743,14 +8769,15 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
     private var networkToken: NetworkActivityToken?
     private var save = true
     private var captureArchiveData = false
-    /// The light fetch: external script, CSS and
-    /// font resources blocked by the rule list,
-    /// page script not run, and no body-extraction
-    /// wait before saving (the wait belongs to
-    /// the fetch as before, which is also the
-    /// retry when the light page cannot stand).
-    private let lightFetch: Bool
-    private let lightRuleList: WKContentRuleList?
+    /// The text-material-only fetch: only HTML,
+    /// images and SVG fetched, everything else
+    /// blocked by the rule list, page script not
+    /// run, and no body-extraction wait before
+    /// saving (the wait belongs to the fetch as
+    /// before, which is also the retry when the
+    /// text-material-only page cannot stand).
+    private let textMaterialOnlyFetch: Bool
+    private let textMaterialOnlyRuleList: WKContentRuleList?
     private var acceptResult: () -> Bool = { true }
     /// When this load's timeout runs out. Collecting
     /// the page's records at the end is bounded by
@@ -8766,15 +8793,15 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
          origin: PageArchiveStore.SaveOrigin,
          itemOverride: LinkItem? = nil,
          token: PageArchiveStore.SaveToken? = nil,
-         lightFetch: Bool = false,
-         lightRuleList: WKContentRuleList? = nil) {
+         textMaterialOnlyFetch: Bool = false,
+         textMaterialOnlyRuleList: WKContentRuleList? = nil) {
         self.itemID = itemID
         self.registeredURL = registeredURL
         self.origin = origin
         self.itemOverride = itemOverride
         self.saveToken = token
-        self.lightFetch = lightFetch
-        self.lightRuleList = lightRuleList
+        self.textMaterialOnlyFetch = textMaterialOnlyFetch
+        self.textMaterialOnlyRuleList = textMaterialOnlyRuleList
     }
 
     func load(url: URL, timeout: TimeInterval, save: Bool,
@@ -8795,17 +8822,17 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .default()
         configuration.allowsInlineMediaPlayback = true
-        if lightFetch {
-            // No page script runs and no external
-            // script, CSS or font is fetched; images
-            // still load. The app's own scripts (the
+        if textMaterialOnlyFetch {
+            // No page script runs and only HTML,
+            // images and SVG are fetched. The app's
+            // own scripts (the
             // storage bridge, taking the HTML out)
             // are not page script and still run.
             configuration.defaultWebpagePreferences
                 .allowsContentJavaScript = false
-            if let lightRuleList {
+            if let textMaterialOnlyRuleList {
                 configuration.userContentController
-                    .add(lightRuleList)
+                    .add(textMaterialOnlyRuleList)
             }
         }
         configuration.userContentController.add(
@@ -8997,7 +9024,7 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
                     // caller compares this archive
                     // against the saved page and only
                     // then decides to store it.
-                    if !self.lightFetch {
+                    if !self.textMaterialOnlyFetch {
                         await NovelBodyExtractionService
                             .waitBeforeSave(
                                 itemID: self.itemID,

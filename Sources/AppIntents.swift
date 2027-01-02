@@ -360,7 +360,7 @@ struct AddPocketLinkTaskIntent: AppIntent {
     @Parameter(title: "終了日")
     var endDate: Date?
 
-    @Parameter(title: "開始時間（空なら開始時間なし）")
+    @Parameter(title: "開始時刻（空なら開始時刻なし）")
     var startTime: Date?
 
     @Parameter(title: "未完了が残っていたら次回分を作らない", default: true)

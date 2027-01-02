@@ -342,12 +342,21 @@ final class NovelEpisodeFetchBudget {
 }
 
 struct NovelDomainSettings: Codable, Equatable {
+    /// The one name this setting is shown under,
+    /// in the domain settings row and in the
+    /// restore preview alike.
+    static let textMaterialOnlyFetchName =
+        "テキスト素材以外を除外"
     var maxConcurrent: Int = 1
     var waitSeconds: Int = 1
     /// Whether off-screen fetches of this domain
-    /// skip external script, CSS and font
-    /// resources and run no page script, to save
-    /// battery on prefetch. Optional so older
+    /// fetch only text material (HTML, images
+    /// and SVG), exclude everything else and
+    /// run no page script, to save battery on
+    /// prefetch. Stored under the original key
+    /// `skipScriptStyleFontFetch` so existing
+    /// settings and backups read as they are.
+    /// Optional so older
     /// data decodes as unrecorded and reads as
     /// off: an existing domain stays off until
     /// chosen (or filled by 「初期を登録」 while
@@ -359,7 +368,7 @@ struct NovelDomainSettings: Codable, Equatable {
     /// turns it on for カクヨム・なろう・
     /// ベリーズカフェ and off for アルファポリス,
     /// whose body only arrives through script.
-    var skipScriptStyleFontFetch: Bool? = nil
+    var textMaterialOnlyFetch: Bool? = nil
     /// Prefetch count for the background batch. This
     /// is the original single count, kept under its
     /// original key so existing settings carry over
@@ -520,8 +529,8 @@ struct NovelDomainSettings: Codable, Equatable {
     var effectiveBodyExtractionWaitSeconds: Int {
         bodyExtractionWaitSeconds ?? 0
     }
-    var skipsScriptStyleFontFetch: Bool {
-        skipScriptStyleFontFetch ?? false
+    var excludesNonTextMaterial: Bool {
+        textMaterialOnlyFetch ?? false
     }
     /// The display pages of this domain open in:
     /// page display unless body-text display was
@@ -609,7 +618,7 @@ struct NovelDomainSettings: Codable, Equatable {
         settings.bodyEndWording = []
         settings.bodyDiscardPageData = true
         settings.bodyExtractionWaitSeconds = 0
-        settings.skipScriptStyleFontFetch = true
+        settings.textMaterialOnlyFetch = true
         return settings
     }
 
@@ -754,8 +763,9 @@ struct NovelDomainSettings: Codable, Equatable {
         // waits for it to arrive.
         settings.bodyExtractionWaitSeconds = 3
         // The body only arrives through script,
-        // so the light fetch starts off here.
-        settings.skipScriptStyleFontFetch = false
+        // so text-material-only fetch starts
+        // off here.
+        settings.textMaterialOnlyFetch = false
         return settings
     }
 
@@ -867,7 +877,7 @@ struct NovelDomainSettings: Codable, Equatable {
         }
     }
 
-    enum CodingKeys: String, CodingKey { case maxConcurrent, waitSeconds, skipScriptStyleFontFetch, prefetchCount, bulkPrefetchCount, individualPrefetchCount, prefetchBasis, autoUpdateIntervalMinutes, previousWording, nextWording, contentsPreviousWording, contentsNextWording, firstEpisodeWording, episodeRegexPatterns, chapterTitleWording, chapterHeadingWording, bodyStartWording, bodyEndWording, bodyKeepFurigana, bodyKeepImages, bodyDiscardPageData, bodyExtractionWaitSeconds, openingDisplay }
+    enum CodingKeys: String, CodingKey { case maxConcurrent, waitSeconds, textMaterialOnlyFetch = "skipScriptStyleFontFetch", prefetchCount, bulkPrefetchCount, individualPrefetchCount, prefetchBasis, autoUpdateIntervalMinutes, previousWording, nextWording, contentsPreviousWording, contentsNextWording, firstEpisodeWording, episodeRegexPatterns, chapterTitleWording, chapterHeadingWording, bodyStartWording, bodyEndWording, bodyKeepFurigana, bodyKeepImages, bodyDiscardPageData, bodyExtractionWaitSeconds, openingDisplay }
     init(from decoder: Decoder) throws {
         _ = decoder.decodeIssues
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -882,9 +892,9 @@ struct NovelDomainSettings: Codable, Equatable {
             forKey: .waitSeconds, default: 1,
             label: "小説ドメイン別設定（待ち時間）",
             range: 1...10)
-        skipScriptStyleFontFetch = c.tolerantOptional(
-            Bool.self, forKey: .skipScriptStyleFontFetch,
-            label: "小説ドメイン別設定（スクリプト・CSS・フォントを取得しない）",
+        textMaterialOnlyFetch = c.tolerantOptional(
+            Bool.self, forKey: .textMaterialOnlyFetch,
+            label: "小説ドメイン別設定（\(Self.textMaterialOnlyFetchName)）",
             recordMissing: false)
         prefetchCount = c.tolerantInt(
             forKey: .prefetchCount, default: 1,
@@ -16628,19 +16638,20 @@ struct NovelDomainSettingsView: View {
             }
             .tint(.primary)
             SettingsInfoToggleRow(
-                label: "スクリプト・CSS・フォントを取得しない",
-                explanation: "更新確認・先取り・続き位置を辿る取得・目次取得・保存待ちなど、画面外の取得にだけ効きます。手動表示・再読み込み・HTML再取得・「Webページを見る」は今まで通りです。共通部品がないときと、その日最初の保存のときは今までの取得になります。本文や目次リンクが取れなかったとき、ログイン画面と判定したときは、今までの取得で1回取り直します。",
-                isOn: skipScriptStyleFontFetchBinding)
-            if settings.skipScriptStyleFontFetch == nil,
+                label: NovelDomainSettings
+                    .textMaterialOnlyFetchName,
+                explanation: "テキスト素材とはHTML・画像・SVGのことです。オンのとき、更新確認・先取り・続き位置を辿る取得・目次取得・保存待ちなど画面外の取得では、HTML・画像・SVGだけを取得し、スクリプト・CSS・フォント・動画・音声・その他の通信・ポップアップ・埋め込みHTMLなど、それ以外は取得しません。ページ内のスクリプトも実行しません。手動表示・再読み込み・HTML再取得・「Webページを見る」は今まで通りです。共通部品がないときと、その日最初の保存のときは今までの取得になります。本文や目次リンクが取れなかったとき、ログイン画面と判定したときは、今までの取得で1回取り直します。",
+                isOn: textMaterialOnlyFetchBinding)
+            if settings.textMaterialOnlyFetch == nil,
                let initialSettings {
                 Button("初期を登録") {
                     store.updateSettings { all in
                         var next = all.domainSettings[domain]
                             ?? NovelDomainSettings()
-                        if next.skipScriptStyleFontFetch == nil {
-                            next.skipScriptStyleFontFetch =
+                        if next.textMaterialOnlyFetch == nil {
+                            next.textMaterialOnlyFetch =
                                 initialSettings
-                                .skipScriptStyleFontFetch
+                                .textMaterialOnlyFetch
                         }
                         all.domainSettings[domain] = next
                     }
@@ -17078,19 +17089,20 @@ struct NovelDomainSettingsView: View {
             })
     }
 
-    /// Toggle over the optional light-fetch
-    /// choice: reading shows its effective value
+    /// Toggle over the optional
+    /// text-material-only fetch choice: reading
+    /// shows its effective value
     /// (unrecorded = off), writing records the
     /// choice for this domain.
-    private var skipScriptStyleFontFetchBinding:
+    private var textMaterialOnlyFetchBinding:
         Binding<Bool> {
         Binding(
-            get: { settings.skipsScriptStyleFontFetch },
+            get: { settings.excludesNonTextMaterial },
             set: { value in
                 store.updateSettings { all in
                     var next = all.domainSettings[domain]
                         ?? NovelDomainSettings()
-                    next.skipScriptStyleFontFetch = value
+                    next.textMaterialOnlyFetch = value
                     all.domainSettings[domain] = next
                 }
             })

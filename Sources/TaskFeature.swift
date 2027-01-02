@@ -7894,15 +7894,58 @@ struct TaskCard: View, Equatable {
     }
 }
 
-/// A date row that can be blank, shared by the definition
-/// editor, the template editor and the occurrence editor:
-/// a date picker with a clear button, or an empty field
-/// that tapping fills with a date to choose. No wording
-/// for the blank state is shown.
+/// The × that empties an optional row again, shared by
+/// every blank-able row below.
+private struct OptionalRowClearButton: View {
+    let label: String
+    let clear: () -> Void
+
+    var body: some View {
+        Button {
+            clear()
+        } label: {
+            Image(systemName: "xmark.circle.fill")
+                .foregroundStyle(.secondary)
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel("\(label)を消す")
+    }
+}
+
+/// The empty field of an optional row: tapping it fills
+/// the row with the value it already holds, to choose
+/// from there. No wording for the blank state is shown.
+private struct OptionalRowEmptyField: View {
+    let label: String
+    let fill: () -> Void
+
+    var body: some View {
+        Button {
+            fill()
+        } label: {
+            Text("")
+                .frame(minWidth: 110, minHeight: 28)
+                .background(
+                    Color.secondary.opacity(0.12),
+                    in: RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(label)を選ぶ")
+    }
+}
+
+/// A date (or time) row that can be blank, shared by the
+/// definition editor, the template editor and the
+/// occurrence editor: a picker with a clear button, or
+/// an empty field that tapping fills with the value the
+/// row holds (today, or the current time, for a new
+/// simple task) to choose from there. Clearing keeps
+/// that value, so tapping again brings it back.
 struct OptionalTaskDateRow: View {
     let label: String
     @Binding var hasDate: Bool
     @Binding var day: Date
+    var displayedComponents: DatePickerComponents = .date
 
     var body: some View {
         HStack {
@@ -7910,28 +7953,48 @@ struct OptionalTaskDateRow: View {
             Spacer()
             if hasDate {
                 DatePicker("", selection: $day,
-                           displayedComponents: .date)
+                           displayedComponents:
+                               displayedComponents)
                     .labelsHidden()
-                Button {
+                OptionalRowClearButton(label: label) {
                     hasDate = false
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.borderless)
-                .accessibilityLabel("\(label)を消す")
             } else {
-                Button {
+                OptionalRowEmptyField(label: label) {
                     hasDate = true
-                } label: {
-                    Text("")
-                        .frame(minWidth: 110, minHeight: 28)
-                        .background(
-                            Color.secondary.opacity(0.12),
-                            in: RoundedRectangle(cornerRadius: 8))
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("\(label)を選ぶ")
+            }
+        }
+    }
+}
+
+/// The 目安時間 row that can be blank, in the same
+/// shape as OptionalTaskDateRow: the shared duration
+/// field with a clear button, or an empty field that
+/// tapping fills with the minutes the row holds (the
+/// new-task default for a simple task).
+struct OptionalTaskEstimateRow: View {
+    @Binding var hasEstimate: Bool
+    @Binding var estimateMinutes: Int
+
+    var body: some View {
+        if hasEstimate {
+            HStack(spacing: 8) {
+                MinutesDurationField(
+                    title: "目安時間",
+                    minutes: $estimateMinutes,
+                    range: 0...1440)
+                OptionalRowClearButton(label: "目安時間") {
+                    hasEstimate = false
+                }
+            }
+        } else {
+            HStack {
+                Text("目安時間")
+                Spacer()
+                OptionalRowEmptyField(label: "目安時間") {
+                    hasEstimate = true
+                }
             }
         }
     }
@@ -8458,10 +8521,13 @@ struct TaskDefinitionEditView: View {
     private let isNewDraft: Bool
     /// True for 簡単タスクを追加: the same new-task
     /// editor and the same save, showing only the
-    /// task name, the start day and the start time.
+    /// task name (focused at once), the start day,
+    /// the start time and the estimate. Those three
+    /// are optional and start blank; tapping an empty
+    /// field fills it with today / the current time /
+    /// the new-task estimate to choose from there.
     /// Everything not shown keeps the new-task
-    /// defaults (the default tags included), except
-    /// the estimate, which a simple task never has.
+    /// defaults, the default tags included.
     private let isSimpleAdd: Bool
 
     /// Every editable screen value, for comparing the
@@ -8554,6 +8620,10 @@ struct TaskDefinitionEditView: View {
     /// sending with no unsaved changes carries the saved
     /// values even after an earlier send saved edits.
     @State private var lastSavedDefinition: TaskDefinition?
+    /// Set only for 簡単タスクを追加, so the task name
+    /// can be typed as soon as the screen opens. The
+    /// ordinary editor never takes the focus itself.
+    @FocusState private var nameFieldFocused: Bool
 
     init(definition: TaskDefinition?,
          taskTags: [String],
@@ -8665,9 +8735,15 @@ struct TaskDefinitionEditView: View {
         _normalDayShift = State(initialValue: definition?.normalDayShift ?? .none)
         _repeatStyleID = State(initialValue: definition?.repeatStyleID)
         // A new task starts with today's date; clearing the
-        // field makes it blank.
+        // field makes it blank. A simple task instead
+        // starts blank: 任意 means no value until the
+        // empty field is tapped, which fills in today
+        // (the logical day already held in startDay).
+        let initialHasScheduledDate =
+            definition?.hasScheduledDateValue
+            ?? !isSimpleAdd
         _hasScheduledDate = State(
-            initialValue: definition?.hasScheduledDateValue ?? true)
+            initialValue: initialHasScheduledDate)
         _startDay = State(initialValue: start)
         _hasEndDay = State(initialValue: definition?.endDay != nil)
         _endDay = State(initialValue: definition?.endDay ?? start)
@@ -8677,19 +8753,28 @@ struct TaskDefinitionEditView: View {
         _skipNextIfPendingExists = State(
             initialValue: definition?.skipsNextIfPendingExists ?? true
         )
-        _hasEstimate = State(initialValue: definition == nil
+        // A simple task's estimate also starts blank;
+        // tapping the empty field fills in the new-task
+        // default held in estimateMinutes.
+        let initialHasEstimate = definition == nil
             ? (isSimpleAdd ? false
                : NewTaskDefaults.hasEstimate)
-            : definition?.estimateMinutes != nil)
+            : definition?.estimateMinutes != nil
+        _hasEstimate = State(initialValue: initialHasEstimate)
         _estimateMinutes = State(initialValue:
             definition?.estimateMinutes
                 ?? NewTaskDefaults.estimateMinutes)
         // A brand-new task starts with a start time at the
         // current time; an existing task (including one saved
         // before start times became optional) keeps the time
-        // it has.
-        _hasStartTime = State(initialValue: definition?.hasStartTimeValue
-            ?? NewTaskDefaults.hasStartTime)
+        // it has. A simple task starts blank instead, and
+        // tapping the empty field fills in the current
+        // time already held in time.
+        let initialHasStartTime =
+            definition?.hasStartTimeValue
+            ?? (isSimpleAdd ? false
+                : NewTaskDefaults.hasStartTime)
+        _hasStartTime = State(initialValue: initialHasStartTime)
         _deadlineKind = State(initialValue: definition?.deadlineKind ?? .none)
         _deadlineTime = State(initialValue: calendar.date(
             bySettingHour: definition?.deadlineHour ?? 23,
@@ -8732,8 +8817,7 @@ struct TaskDefinitionEditView: View {
                         .month, from: logicalToday),
                 normalDayShift: definition?.normalDayShift ?? .none,
                 repeatStyleID: definition?.repeatStyleID,
-                hasScheduledDate:
-                    definition?.hasScheduledDateValue ?? true,
+                hasScheduledDate: initialHasScheduledDate,
                 startDay: calendar.startOfDay(for: start),
                 hasEndDay: definition?.endDay != nil,
                 endDay: calendar.startOfDay(
@@ -8743,14 +8827,10 @@ struct TaskDefinitionEditView: View {
                     : (definition?.isEnabled ?? true),
                 skipNextIfPendingExists:
                     definition?.skipsNextIfPendingExists ?? true,
-                hasEstimate: definition == nil
-                    ? (isSimpleAdd ? false
-                       : NewTaskDefaults.hasEstimate)
-                    : definition?.estimateMinutes != nil,
+                hasEstimate: initialHasEstimate,
                 estimateMinutes: definition?.estimateMinutes
                     ?? NewTaskDefaults.estimateMinutes,
-                hasStartTime: definition?.hasStartTimeValue
-                    ?? NewTaskDefaults.hasStartTime,
+                hasStartTime: initialHasStartTime,
                 deadlineKind: definition?.deadlineKind ?? .none,
                 deadlineHour: definition?.deadlineHour ?? 23,
                 deadlineMinute: definition?.deadlineMinute ?? 59,
@@ -8852,6 +8932,15 @@ struct TaskDefinitionEditView: View {
         }
         if let scheduleMessage = scheduleBinding.wrappedValue.validationMessage {
             return scheduleMessage
+        }
+        // Simple add only: a start time with no start
+        // day is an error, and neither value is cleared
+        // for the user. The ordinary editor keeps a
+        // dateless one-off's start time unused, and a
+        // repeat uses it on each occurrence's day, so
+        // this must not spread there.
+        if isSimpleAdd, !hasScheduledDate, hasStartTime {
+            return "開始時刻を入れたら、開始日も入力してください。"
         }
         if hasEstimate, !(0...1440).contains(estimateMinutes) {
             return "目安時間は0分から1440分で入力してください。"
@@ -8955,6 +9044,7 @@ struct TaskDefinitionEditView: View {
                 Section {
                     TextField(isSimpleAdd ? "タスク名" : "文言",
                               text: $text)
+                        .focused($nameFieldFocused)
                     if !isSimpleAdd {
                     TextField("メモ（任意）", text: $memo, axis: .vertical)
                         .lineLimit(1...3)
@@ -8993,13 +9083,20 @@ struct TaskDefinitionEditView: View {
                 }
                 Section {
                     if isSimpleAdd {
-                        DatePicker("開始日",
-                                   selection: $startDay,
-                                   displayedComponents: .date)
-                        DatePicker("開始時間",
-                                   selection: $time,
-                                   displayedComponents:
-                                       .hourAndMinute)
+                        OptionalTaskDateRow(
+                            label: "開始日",
+                            hasDate: $hasScheduledDate,
+                            day: $startDay)
+                        OptionalTaskDateRow(
+                            label: "開始時刻",
+                            hasDate: $hasStartTime,
+                            day: $time,
+                            displayedComponents:
+                                .hourAndMinute)
+                        OptionalTaskEstimateRow(
+                            hasEstimate: $hasEstimate,
+                            estimateMinutes:
+                                $estimateMinutes)
                     } else {
                     OptionalTaskDateRow(
                         label: repeatKind == .once ? "予定日" : "開始日",
@@ -9012,7 +9109,7 @@ struct TaskDefinitionEditView: View {
                     // on each occurrence's day.
                     let datelessOneOff = repeatKind == .once
                         && !hasScheduledDate
-                    Toggle("開始時間を設定", isOn: $hasStartTime)
+                    Toggle("開始時刻を設定", isOn: $hasStartTime)
                         .disabled(datelessOneOff)
                     if hasStartTime {
                         DatePicker("開始時刻", selection: $time, displayedComponents: .hourAndMinute)
@@ -9139,6 +9236,12 @@ struct TaskDefinitionEditView: View {
             }
             .navigationTitle(definitionEditorTitle)
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                guard isSimpleAdd else { return }
+                DispatchQueue.main.async {
+                    nameFieldFocused = true
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("キャンセル") { dismiss() }
@@ -10395,7 +10498,7 @@ struct TaskOccurrenceEditView: View {
                                 occurrenceDayAnchor = $0
                                 occurrenceDay = $0
                             }))
-                    Toggle("開始時間を設定", isOn: $hasStartTime)
+                    Toggle("開始時刻を設定", isOn: $hasStartTime)
                         .disabled(occurrenceDay == nil)
                     if hasStartTime {
                         DatePicker("開始時刻", selection: $startTime,
