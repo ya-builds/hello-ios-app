@@ -137,6 +137,34 @@ enum RemainingNotificationStopMode: String, Codable, CaseIterable, Identifiable 
     }
 }
 
+/// One 事前通知 combination inside an individual
+/// notification rule: targets carrying `tag` also ring
+/// once, `minutesBefore` before their start time. The
+/// choices are fixed (no free input); a stored value
+/// outside them (a hand-edited backup) is kept as read
+/// and ignored when generating, never dropped on read.
+struct RemainingPreNotification: Codable, Equatable, Hashable {
+    var tag: String
+    var minutesBefore: Int
+
+    static let choices = [5, 10, 15, 30, 45, 60, 90, 120]
+
+    var isValidChoice: Bool {
+        Self.choices.contains(minutesBefore)
+    }
+
+    static func label(minutesBefore: Int) -> String {
+        switch minutesBefore {
+        case 60: return "1時間前"
+        case 90: return "1時間30分前"
+        case 120: return "2時間前"
+        default: return "\(minutesBefore)分前"
+        }
+    }
+
+    var label: String { Self.label(minutesBefore: minutesBefore) }
+}
+
 struct RemainingNotificationRule: Identifiable, Codable, Equatable {
     var id = UUID()
     /// Nil means the overall rule. A string is a tag rule; "なし" is the
@@ -177,6 +205,12 @@ struct RemainingNotificationRule: Identifiable, Codable, Equatable {
     /// normal days only, or rest days only. Applies to both
     /// the まとめ and 個別 notifications of this rule.
     var targetDay: RemainingNotificationTargetDay = .unspecified
+    /// 事前通知 combinations for this rule's individual
+    /// notifications. Empty is off, and is the default:
+    /// existing rules and the initial rules gain none
+    /// automatically, and rules saved before this existed
+    /// (and older backups) decode as empty.
+    var preNotifications: [RemainingPreNotification] = []
 
     var targetLabel: String { tag ?? "全体" }
     var timeText: String { String(format: "%d:%02d", hour, minute) }
@@ -188,6 +222,23 @@ struct RemainingNotificationRule: Identifiable, Codable, Equatable {
     }
 
     var summaryText: String { summaryText(isTask: false) }
+
+    /// 「開始前：外出15分前・準備30分前」, smallest
+    /// minutes first; nil when no combination is
+    /// registered, so only rules with combinations show
+    /// it in the list summary.
+    var preNotificationSummary: String? {
+        guard !preNotifications.isEmpty else { return nil }
+        let parts = preNotifications
+            .sorted {
+                if $0.minutesBefore != $1.minutesBefore {
+                    return $0.minutesBefore < $1.minutesBefore
+                }
+                return $0.tag < $1.tag
+            }
+            .map { "\($0.tag)\($0.label)" }
+        return "開始前：" + parts.joined(separator: "・")
+    }
 
     /// For a task-tag rule the start time, scope and optional-site setting
     /// do not apply (each task starts at its own time), so they are left
@@ -204,11 +255,13 @@ struct RemainingNotificationRule: Identifiable, Codable, Equatable {
         // Unspecified adds nothing, as before.
         let dayParts: [String] = targetDay == .unspecified
             ? [] : [targetDay.label]
+        let preParts = preNotificationSummary.map { [$0] } ?? []
         if isTask, !individualEnabled {
-            return (dayParts + ["個別なし"]).joined(separator: "・")
+            return (dayParts + ["個別なし"] + preParts)
+                .joined(separator: "・")
         }
         if !isTask, !aggregateEnabled, !individualEnabled {
-            return (dayParts + ["まとめなし・個別なし"])
+            return (dayParts + ["まとめなし・個別なし"] + preParts)
                 .joined(separator: "・")
         }
         var parts: [String] = dayParts
@@ -238,6 +291,7 @@ struct RemainingNotificationRule: Identifiable, Codable, Equatable {
         if stopMode == .untilStoppedOrCompleted, let endDate {
             parts.append(endDate.formatted(.dateTime.month(.twoDigits).day(.twoDigits).hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)) + "まで")
         }
+        parts += preParts
         return parts.joined(separator: "・")
     }
 
@@ -350,6 +404,7 @@ struct RemainingNotificationRule: Identifiable, Codable, Equatable {
             && lhs.individualEnabled == rhs.individualEnabled
             && lhs.memo == rhs.memo
             && lhs.targetDay == rhs.targetDay
+            && lhs.preNotifications == rhs.preNotifications
     }
 }
 
@@ -370,7 +425,7 @@ extension RemainingNotificationRule {
             case includeOptional, intervalMinutes, intervalMode
             case maxCount, endTimeMinutes, endDate, stopMode
             case aggregateEnabled, individualEnabled, memo
-            case targetDay
+            case targetDay, preNotifications
         }
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = container.tolerant(
@@ -432,6 +487,14 @@ extension RemainingNotificationRule {
         targetDay = container.tolerantOptional(
             RemainingNotificationTargetDay.self, forKey: .targetDay,
             label: "未完了通知ルールの過ごし方") ?? .unspecified
+        // Missing in rules saved before 事前通知 existed
+        // (and in older backups): no combinations, off.
+        // Optional decoding, so an older backup is not
+        // reported as missing a field it never had.
+        preNotifications = container.tolerantOptionalArray(
+            RemainingPreNotification.self,
+            forKey: .preNotifications,
+            label: "未完了通知ルールの事前通知") ?? []
     }
 }
 
@@ -1371,9 +1434,30 @@ final class RemainingNotificationStore: ObservableObject {
         guard old != new else { return }
         var updated = settings
         var changed = false
-        for index in updated.rules.indices where updated.rules[index].tag == old {
-            updated.rules[index].tag = new
-            changed = true
+        for index in updated.rules.indices {
+            if updated.rules[index].tag == old {
+                updated.rules[index].tag = new
+                changed = true
+            }
+            // 事前通知 combinations follow the tag name;
+            // a rename merging into an existing tag can
+            // make the same combination twice in one rule,
+            // which is kept once.
+            if updated.rules[index].preNotifications
+                .contains(where: { $0.tag == old }) {
+                var seen = Set<RemainingPreNotification>()
+                updated.rules[index].preNotifications =
+                    updated.rules[index].preNotifications
+                        .map {
+                            $0.tag == old
+                                ? RemainingPreNotification(
+                                    tag: new,
+                                    minutesBefore: $0.minutesBefore)
+                                : $0
+                        }
+                        .filter { seen.insert($0).inserted }
+                changed = true
+            }
         }
         if changed { settings = updated }
     }
@@ -1381,12 +1465,22 @@ final class RemainingNotificationStore: ObservableObject {
     func deleteTag(_ tag: String) {
         var updated = settings
         let removed = updated.rules.filter { $0.tag == tag }
-        guard !removed.isEmpty else { return }
+        var changed = !removed.isEmpty
         updated.rules.removeAll { $0.tag == tag }
         for rule in removed {
             clearStopped(forRuleID: rule.id.uuidString, in: &updated)
         }
-        settings = updated
+        // 事前通知 combinations naming the deleted tag
+        // go with it, in every remaining rule.
+        for index in updated.rules.indices
+        where updated.rules[index].preNotifications
+            .contains(where: { $0.tag == tag }) {
+            updated.rules[index].preNotifications.removeAll {
+                $0.tag == tag
+            }
+            changed = true
+        }
+        if changed { settings = updated }
     }
 
     func refreshAuthorization() async {
@@ -1483,7 +1577,11 @@ final class RemainingNotificationStore: ObservableObject {
         guard generation == scheduleGeneration else { return 0 }
         let deliveredChainKeys = Set(delivered.compactMap { notification -> String? in
             let info = notification.request.content.userInfo
-            guard let ruleID = info["ruleID"] as? String,
+            // A delivered 事前通知 is not the start chain
+            // having rung: it must not suppress the start
+            // notification's immediate revival.
+            guard info["phase"] as? String != "pre",
+                  let ruleID = info["ruleID"] as? String,
                   let chainStartText = info["chainStart"] as? String,
                   let chainStart = Double(chainStartText) else { return nil }
             return "\(ruleID)|\(Int(chainStart))"
@@ -1508,6 +1606,12 @@ final class RemainingNotificationStore: ObservableObject {
         candidateGroups += taskTimingCandidateGroups(context: context, now: now, limit: regularBudget, decisions: chainDecisions)
         candidateGroups += siteTimingCandidateGroups(context: context, now: now, limit: regularBudget)
         candidateGroups = mergeCompletionCandidates(groups: candidateGroups)
+        // 事前通知 are derived from the start chains
+        // themselves, so their target judgement (rule
+        // assignment, 対象の日, started/completed/また今度,
+        // stops) is exactly the start notification's.
+        candidateGroups += preNotificationCandidateGroups(
+            from: candidateGroups, context: context, now: now)
         // 過ごし方ごとの通知開始時刻, final check: a chain
         // that started on an earlier logical day and repeats
         // past 日替わり時刻 (止めるまで／完了するまで, with no
@@ -1545,6 +1649,7 @@ final class RemainingNotificationStore: ObservableObject {
             // Face ID lock, 内容を隠す: no titles in notifications.
             content.body = AppLockStore.currentConfig().hidesNotificationContent
                 ? (candidate.phase == "start"
+                    || candidate.phase == "pre"
                     ? "開始時刻です" : "未完了があります")
                 : (candidate.bodyText ?? candidate.taskText ?? candidate.rule.bodyText)
             content.sound = .default
@@ -1666,6 +1771,14 @@ final class RemainingNotificationStore: ObservableObject {
         /// completion aggregate whose entries resume
         /// separately.
         var entryChecksUsedAfter: [String: Int] = [:]
+        /// A 事前通知 derived from a start chain. It does
+        /// not consume the rule's maximum count and is
+        /// dropped before every other candidate when the
+        /// reservation budget is full.
+        var isPreNotification = false
+        /// Tags the target carries, for matching 事前通知
+        /// combinations on a start chain.
+        var targetTags: [String] = []
 
         var key: String {
             "\(rule.id.uuidString)|\(notificationKind)|\(phase ?? "-")|\(entryID ?? occurrenceID?.uuidString ?? "-")|\(entryIDs.joined(separator: ","))|\(chainStart.timeIntervalSince1970)|\(date.timeIntervalSince1970)"
@@ -2234,6 +2347,99 @@ final class RemainingNotificationStore: ObservableObject {
         return hasCurrentRemaining(rule: rule, context: context, now: now)
     }
 
+    /// 事前通知 candidates derived from the start chains
+    /// in `groups`: for each start chain whose rule has a
+    /// combination matching a tag the target carries, one
+    /// candidate per combination, that many minutes
+    /// before the start moment. A fire time before the
+    /// day's 通知開始時刻 or 日替わり時刻 is delayed to
+    /// that floor and the body's あと○分 follows the real
+    /// remainder; a delayed time at or past the start, or
+    /// a fire time already past when this runs (the
+    /// combination was registered, or the app opened,
+    /// after it), produces nothing for that combination.
+    /// Combinations outside the fixed choices and
+    /// duplicates are ignored here, never dropped from
+    /// the stored rule. The same target ringing at the
+    /// same moment from several combinations (the floor
+    /// can merge them) is one notification.
+    private func preNotificationCandidateGroups(
+        from groups: [[Candidate]],
+        context: RemainingNotificationContext,
+        now: Date
+    ) -> [[Candidate]] {
+        let boundary = DayBoundary(
+            minutes: context.dayBoundaryMinutes)
+        // One representative per start chain: its earliest
+        // candidate. Repeats of the chain derive nothing.
+        var chains: [String: Candidate] = [:]
+        for candidate in groups.flatMap({ $0 })
+        where candidate.phase == "start"
+            && candidate.rule.individualEnabled
+            && !candidate.rule.preNotifications.isEmpty {
+            let key = "\(candidate.rule.id.uuidString)|\(candidate.entryID ?? candidate.occurrenceID?.uuidString ?? "-")|\(Int(candidate.chainStart.timeIntervalSince1970))"
+            if let existing = chains[key],
+               existing.date <= candidate.date {
+                continue
+            }
+            chains[key] = candidate
+        }
+        var result: [Candidate] = []
+        var seen = Set<String>()
+        for chain in chains.values.sorted(by: {
+            $0.chainStart < $1.chainStart
+        }) {
+            let start = chain.chainStart
+            guard start > now else { continue }
+            let logicalDay = chain.logicalDay
+                ?? boundary.logicalDate(for: start)
+            let floor = max(
+                notificationFloor(
+                    logicalDay: logicalDay,
+                    context: context,
+                    boundary: boundary) ?? .distantPast,
+                boundary.actualStart(ofLogicalDay: logicalDay))
+            var combinations = Set<RemainingPreNotification>()
+            for combination in chain.rule.preNotifications
+                .filter({
+                    $0.isValidChoice
+                        && chain.targetTags.contains($0.tag)
+                })
+                .sorted(by: {
+                    $0.minutesBefore < $1.minutesBefore
+                })
+            where combinations.insert(combination).inserted {
+                let fire = max(
+                    start.addingTimeInterval(
+                        -TimeInterval(
+                            combination.minutesBefore * 60)),
+                    floor)
+                guard fire < start,
+                      fire > now.addingTimeInterval(1)
+                else { continue }
+                let dedupeKey = "\(chain.rule.id.uuidString)|\(chain.entryID ?? "-")|\(Int(start.timeIntervalSince1970))|\(Int(fire.timeIntervalSince1970))"
+                guard seen.insert(dedupeKey).inserted
+                else { continue }
+                let remainingMinutes = Int(
+                    start.timeIntervalSince(fire) / 60)
+                let startParts = Calendar.current
+                    .dateComponents([.hour, .minute], from: start)
+                var candidate = chain
+                candidate.date = fire
+                candidate.phase = "pre"
+                candidate.isChainFirst = false
+                candidate.isPreNotification = true
+                candidate.immediateKeys = []
+                candidate.checksUsedAfter = nil
+                candidate.entryChecksUsedAfter = [:]
+                candidate.bodyText =
+                    "\(chain.taskText ?? "")はあと\(remainingMinutes)分で開始です（\(startParts.hour ?? 0):\(String(format: "%02d", startParts.minute ?? 0))開始）"
+                result.append(candidate)
+            }
+        }
+        return result.map { [$0] }
+    }
+
     /// Allocation across groups (remaining rules and individual task
     /// definitions), in priority order:
     ///
@@ -2247,7 +2453,32 @@ final class RemainingNotificationStore: ObservableObject {
     ///    farther chain's first notification; no round-robin or
     ///    per-group cap may let a later notification take the slot
     ///    of an earlier one.
+    /// 事前通知 are allocated only with what the other
+    /// candidates leave: when the budget is full they are
+    /// dropped first, and the start-time notification
+    /// itself always keeps its place ahead of them.
     private func allocate(groups: [[Candidate]], budget: Int, now: Date) -> [Candidate] {
+        guard budget > 0 else { return [] }
+        let ordinaryGroups = groups.map {
+            $0.filter { !$0.isPreNotification }
+        }.filter { !$0.isEmpty }
+        let selected = allocateOrdinary(
+            groups: ordinaryGroups, budget: budget, now: now)
+        let remaining = budget - selected.count
+        guard remaining > 0 else { return selected }
+        var seen = Set<String>()
+        let pre = groups.flatMap { $0 }
+            .filter { $0.isPreNotification }
+            .sorted {
+                if $0.date != $1.date { return $0.date < $1.date }
+                return $0.key < $1.key
+            }
+            .filter { seen.insert($0.key).inserted }
+            .prefix(remaining)
+        return (selected + Array(pre)).sorted { $0.date < $1.date }
+    }
+
+    private func allocateOrdinary(groups: [[Candidate]], budget: Int, now: Date) -> [Candidate] {
         guard budget > 0 else { return [] }
         var selected: [Candidate] = []
         var selectedKeys = Set<String>()
@@ -3161,6 +3392,8 @@ final class RemainingNotificationStore: ObservableObject {
                         phase: "start",
                         entryID: entryID,
                         logicalDay: chain.effectiveDay,
+                        targetTags: chain.effective.tag.isEmpty
+                            ? [] : [chain.effective.tag],
                         into: &result
                     )
                 }
@@ -3362,11 +3595,13 @@ final class RemainingNotificationStore: ObservableObject {
                                 rule: rule, entryID: entryID,
                                 phase: "start",
                                 chainStart: scheduledStart),
+                            taskText: item.title,
                             bodyText: "\(item.title)の時間です",
                             notificationKind: "siteTiming",
                             phase: "start",
                             entryID: entryID,
                             logicalDay: logicalDay,
+                            targetTags: item.tagNames,
                             into: &result
                         )
                     }
@@ -3843,6 +4078,7 @@ final class RemainingNotificationStore: ObservableObject {
         phase: String? = nil,
         entryID: String? = nil,
         logicalDay: Date? = nil,
+        targetTags: [String] = [],
         into result: inout [Candidate]
     ) {
         let maxCount = rule.maxCount ?? Int.max
@@ -3866,7 +4102,8 @@ final class RemainingNotificationStore: ObservableObject {
                 phase: phase,
                 entryID: entryID,
                 logicalDay: logicalDay,
-                checksUsedAfter: checksUsedAfter
+                checksUsedAfter: checksUsedAfter,
+                targetTags: targetTags
             )
         }
 
@@ -4328,6 +4565,7 @@ enum RemainingNotificationActionHandler {
     static let aggregateRepeatCategoryID = "timing.aggregate.repeat"
     static let aggregateOnceCategoryID = "timing.aggregate.once"
     static let pomodoroCategoryID = "pomodoro.phaseEnd"
+    static let preCategoryID = "timing.pre"
     static let stopActionID = "remaining.stop"
     static let snoozeActionID = "remaining.snooze"
     static let startActionID = "timing.start"
@@ -4350,6 +4588,10 @@ enum RemainingNotificationActionHandler {
         intervalMinutes: Int?
     ) -> String {
         let repeats = intervalMinutes != nil
+        if phase == "pre" {
+            // 事前通知 carry no buttons.
+            return preCategoryID
+        }
         if kind == "aggregate" {
             return repeats
                 ? aggregateRepeatCategoryID
@@ -4603,13 +4845,20 @@ enum RemainingNotificationActionHandler {
             intentIdentifiers: [],
             options: []
         )
+        let preCategory = UNNotificationCategory(
+            identifier: preCategoryID,
+            actions: [],
+            intentIdentifiers: [],
+            options: []
+        )
         // Defining the actions on iPhone also makes them available when
         // the notification is presented on Apple Watch.
         UNUserNotificationCenter.current().setNotificationCategories([
             repeatCategory, onceCategory, taskRepeatCategory, taskOnceCategory,
             startRepeatCategory, startOnceCategory,
             siteCompletionRepeatCategory, siteCompletionOnceCategory,
-            aggregateRepeatCategory, aggregateOnceCategory, pomodoroCategory
+            aggregateRepeatCategory, aggregateOnceCategory, pomodoroCategory,
+            preCategory
         ])
     }
 
@@ -5057,6 +5306,8 @@ struct RemainingNotificationRuleEditView: View {
     @State private var stopMode: RemainingNotificationStopMode
     @State private var hasMaxCount: Bool
     @State private var maxCountText: String
+    @State private var preNotifications:
+        [RemainingPreNotification]
     @State private var hasEnd: Bool
     @State private var endTime: Date
     @State private var endDate: Date
@@ -5094,6 +5345,8 @@ struct RemainingNotificationRuleEditView: View {
         _stopMode = State(initialValue: rule?.stopMode ?? .sameDay)
         _hasMaxCount = State(initialValue: rule?.maxCount != nil)
         _maxCountText = State(initialValue: String(rule?.maxCount ?? 3))
+        _preNotifications = State(
+            initialValue: rule?.preNotifications ?? [])
         _hasEnd = State(initialValue: rule?.endTimeMinutes != nil || rule?.endDate != nil)
         let endMinutes = rule?.endTimeMinutes ?? 22 * 60
         _endTime = State(initialValue: calendar.date(bySettingHour: endMinutes / 60, minute: endMinutes % 60, second: 0, of: now) ?? now)
@@ -5102,6 +5355,73 @@ struct RemainingNotificationRuleEditView: View {
 
     private var isTaskTarget: Bool {
         target != "__overall__" && taskTags.contains(target)
+    }
+
+    /// Tags a 事前通知 combination may name in this
+    /// rule: a task-tag rule only its own tag (a task
+    /// carries one tag, so another tag could never
+    /// match), a normal-tag rule only normal tags, the
+    /// overall rule both. 「なし」 and 「すべて」 are
+    /// never combination tags. Combinations already
+    /// registered stay listed (and deletable) even when
+    /// the rule's target has since changed away from
+    /// them.
+    private var preNotificationTagOptions: [String] {
+        let all = categories.filter {
+            $0 != "なし" && $0 != "すべて"
+        }
+        if target == "__overall__" { return all }
+        if taskTags.contains(target) { return [target] }
+        if target == "なし" { return [] }
+        return all.filter { !taskTags.contains($0) }
+    }
+
+    private func preNotificationTagBinding(
+        _ index: Int
+    ) -> Binding<String> {
+        Binding(
+            get: { preNotifications[index].tag },
+            set: { tag in
+                var updated = preNotifications[index]
+                updated.tag = tag
+                // The same tag and minutes twice in one
+                // rule is not registered.
+                guard !preNotifications.enumerated().contains(
+                    where: {
+                        $0.offset != index && $0.element == updated
+                    }) else { return }
+                preNotifications[index] = updated
+            })
+    }
+
+    private func preNotificationMinutesBinding(
+        _ index: Int
+    ) -> Binding<Int> {
+        Binding(
+            get: { preNotifications[index].minutesBefore },
+            set: { minutes in
+                var updated = preNotifications[index]
+                updated.minutesBefore = minutes
+                guard !preNotifications.enumerated().contains(
+                    where: {
+                        $0.offset != index && $0.element == updated
+                    }) else { return }
+                preNotifications[index] = updated
+            })
+    }
+
+    private var nextPreNotification:
+        RemainingPreNotification? {
+        for tag in preNotificationTagOptions {
+            for minutes in RemainingPreNotification.choices {
+                let candidate = RemainingPreNotification(
+                    tag: tag, minutesBefore: minutes)
+                if !preNotifications.contains(candidate) {
+                    return candidate
+                }
+            }
+        }
+        return nil
     }
 
     var body: some View {
@@ -5142,6 +5462,78 @@ struct RemainingNotificationRuleEditView: View {
                         .tint(.primary)
                         Toggle("任意サイトを含める", isOn: $includeOptional)
                     }
+                }
+
+                Section("事前通知（開始前）") {
+                    ForEach(
+                        Array(preNotifications.enumerated()),
+                        id: \.offset
+                    ) { index, combination in
+                        HStack(spacing: 8) {
+                            Picker(
+                                "タグ",
+                                selection:
+                                    preNotificationTagBinding(index)
+                            ) {
+                                ForEach(
+                                    Array(Set(
+                                        preNotificationTagOptions
+                                            + [combination.tag]))
+                                        .sorted(),
+                                    id: \.self
+                                ) { tag in
+                                    Text(tag).tag(tag)
+                                }
+                            }
+                            .labelsHidden()
+                            .tint(.primary)
+                            Picker(
+                                "何分前か",
+                                selection:
+                                    preNotificationMinutesBinding(
+                                        index)
+                            ) {
+                                ForEach(
+                                    Array(Set(
+                                        RemainingPreNotification
+                                            .choices
+                                            + [combination
+                                                .minutesBefore]))
+                                        .sorted(),
+                                    id: \.self
+                                ) { minutes in
+                                    Text(RemainingPreNotification
+                                        .label(
+                                            minutesBefore: minutes))
+                                        .tag(minutes)
+                                }
+                            }
+                            .labelsHidden()
+                            .tint(.primary)
+                            .fixedSize()
+                            Spacer(minLength: 0)
+                            Button(role: .destructive) {
+                                preNotifications.remove(
+                                    at: index)
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .accessibilityLabel(
+                                "事前通知の組み合わせを削除")
+                        }
+                    }
+                    Button {
+                        if let next = nextPreNotification {
+                            preNotifications.append(next)
+                        }
+                    } label: {
+                        Label("事前通知を追加",
+                              systemImage: "plus.circle")
+                    }
+                    .disabled(nextPreNotification == nil)
+                    Text("開始時刻のあるタスクとサイトに、開始時刻ちょうどの個別通知とは別に1回だけ出します。個別通知がオフのときは出ません。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 Section("繰り返し") {
@@ -5289,6 +5681,7 @@ struct RemainingNotificationRuleEditView: View {
         rule.isEnabled = isEnabled
         rule.aggregateEnabled = aggregateEnabled
         rule.individualEnabled = individualEnabled
+        rule.preNotifications = preNotifications
         rule.memo = memo.trimmingCharacters(in: .whitespacesAndNewlines)
         rule.hour = startParts.hour ?? 20
         rule.minute = startParts.minute ?? 0

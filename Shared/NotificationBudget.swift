@@ -44,9 +44,24 @@ enum NotificationBudget {
         }
         var excess = occupied + count - limit
         guard excess > 0 else { return true }
+        // 事前通知 (phase "pre") are dropped before every
+        // other droppable reservation, farthest first
+        // within each kind, so a start-time notification
+        // keeps its place ahead of its own 事前通知.
+        func isPreNotification(
+            _ request: UNNotificationRequest
+        ) -> Bool {
+            request.content.userInfo["phase"] as? String
+                == "pre"
+        }
         let droppable = pending
             .filter { isDroppable($0) && $0.identifier != identifier }
-            .sorted { fireDate(of: $0) > fireDate(of: $1) }
+            .sorted {
+                if isPreNotification($0) != isPreNotification($1) {
+                    return isPreNotification($0)
+                }
+                return fireDate(of: $0) > fireDate(of: $1)
+            }
         var drop: [String] = []
         for request in droppable where excess > 0 {
             drop.append(request.identifier)

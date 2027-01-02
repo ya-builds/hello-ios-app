@@ -2962,6 +2962,116 @@ struct TaskAddParameters {
     }
 }
 
+/// The one add-task link builder every send entrance
+/// shares: 「タスクを送る」 from an occurrence,
+/// 「繰り返しタスクを送る」 from the repeat editor, and
+/// the same from the repeating list's long-press menu.
+/// The link carries the definition's own values; the
+/// occurrence entrance then overwrites the fields this
+/// occurrence changed. A day-style repeat cannot be
+/// sent: its 過ごし方 id names a style on this device
+/// only, so the reason is shown instead. The photo and
+/// the shortcut name never travel. An end day already
+/// past is left out, so the repeat starts usable on the
+/// other side instead of already ended; the start day
+/// travels as it is (blank stays blank, so the receipt
+/// day anchors the counting there).
+enum TaskSendLink {
+    static func parameters(
+        for definition: TaskDefinition,
+        now: Date = Date()
+    ) -> TaskAddParameters {
+        var parameters = TaskAddParameters()
+        parameters.title = definition.text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        parameters.memo = definition.memo
+        parameters.estimateMinutes = definition.estimateMinutes
+        parameters.scheduledDay = definition.hasScheduledDateValue
+            ? definition.startDay : nil
+        // Specified even when empty, so a tagless task
+        // stays tagless instead of taking the first tag.
+        parameters.tag = definition.tag
+        parameters.deadlineKind = definition.deadlineKind
+        if definition.deadlineKind == .time {
+            parameters.deadlineHour = definition.deadlineHour
+            parameters.deadlineMinute = definition.deadlineMinute
+        }
+        parameters.autoExpire =
+            definition.deadlineKind != .none
+            && definition.autoExpires
+        parameters.repeatKind = definition.repeatKind
+        parameters.weekdays = definition.weekdays
+        parameters.monthDay = definition.monthDay
+        parameters.intervalValue = definition.intervalValue
+        parameters.yearMonth = definition.yearMonthValue
+        parameters.normalDayShift = definition.normalDayShift
+        if let endDay = definition.endDay,
+           Calendar.current.startOfDay(for: endDay)
+               >= DayBoundary.current.logicalDate(for: now) {
+            parameters.endDay = endDay
+        }
+        if definition.hasStartTimeValue {
+            parameters.startHour = definition.hour
+            parameters.startMinute = definition.minute
+        }
+        parameters.skipNextIfPendingExists =
+            definition.skipsNextIfPendingExists
+        return parameters
+    }
+
+    /// The link text for a definition, or nil when this
+    /// repeat cannot be sent (a day-style repeat).
+    static func linkText(
+        for definition: TaskDefinition
+    ) -> String? {
+        guard !definition.repeatKind.isDayStyleKind else {
+            return nil
+        }
+        return parameters(for: definition)
+            .linkURL()?.absoluteString
+    }
+}
+
+/// The share sheet and the cannot-send reason every send
+/// entrance presents the same way: the link text alone,
+/// which LINE sends as a tappable link and AirDrop
+/// carries as text.
+struct TaskSendLinkPresentation: ViewModifier {
+    let title: String
+    @Binding var shareLinkText: String?
+    @Binding var showingUnavailable: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(isPresented: Binding(
+                get: { shareLinkText != nil },
+                set: { if !$0 { shareLinkText = nil } }
+            )) {
+                if let shareLinkText {
+                    TaskLinkShareSheet(items: [shareLinkText])
+                }
+            }
+            .alert(title, isPresented: $showingUnavailable) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text("増やした過ごし方を使う繰り返しのタスクは送れません。過ごし方のIDが端末ごとに違うため、相手の端末ではどの日にも出てこなくなります。")
+            }
+    }
+}
+
+extension View {
+    func taskSendLinkPresentation(
+        title: String,
+        shareLinkText: Binding<String?>,
+        showingUnavailable: Binding<Bool>
+    ) -> some View {
+        modifier(TaskSendLinkPresentation(
+            title: title,
+            shareLinkText: shareLinkText,
+            showingUnavailable: showingUnavailable))
+    }
+}
+
 // MARK: - Store
 
 /// The part of a task backup that the older `TaskBackup`
@@ -5766,7 +5876,8 @@ final class TaskStore: ObservableObject {
         let logicalToday = dayBoundary.logicalDate(for: now)
         let state = currentState
         let lookups = state.cardLookups()
-        return occurrences.compactMap { occurrence in
+        let cards: [TaskCardData] =
+            occurrences.compactMap { occurrence in
             // A future occurrence left behind by a deleted
             // definition stays in this list, frozen.
             guard occurrence.status == .pending,
@@ -5778,11 +5889,16 @@ final class TaskStore: ObservableObject {
                   card.effective.hasScheduledDate
             else { return nil }
             return card
-        }.sorted {
-            if $0.occurrence.effectiveDay != $1.occurrence.effectiveDay {
-                return $0.occurrence.effectiveDay < $1.occurrence.effectiveDay
-            }
-            return $0.effective.text < $1.effective.text
+        }
+        let boundary = dayBoundary
+        return FutureTaskSortKey.sorted(cards) { card in
+            FutureTaskSortKey(
+                day: Calendar.current.startOfDay(
+                    for: card.occurrence.effectiveDay),
+                start: card.effective.scheduledStartDate(
+                    effectiveDay: card.occurrence.effectiveDay,
+                    boundary: boundary),
+                text: card.effective.text)
         }
     }
 
@@ -5868,9 +5984,13 @@ final class TaskStore: ObservableObject {
                     definition: definition, day: day))
             }
         }
-        return entries.sorted {
-            if $0.day != $1.day { return $0.day < $1.day }
-            return $0.definition.text < $1.definition.text
+        let boundary = dayBoundary
+        return FutureTaskSortKey.sorted(entries) { entry in
+            FutureTaskSortKey(
+                day: entry.day,
+                start: entry.definition.scheduledStartDate(
+                    effectiveDay: entry.day, boundary: boundary),
+                text: entry.definition.text)
         }
     }
 
@@ -7715,6 +7835,15 @@ struct TaskDefinitionEditView: View {
     /// content. Nil for template editing and new tasks, where
     /// the button is not shown.
     private let onCreateTask: ((TaskDefinition) -> Void)?
+    /// 「繰り返しタスクを送る」 save: like `onSave`, but
+    /// the completion hands back the definition as
+    /// actually saved (nil when saving failed) once any
+    /// confirmation the save needs has been answered, so
+    /// the share sheet only opens after the save. Nil
+    /// falls back to `onSave` and completes at once.
+    private let onSaveForSend:
+        ((TaskDefinition,
+          @escaping (TaskDefinition?) -> Void) -> Void)?
     /// True when this screen is the confirmation screen for a task
     /// added from a link or Shortcut: same fields, add title.
     private let isConfirmation: Bool
@@ -7732,6 +7861,40 @@ struct TaskDefinitionEditView: View {
     private let isNewDraft: Bool
 
     private static let newTagValue = "\u{0}new-tag"
+
+    /// Every editable screen value, for comparing the
+    /// screen as opened with the screen now. Times keep
+    /// only hour and minute, the parts saving reads.
+    private struct DefinitionEditSnapshot: Equatable {
+        var text: String
+        var memo: String
+        var shortcutName: String
+        var selectedTag: String
+        var newTag: String
+        var hour: Int
+        var minute: Int
+        var repeatKind: TaskRepeatKind
+        var weekdays: Set<Int>
+        var monthDay: Int
+        var intervalValue: Int
+        var yearMonth: Int
+        var normalDayShift: TaskNormalDayShift
+        var repeatStyleID: String?
+        var hasScheduledDate: Bool
+        var startDay: Date
+        var hasEndDay: Bool
+        var endDay: Date
+        var isEnabled: Bool
+        var skipNextIfPendingExists: Bool
+        var hasEstimate: Bool
+        var estimateMinutes: Int
+        var hasStartTime: Bool
+        var deadlineKind: TaskDeadlineKind
+        var deadlineHour: Int
+        var deadlineMinute: Int
+        var autoExpire: Bool
+        var photoData: Data?
+    }
 
     @State private var text: String
     @State private var memo: String
@@ -7779,6 +7942,16 @@ struct TaskDefinitionEditView: View {
     /// line with no query, and reset / backup are unchanged.
     @State private var showsTemplates = false
     @State private var templateQuery = ""
+    @State private var shareLinkText: String?
+    @State private var showingSendUnavailable = false
+    /// The screen values as opened (or as last saved for
+    /// sending), for the unsaved-changes judgement
+    /// 「繰り返しタスクを送る」 makes before saving.
+    @State private var initialSnapshot: DefinitionEditSnapshot
+    /// The definition as last saved from this screen, so
+    /// sending with no unsaved changes carries the saved
+    /// values even after an earlier send saved edits.
+    @State private var lastSavedDefinition: TaskDefinition?
 
     init(definition: TaskDefinition?,
          taskTags: [String],
@@ -7792,7 +7965,10 @@ struct TaskDefinitionEditView: View {
          onDelete: (() -> Void)? = nil,
          isConfirmation: Bool = false,
          onCreateTask: ((TaskDefinition) -> Void)? = nil,
-         isNewDraft: Bool = false) {
+         isNewDraft: Bool = false,
+         onSaveForSend: ((TaskDefinition,
+                           @escaping (TaskDefinition?) -> Void)
+                          -> Void)? = nil) {
         self.isConfirmation = isConfirmation
         self.notice = notice
         self.isNewDraft = isNewDraft
@@ -7802,6 +7978,7 @@ struct TaskDefinitionEditView: View {
         self.onSave = onSave
         self.onDelete = onDelete
         self.onCreateTask = onCreateTask
+        self.onSaveForSend = onSaveForSend
         // Editing a template reuses the task fields, seeded from a
         // throwaway definition built from the template.
         let definition = editingTemplate.map { template in
@@ -7924,6 +8101,56 @@ struct TaskDefinitionEditView: View {
         _photoChanged = State(initialValue: isNewDraft)
         _templates = State(initialValue: templates)
         _templateName = State(initialValue: editingTemplate?.name ?? "")
+        _lastSavedDefinition = State(initialValue: definition)
+        _initialSnapshot = State(initialValue:
+            DefinitionEditSnapshot(
+                text: definition?.text ?? "",
+                memo: definition?.memo ?? "",
+                shortcutName: definition?.shortcutName ?? "",
+                selectedTag: options.contains(candidateTag)
+                    ? candidateTag
+                    : (definition != nil && candidateTag.isEmpty
+                        ? ""
+                        : (options.first ?? Self.newTagValue)),
+                newTag: "",
+                hour: initialHour,
+                minute: initialMinute,
+                repeatKind: definition?.repeatKind ?? .once,
+                weekdays: Set(definition?.weekdays
+                    ?? [calendar.component(
+                        .weekday, from: logicalToday)]),
+                monthDay: definition?.monthDay
+                    ?? calendar.component(.day, from: logicalToday),
+                intervalValue: definition?.intervalValue ?? 1,
+                yearMonth: definition?.yearMonthValue
+                    ?? calendar.component(
+                        .month, from: logicalToday),
+                normalDayShift: definition?.normalDayShift ?? .none,
+                repeatStyleID: definition?.repeatStyleID,
+                hasScheduledDate:
+                    definition?.hasScheduledDateValue ?? true,
+                startDay: calendar.startOfDay(for: start),
+                hasEndDay: definition?.endDay != nil,
+                endDay: calendar.startOfDay(
+                    for: definition?.endDay ?? start),
+                isEnabled: (definition?.repeatKind ?? .once) == .once
+                    ? false
+                    : (definition?.isEnabled ?? true),
+                skipNextIfPendingExists:
+                    definition?.skipsNextIfPendingExists ?? true,
+                hasEstimate: definition == nil
+                    ? NewTaskDefaults.hasEstimate
+                    : definition?.estimateMinutes != nil,
+                estimateMinutes: definition?.estimateMinutes
+                    ?? NewTaskDefaults.estimateMinutes,
+                hasStartTime: definition?.hasStartTimeValue
+                    ?? NewTaskDefaults.hasStartTime,
+                deadlineKind: definition?.deadlineKind ?? .none,
+                deadlineHour: definition?.deadlineHour ?? 23,
+                deadlineMinute: definition?.deadlineMinute ?? 59,
+                autoExpire: definition?.autoExpires ?? false,
+                photoData: TaskPhotoStore.loadData(
+                    fileName: definition?.photoFileName)))
     }
 
     private var definitionEditorTitle: String {
@@ -8242,9 +8469,10 @@ struct TaskDefinitionEditView: View {
                     }
                 }
                 if editingTemplate == nil, definition != nil,
-                   !isNewDraft,
-                   repeatKind != .once, let onCreateTask {
+                   !isNewDraft, !isConfirmation,
+                   repeatKind != .once {
                     Section {
+                        if let onCreateTask {
                         Button {
                             guard let saved = makeSavedDefinition()
                             else { return }
@@ -8265,8 +8493,17 @@ struct TaskDefinitionEditView: View {
                                 .lineLimit(1)
                         }
                         .disabled(validationMessage != nil)
+                        }
+                        Button {
+                            sendRepeat()
+                        } label: {
+                            Label("繰り返しタスクを送る",
+                                  systemImage: "paperplane")
+                                .lineLimit(1)
+                        }
+                        .disabled(validationMessage != nil)
                     } footer: {
-                        Text("日付を選んで、この繰り返しのタスクを1回分作ります。")
+                        Text(onCreateTask == nil ? "繰り返しの定義をリンクで送ります。保存していない変更は先に保存します。" : "日付を選んで、この繰り返しのタスクを1回分作ります。繰り返しの定義はリンクで送れます。保存していない変更は先に保存します。")
                     }
                 }
                 if definition != nil, onDelete != nil, !isNewDraft {
@@ -8331,6 +8568,10 @@ struct TaskDefinitionEditView: View {
             } message: {
                 Text(templateToDelete.map { "「\($0.name)」を削除します。登録済みのタスクは消えません。" } ?? "")
             }
+            .taskSendLinkPresentation(
+                title: "繰り返しタスクを送れません",
+                shareLinkText: $shareLinkText,
+                showingUnavailable: $showingSendUnavailable)
         }
     }
 
@@ -8528,6 +8769,89 @@ struct TaskDefinitionEditView: View {
             appliedTemplateID = nil
         }
         onDeleteTemplate?(template.id)
+    }
+
+    private var currentSnapshot: DefinitionEditSnapshot {
+        let calendar = Calendar.current
+        return DefinitionEditSnapshot(
+            text: text,
+            memo: memo,
+            shortcutName: shortcutName,
+            selectedTag: selectedTag,
+            newTag: newTag,
+            hour: calendar.component(.hour, from: time),
+            minute: calendar.component(.minute, from: time),
+            repeatKind: repeatKind,
+            weekdays: weekdays,
+            monthDay: monthDay,
+            intervalValue: intervalValue,
+            yearMonth: yearMonth,
+            normalDayShift: normalDayShift,
+            repeatStyleID: repeatStyleID,
+            hasScheduledDate: hasScheduledDate,
+            startDay: calendar.startOfDay(for: startDay),
+            hasEndDay: hasEndDay,
+            endDay: calendar.startOfDay(for: endDay),
+            isEnabled: isEnabled,
+            skipNextIfPendingExists: skipNextIfPendingExists,
+            hasEstimate: hasEstimate,
+            estimateMinutes: estimateMinutes,
+            hasStartTime: hasStartTime,
+            deadlineKind: deadlineKind,
+            deadlineHour: calendar.component(
+                .hour, from: deadlineTime),
+            deadlineMinute: calendar.component(
+                .minute, from: deadlineTime),
+            autoExpire: autoExpire,
+            photoData: photoData)
+    }
+
+    private var hasUnsavedChanges: Bool {
+        currentSnapshot != initialSnapshot
+    }
+
+    /// 「繰り返しタスクを送る」: shares the add-task
+    /// link for this repeat definition itself, link only.
+    /// Unsaved changes are saved first and the share
+    /// sheet opens only after that save (including any
+    /// tag confirmation it asks); with no unsaved changes
+    /// nothing is saved, so saving's side effects never
+    /// run for a send alone. A day-style repeat shows
+    /// the reason instead, before anything is saved.
+    /// The editor stays open under the share sheet.
+    private func sendRepeat() {
+        guard !repeatKind.isDayStyleKind else {
+            showingSendUnavailable = true
+            return
+        }
+        guard validationMessage == nil else { return }
+        guard hasUnsavedChanges else {
+            if let definition = lastSavedDefinition ?? definition {
+                shareLinkText = TaskSendLink.linkText(
+                    for: definition)
+                if shareLinkText == nil {
+                    showingSendUnavailable = true
+                }
+            }
+            return
+        }
+        guard let saved = makeSavedDefinition() else { return }
+        let complete: (TaskDefinition?) -> Void = { result in
+            guard let result else { return }
+            lastSavedDefinition = result
+            initialSnapshot = currentSnapshot
+            photoChanged = false
+            shareLinkText = TaskSendLink.linkText(for: result)
+            if shareLinkText == nil {
+                showingSendUnavailable = true
+            }
+        }
+        if let onSaveForSend {
+            onSaveForSend(saved, complete)
+        } else {
+            onSave(saved)
+            complete(saved)
+        }
     }
 
     private func save() {
@@ -9144,7 +9468,10 @@ struct TaskOccurrenceEditView: View {
             [.hour, .minute], from: startTime)
         let deadlineParts = calendar.dateComponents(
             [.hour, .minute], from: deadlineTime)
-        var parameters = TaskAddParameters()
+        // The definition's values through the shared
+        // builder, overwritten with this occurrence's
+        // effective values on screen.
+        var parameters = TaskSendLink.parameters(for: definition)
         parameters.title = text
             .trimmingCharacters(in: .whitespacesAndNewlines)
         parameters.memo = memo
@@ -9153,11 +9480,10 @@ struct TaskOccurrenceEditView: View {
         // The date the link carries: a one-off task sends
         // its own day (the logical day its actual date and
         // start time fall in, as saving reads them; blank
-        // stays blank), while a repeat sends the
-        // definition's start day, the anchor its interval
-        // and month counting hang from (a blank start
-        // stays blank, so the receipt day anchors it
-        // there, like a repeat created with no start).
+        // stays blank), while a repeat keeps the
+        // definition's start day from the shared builder,
+        // the anchor its interval and month counting hang
+        // from.
         if definition.repeatKind == .once {
             parameters.scheduledDay = occurrenceDay.map { day in
                 DayBoundary.current.logicalDay(
@@ -9166,36 +9492,24 @@ struct TaskOccurrenceEditView: View {
                     hour: startParts.hour ?? definition.hour,
                     minute: startParts.minute ?? definition.minute)
             }
-        } else {
-            parameters.scheduledDay =
-                definition.hasScheduledDateValue
-                ? definition.startDay : nil
         }
-        // Specified even when empty, so a tagless task
-        // stays tagless instead of taking the first tag.
         parameters.tag = selectedTag
         parameters.deadlineKind = deadlineKind
-        if deadlineKind == .time {
-            parameters.deadlineHour = deadlineParts.hour
-            parameters.deadlineMinute = deadlineParts.minute
-        }
+        parameters.deadlineHour = deadlineKind == .time
+            ? deadlineParts.hour : nil
+        parameters.deadlineMinute = deadlineKind == .time
+            ? deadlineParts.minute : nil
         parameters.autoExpire =
             deadlineKind != .none && autoExpire
-        parameters.repeatKind = definition.repeatKind
-        parameters.weekdays = definition.weekdays
-        parameters.monthDay = definition.monthDay
-        parameters.intervalValue = definition.intervalValue
-        parameters.yearMonth = definition.yearMonthValue
-        parameters.normalDayShift = definition.normalDayShift
-        parameters.endDay = definition.endDay
         if hasStartTime {
             parameters.startHour =
                 startParts.hour ?? definition.hour
             parameters.startMinute =
                 startParts.minute ?? definition.minute
+        } else {
+            parameters.startHour = nil
+            parameters.startMinute = nil
         }
-        parameters.skipNextIfPendingExists =
-            definition.skipsNextIfPendingExists
         shareLinkText = parameters.linkURL()?.absoluteString
     }
 
@@ -9357,20 +9671,10 @@ struct TaskOccurrenceEditView: View {
             } message: {
                 Text("保存していない変更があります。")
             }
-            .sheet(isPresented: Binding(
-                get: { shareLinkText != nil },
-                set: { if !$0 { shareLinkText = nil } }
-            )) {
-                if let shareLinkText {
-                    TaskLinkShareSheet(items: [shareLinkText])
-                }
-            }
-            .alert("タスクを送れません",
-                   isPresented: $showingSendUnavailable) {
-                Button("OK", role: .cancel) {}
-            } message: {
-                Text("増やした過ごし方を使う繰り返しのタスクは送れません。過ごし方のIDが端末ごとに違うため、相手の端末ではどの日にも出てこなくなります。")
-            }
+            .taskSendLinkPresentation(
+                title: "タスクを送れません",
+                shareLinkText: $shareLinkText,
+                showingUnavailable: $showingSendUnavailable)
         }
     }
 
@@ -9703,6 +10007,8 @@ struct TaskOccurrenceNavigationView: View {
     /// New-task creation sheeted over the detail.
     @State private var newTaskCard: TaskCardData?
     @State private var templateSaveDefinition: TaskDefinition?
+    @State private var shareLinkText: String?
+    @State private var showingSendUnavailable = false
     @State private var message: String?
 
     private struct DefinitionEditRequest: Identifiable {
@@ -10150,14 +10456,45 @@ struct TaskCreateFromCardView: View {
     }
 }
 
-/// One list screen shared by the future-task list and the
-/// repeating-task list, opened from the two icons in the bottom
-/// row. The future list shows only independent occurrences
-/// dated tomorrow or later (a one-off task, a date-moved
-/// occurrence, or one created by hand from a repeat); repeat
-/// schedules themselves live only in the repeating list. Rows,
-/// editors, template saving and the long-press / swipe
-/// operations are shared parts.
+/// The one ordering of the future-task list, shared by the
+/// real future occurrences, the repeat previews, and the
+/// merged display: day order first, then within a day the
+/// ones with a start time by their real start moment (the
+/// day-boundary aware moment, so 23:00 comes before the
+/// next 2:00 when the boundary is 4:00), then the ones
+/// without a start time, and equal keys keep name order.
+/// Elements whose whole key compares equal keep their input
+/// order (Swift's sort is stable).
+struct FutureTaskSortKey {
+    let day: Date
+    let start: Date?
+    let text: String
+
+    static func sorted<T>(
+        _ items: [T], key: (T) -> FutureTaskSortKey
+    ) -> [T] {
+        items
+            .map { (item: $0, key: key($0)) }
+            .sorted { lhs, rhs in
+                if lhs.key.day != rhs.key.day {
+                    return lhs.key.day < rhs.key.day
+                }
+                switch (lhs.key.start, rhs.key.start) {
+                case let (left?, right?):
+                    if left != right { return left < right }
+                case (_?, nil):
+                    return true
+                case (nil, _?):
+                    return false
+                case (nil, nil):
+                    break
+                }
+                return lhs.key.text < rhs.key.text
+            }
+            .map { $0.item }
+    }
+}
+
 /// One scheduled future occurrence of a repeat, shown in the
 /// future-task list as a preview. It is not a real task yet.
 struct TaskRepeatPreviewEntry: Identifiable {
@@ -10168,6 +10505,14 @@ struct TaskRepeatPreviewEntry: Identifiable {
     }
 }
 
+/// One list screen shared by the future-task list and the
+/// repeating-task list, opened from the two icons in the bottom
+/// row. The future list shows only independent occurrences
+/// dated tomorrow or later (a one-off task, a date-moved
+/// occurrence, or one created by hand from a repeat); repeat
+/// schedules themselves live only in the repeating list. Rows,
+/// editors, template saving and the long-press / swipe
+/// operations are shared parts.
 struct TaskDefinitionListView: View {
     enum Kind {
         case past
@@ -10205,6 +10550,12 @@ struct TaskDefinitionListView: View {
     /// Subtitle under each definition name.
     let subtitle: (TaskDefinition) -> String
     let onSaveDefinition: (TaskDefinition) -> Void
+    /// Save for 「繰り返しタスクを送る」 in the editor
+    /// opened from this list; see the editor's
+    /// `onSaveForSend`.
+    var onSaveDefinitionForSend:
+        ((TaskDefinition,
+          @escaping (TaskDefinition?) -> Void) -> Void)? = nil
     let onDeleteDefinition: (TaskDefinition) -> Void
     var onSaveTemplate: ((String, TaskDefinition) -> Void)? = nil
     /// Repeating list only: end (false) / resume (true) the repeat.
@@ -10247,6 +10598,8 @@ struct TaskDefinitionListView: View {
     @State private var creatingDefinition: TaskDefinition?
     @State private var templateSaveDefinition: TaskDefinition?
     @State private var message: String?
+    @State private var shareLinkText: String?
+    @State private var showingSendUnavailable = false
     /// Occurrence detail sheeted over this list.
     @State private var occurrenceEditRequest:
         OccurrenceEditRequest?
@@ -10407,7 +10760,8 @@ struct TaskDefinitionListView: View {
                     onDelete: { onDeleteDefinition(definition) },
                     onCreateTask: onCreateTaskOccurrence == nil
                         ? nil
-                        : { saved in creatingDefinition = saved })
+                        : { saved in creatingDefinition = saved },
+                    onSaveForSend: onSaveDefinitionForSend)
             }
             .sheet(item: $creatingDefinition) { definition in
                 TaskManualCreationView(
@@ -10433,6 +10787,10 @@ struct TaskDefinitionListView: View {
             .taskTemplateSaveAlert(
                 definition: $templateSaveDefinition,
                 onSave: onSaveTemplate)
+            .taskSendLinkPresentation(
+                title: "繰り返しタスクを送れません",
+                shareLinkText: $shareLinkText,
+                showingUnavailable: $showingSendUnavailable)
             .alert("毎日ちょっとずつ", isPresented: Binding(
                 get: { message != nil },
                 set: { if !$0 { message = nil } }
@@ -10788,6 +11146,23 @@ struct TaskDefinitionListView: View {
             case .preview(let entry): return entry.definition.text
             }
         }
+        func sortKey(boundary: DayBoundary) -> FutureTaskSortKey {
+            switch self {
+            case .card(let card):
+                return FutureTaskSortKey(
+                    day: day,
+                    start: card.effective.scheduledStartDate(
+                        effectiveDay: card.occurrence.effectiveDay,
+                        boundary: boundary),
+                    text: text)
+            case .preview(let entry):
+                return FutureTaskSortKey(
+                    day: day,
+                    start: entry.definition.scheduledStartDate(
+                        effectiveDay: entry.day, boundary: boundary),
+                    text: text)
+            }
+        }
         var navigationItem: TaskEditNavigationItem {
             switch self {
             case .card(let card): return .card(card)
@@ -10799,12 +11174,11 @@ struct TaskDefinitionListView: View {
     /// Real future tasks and repeat previews merged in day
     /// order, so the schedule reads as one timeline.
     private var futureRows: [FutureRow] {
-        (futureCards.map(FutureRow.card)
-            + visiblePreview.map(FutureRow.preview))
-            .sorted {
-                if $0.day != $1.day { return $0.day < $1.day }
-                return $0.text < $1.text
-            }
+        let boundary = DayBoundary.current
+        return FutureTaskSortKey.sorted(
+            futureCards.map(FutureRow.card)
+                + visiblePreview.map(FutureRow.preview)
+        ) { $0.sortKey(boundary: boundary) }
     }
 
     @ViewBuilder
@@ -11111,6 +11485,19 @@ struct TaskDefinitionListView: View {
             onSaveTemplate: {
                 templateSaveDefinition = definition
             })
+        if kind == .repeating {
+            Button {
+                if let link = TaskSendLink.linkText(
+                    for: definition) {
+                    shareLinkText = link
+                } else {
+                    showingSendUnavailable = true
+                }
+            } label: {
+                Label("繰り返しタスクを送る",
+                      systemImage: "paperplane")
+            }
+        }
         Button(role: .destructive) {
             onDeleteDefinition(definition)
         } label: {

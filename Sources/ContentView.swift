@@ -6091,6 +6091,12 @@ struct ContentView: View {
     @State private var pendingTagRenameNew: String?
     @State private var pendingRepeatTagSave: TaskDefinition?
     @State private var pendingRepeatTagOld = ""
+    /// Completion waiting on the repeat-tag confirmation
+    /// for a 「繰り返しタスクを送る」 save; called with
+    /// the definition as actually saved, or nil when the
+    /// save did not happen.
+    @State private var pendingRepeatTagSaveCompletion:
+        ((TaskDefinition?) -> Void)?
     @State private var collisionImportBackup: PendingBackup?
     @State private var collisionImportOptions: ImportOptions?
     @State private var tagCollisions: [(name: String, isTask: Bool)] = []
@@ -8913,36 +8919,43 @@ struct ContentView: View {
             "過去分は元のタグのままにしますか？",
             isPresented: Binding(
                 get: { pendingRepeatTagSave != nil },
-                set: { if !$0 { pendingRepeatTagSave = nil } }),
+                set: { presented in
+                    if !presented, pendingRepeatTagSave != nil {
+                        // Dismissed without a choice: the
+                        // save does not happen, and a send
+                        // waiting on it does not go out.
+                        pendingRepeatTagSave = nil
+                        let completion =
+                            pendingRepeatTagSaveCompletion
+                        pendingRepeatTagSaveCompletion = nil
+                        completion?(nil)
+                    }
+                }),
             titleVisibility: .visible) {
             Button("過去分も新しいタグへ直す") {
-                if let definition = pendingRepeatTagSave {
-                    performSaveTaskDefinition(
-                        definition, rewritePast: true,
-                        oldTag: pendingRepeatTagOld)
-                }
-                pendingRepeatTagSave = nil
+                finishPendingRepeatTagSave(rewritePast: true)
             }
             Button("過去分は元のタグのまま") {
-                if let definition = pendingRepeatTagSave {
-                    performSaveTaskDefinition(
-                        definition, rewritePast: false,
-                        oldTag: pendingRepeatTagOld)
-                }
-                pendingRepeatTagSave = nil
+                finishPendingRepeatTagSave(rewritePast: false)
             }
             Button("キャンセル", role: .cancel) {
                 // Cancelling still saves, past unchanged.
-                if let definition = pendingRepeatTagSave {
-                    performSaveTaskDefinition(
-                        definition, rewritePast: false,
-                        oldTag: pendingRepeatTagOld)
-                }
-                pendingRepeatTagSave = nil
+                finishPendingRepeatTagSave(rewritePast: false)
             }
         } message: {
             Text("繰り返しのタグを変更しました。終わった回のタグをどうするか選んでください。キャンセルしても保存され、過去分は元のタグのままになります。")
         }
+    }
+
+    private func finishPendingRepeatTagSave(rewritePast: Bool) {
+        guard let definition = pendingRepeatTagSave else { return }
+        let oldTag = pendingRepeatTagOld
+        let completion = pendingRepeatTagSaveCompletion
+        pendingRepeatTagSave = nil
+        pendingRepeatTagSaveCompletion = nil
+        let saved = performSaveTaskDefinition(
+            definition, rewritePast: rewritePast, oldTag: oldTag)
+        completion?(saved)
     }
 
     /// The one definition editor, shared by the normal list,
@@ -8965,7 +8978,11 @@ struct ContentView: View {
                 onDelete: {
                     deleteTaskDefinitionWithUndo(definition)
                 },
-                onCreateTask: onCreateTask)
+                onCreateTask: onCreateTask,
+                onSaveForSend: { updated, completion in
+                    saveTaskDefinition(updated,
+                                       completion: completion)
+                })
             .preferredColorScheme(appearanceColorScheme)))
     }
 
@@ -9263,6 +9280,10 @@ struct ContentView: View {
                 taskTags: taskCategories,
                 subtitle: { _ in "" },
                 onSaveDefinition: { saveTaskDefinition($0) },
+                onSaveDefinitionForSend: { definition, completion in
+                    saveTaskDefinition(definition,
+                                       completion: completion)
+                },
                 onDeleteDefinition: { deleteTaskDefinitionWithUndo($0) },
                 onSaveTemplate: { name, definition in
                     taskStore.saveTemplate(from: definition, name: name)
@@ -9287,6 +9308,10 @@ struct ContentView: View {
                 taskTags: taskCategories,
                 subtitle: { _ in "" },
                 onSaveDefinition: { saveTaskDefinition($0) },
+                onSaveDefinitionForSend: { definition, completion in
+                    saveTaskDefinition(definition,
+                                       completion: completion)
+                },
                 onDeleteDefinition: { deleteTaskDefinitionWithUndo($0) },
                 onSaveTemplate: { name, definition in
                     taskStore.saveTemplate(from: definition, name: name)
@@ -9330,6 +9355,10 @@ struct ContentView: View {
                 taskTags: taskCategories,
                 subtitle: { repeatingTaskSubtitle($0) },
                 onSaveDefinition: { saveTaskDefinition($0) },
+                onSaveDefinitionForSend: { definition, completion in
+                    saveTaskDefinition(definition,
+                                       completion: completion)
+                },
                 onDeleteDefinition: { deleteTaskDefinitionWithUndo($0) },
                 onSaveTemplate: { name, definition in
                     taskStore.saveTemplate(from: definition, name: name)
@@ -11602,7 +11631,10 @@ struct ContentView: View {
             && latestTaskDefinition(for: card) != nil
     }
 
-    private func saveTaskDefinition(_ definition: TaskDefinition) {
+    private func saveTaskDefinition(
+        _ definition: TaskDefinition,
+        completion: ((TaskDefinition?) -> Void)? = nil
+    ) {
         // A deleted definition is never resurrected by an
         // edit, and the failure must not be silent (the
         // editor is not offered for one, but it can be
@@ -11611,6 +11643,7 @@ struct ContentView: View {
             $0.id == definition.id
         }) else {
             message = "削除済みのタスクのため保存できませんでした。"
+            completion?(nil)
             return
         }
         // Changing a repeat's tag always asks what happens
@@ -11624,16 +11657,19 @@ struct ContentView: View {
                in: .whitespacesAndNewlines) {
             pendingRepeatTagOld = old.tag
             pendingRepeatTagSave = definition
+            pendingRepeatTagSaveCompletion = completion
             return
         }
-        performSaveTaskDefinition(definition, rewritePast: false,
-                                  oldTag: nil)
+        let saved = performSaveTaskDefinition(
+            definition, rewritePast: false, oldTag: nil)
+        completion?(saved)
     }
 
+    @discardableResult
     private func performSaveTaskDefinition(
         _ definition: TaskDefinition,
         rewritePast: Bool, oldTag: String?
-    ) {
+    ) -> TaskDefinition {
         // A tag that already exists as a normal tag is never
         // silently turned into a task tag here; the editor
         // only offers task tags or a brand-new name, and a
@@ -11659,6 +11695,7 @@ struct ContentView: View {
         updateBadge()
         saveTodayRecord()
         refreshNotifications(requestPermission: true)
+        return definition
     }
 
     /// 「タスクを作成」 from a repeat, shared by the repeating
@@ -13023,7 +13060,7 @@ struct ContentView: View {
                 }
             } message: {
                 if let category = pendingTagDeletion {
-                    Text("「\(category)」を削除します。サイトからはこのタグだけ外れます。タスクと過去分は残ります。")
+                    Text("「\(category)」を削除します。サイトからはこのタグだけ外れます。タスクと過去分は残ります。通知ルールの対象や事前通知の組み合わせにあるこのタグも消えます。")
                 }
             }
             .confirmationDialog(
@@ -22433,6 +22470,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.151", ["未来のタスク一覧で、同じ日の中では開始時刻順に並び、開始時刻のないタスクはその日の最後に表示されるようにしました。", "繰り返しタスクの定義を、繰り返し設定の編集画面と繰り返しタスク一覧の長押しからリンクで送れるようにしました。", "個別通知ルールに事前通知の組み合わせを登録し、開始時刻の前に通知できるようにしました。"]),
         ("7.150", ["一覧・シンプル・予定一覧でサイトを上部のタグへドラッグして、タグを付けたり外したりできるようにしました。"]),
         ("7.149", ["「今日はやらない」の操作名を「また今度」に、戻す操作名「やらない解除」を「今やる」に変えました。"]),
         ("7.148", ["繰り返しではないタスクの「今日はやらない」を、終了させず今日だけ対象から外して明日また未完了で戻るようにしました。"]),
