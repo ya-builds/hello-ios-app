@@ -102,7 +102,9 @@ jobs:
           ASSETS=(HelloApp.ipa icon/AppIcon-1024.png)
 
           cat > release-notes.md <<'NOTES'
-          - 一覧・シンプル・予定一覧でサイトを上部のタグへドラッグして、タグを付けたり外したりできるようにしました。
+          - 未来のタスク一覧で、同じ日の中では開始時刻順に並び、開始時刻のないタスクはその日の最後に表示されるようにしました。
+          - 繰り返しタスクの定義を、繰り返し設定の編集画面と繰り返しタスク一覧の長押しからリンクで送れるようにしました。
+          - 個別通知ルールに事前通知の組み合わせを登録し、開始時刻の前に通知できるようにしました。
           NOTES
 
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -147,13 +149,13 @@ jobs:
                       "bundleIdentifier": "com.example.helloapp",
                       "developerName": "ya-builds",
                       "subtitle": "毎日ちょっとずつでもやっていこう",
-                      "localizedDescription": "一覧・シンプル・予定一覧でサイトを上部のタグへドラッグして、タグを付けたり外したりできるようにしました。",
+                      "localizedDescription": "未来のタスク一覧で、同じ日の中では開始時刻順に並び、開始時刻のないタスクはその日の最後に表示されるようにしました。\n繰り返しタスクの定義を、繰り返し設定の編集画面と繰り返しタスク一覧の長押しからリンクで送れるようにしました。\n個別通知ルールに事前通知の組み合わせを登録し、開始時刻の前に通知できるようにしました。",
                       "iconURL": icon_url,
                       "tintColor": "14B8A6",
                       "version": version,
                       "buildVersion": build,
                       "versionDate": date,
-                      "versionDescription": "一覧・シンプル・予定一覧でサイトを上部のタグへドラッグして、タグを付けたり外したりできるようにしました。",
+                      "versionDescription": "未来のタスク一覧で、同じ日の中では開始時刻順に並び、開始時刻のないタスクはその日の最後に表示されるようにしました。\n繰り返しタスクの定義を、繰り返し設定の編集画面と繰り返しタスク一覧の長押しからリンクで送れるようにしました。\n個別通知ルールに事前通知の組み合わせを登録し、開始時刻の前に通知できるようにしました。",
                       "downloadURL": download_url,
                       "size": size,
                       "versions": [
@@ -161,7 +163,7 @@ jobs:
                               "version": version,
                               "buildVersion": build,
                               "date": date,
-                              "localizedDescription": "一覧・シンプル・予定一覧でサイトを上部のタグへドラッグして、タグを付けたり外したりできるようにしました。",
+                              "localizedDescription": "未来のタスク一覧で、同じ日の中では開始時刻順に並び、開始時刻のないタスクはその日の最後に表示されるようにしました。\n繰り返しタスクの定義を、繰り返し設定の編集画面と繰り返しタスク一覧の長押しからリンクで送れるようにしました。\n個別通知ルールに事前通知の組み合わせを登録し、開始時刻の前に通知できるようにしました。",
                               "downloadURL": download_url,
                               "size": size,
                             "sha256": sha256,
