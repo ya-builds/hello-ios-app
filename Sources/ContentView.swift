@@ -15838,49 +15838,59 @@ struct ContentView: View {
         // copied. Counts and presence only: no
         // site name or URL.
         let center = SiteUpdateActivityCenter.shared
-        let sheetPresented = showingRecords
-            || dailyNoteEditorTarget != nil
-            || showingSettings || showingPomodoro
-            || showingChangelog || showingCharacter
-            || showingArchive || showingReminders
-            || showingBulkTags
-            || pendingBackup != nil
-            || pendingTaskImport != nil
-            || showingAdd || editingItem != nil
-            || showingAddTask
-            || showingAddSimpleTask
-            || showingPasteLink || showingAddChoice
-            || pendingTaskConfirmation != nil
-            || editingTaskDefinition != nil
-            || creatingTaskDefinition != nil
-            || creatingFromCard != nil
-            || editingTaskOccurrence != nil
-            || showingPastTasks
-            || showingFutureTasks
-            || showingRepeatingTasks
-            || showingDayPeriods
-            || showingAppLockSettings
-            || showingTimeouts
-            || novelEditingDomain != nil
-            || editingDefaultTagKind != nil
-            || showingImporter
-        let alertPresented = message != nil
-            || showingCheckAllAccessPrompt
-            || pendingCheckItem != nil
-            || showingAppUpdate || showingBearName
-            || savedPageDeleteItem != nil
-            || stopCheckItem != nil
-            || showingAppGroupWarning
-            || showingAddCategory
-            || pendingTagDeletion != nil
-            || editingCategory != nil
-            || pendingTagRenameOld != nil
-            || showingWebsiteDataClearConfirm
-            || showingSavedPageClearConfirm
-            || showingResetSettingsConfirm
-        let fullScreenPresented = browsingItem != nil
-            || unregisteredPreview != nil
-            || sequenceTaskCard != nil
+        // Written as arrays, not one long
+        // chain of ||: a chain this long in a
+        // view struct can fail type checking
+        // as an expression too complex.
+        let sheetPresented = [
+            showingRecords,
+            dailyNoteEditorTarget != nil,
+            showingSettings, showingPomodoro,
+            showingChangelog, showingCharacter,
+            showingArchive, showingReminders,
+            showingBulkTags,
+            pendingBackup != nil,
+            pendingTaskImport != nil,
+            showingAdd, editingItem != nil,
+            showingAddTask,
+            showingAddSimpleTask,
+            showingPasteLink, showingAddChoice,
+            pendingTaskConfirmation != nil,
+            editingTaskDefinition != nil,
+            creatingTaskDefinition != nil,
+            creatingFromCard != nil,
+            editingTaskOccurrence != nil,
+            showingPastTasks,
+            showingFutureTasks,
+            showingRepeatingTasks,
+            showingDayPeriods,
+            showingAppLockSettings,
+            showingTimeouts,
+            novelEditingDomain != nil,
+            editingDefaultTagKind != nil,
+            showingImporter
+        ].contains(true)
+        let alertPresented = [
+            message != nil,
+            showingCheckAllAccessPrompt,
+            pendingCheckItem != nil,
+            showingAppUpdate, showingBearName,
+            savedPageDeleteItem != nil,
+            stopCheckItem != nil,
+            showingAppGroupWarning,
+            showingAddCategory,
+            pendingTagDeletion != nil,
+            editingCategory != nil,
+            pendingTagRenameOld != nil,
+            showingWebsiteDataClearConfirm,
+            showingSavedPageClearConfirm,
+            showingResetSettingsConfirm
+        ].contains(true)
+        let fullScreenPresented = [
+            browsingItem != nil,
+            unregisteredPreview != nil,
+            sequenceTaskCard != nil
+        ].contains(true)
         func presence(_ value: Bool) -> String {
             value ? "あり" : "なし"
         }
