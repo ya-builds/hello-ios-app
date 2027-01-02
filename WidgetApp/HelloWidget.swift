@@ -237,7 +237,7 @@ enum WidgetTimeDisplayOption: String, AppEnum {
 
 /// The one extra action beside 再生・済み・一時停止, chosen
 /// per widget in its long-press configuration. なし is the
-/// default; a site turns 明日にする into 今日はやらない,
+/// default; a site turns 明日にする into また今度,
 /// and a dateless task shows no extra button. Outside
 /// settings reset and backup, like the other long-press
 /// settings.
@@ -248,7 +248,7 @@ enum WidgetAdditionalActionOption: String, AppEnum {
     static var caseDisplayRepresentations:
         [WidgetAdditionalActionOption: DisplayRepresentation] = [
         .none: "なし",
-        .skip: "今日はやらない",
+        .skip: "また今度",
         .tomorrow: "明日にする"
     ]
 
@@ -286,7 +286,7 @@ extension View {
 
 struct HelloWidgetConfigurationIntent: WidgetConfigurationIntent {
     static var title: LocalizedStringResource = "毎日ちょっとずつ"
-    static var description = IntentDescription("表示するタグ、背景、操作の仕方、時刻表示を選べます。再生と済みは常に表示され、一時停止と追加操作（今日はやらない／明日にする）はここで選べます。")
+    static var description = IntentDescription("表示するタグ、背景、操作の仕方、時刻表示を選べます。再生と済みは常に表示され、一時停止と追加操作（また今度／明日にする）はここで選べます。")
 
     @Parameter(title: "表示するタグ")
     var tag: WidgetTagEntity?
@@ -354,7 +354,7 @@ struct HelloWidgetConfigurationIntent: WidgetConfigurationIntent {
 
 struct HelloWidgetActionIntent: AppIntent {
     static var title: LocalizedStringResource =
-        "開始・済み・一時停止・今日はやらない・明日にする"
+        "開始・済み・一時停止・また今度・明日にする"
     static var isDiscoverable = false
 
     @Parameter(title: "項目")
@@ -386,7 +386,7 @@ struct HelloWidgetActionIntent: AppIntent {
         }
         // Sites cannot be paused or postponed (no such button
         // is shown for them — 明日にする becomes
-        // 今日はやらない; this guards a stale widget still
+        // また今度; this guards a stale widget still
         // offering one).
         guard !((action == "pause" || action == "tomorrow")
                 && PhoneWidgetStore.isSiteEntry(entryID: entryID)) else {
@@ -1664,7 +1664,7 @@ struct HelloWidget: Widget {
             HelloWidgetView(entry: entry)
         }
         .configurationDisplayName("毎日ちょっとずつ")
-        .description("指定したタグの残りを表示します。再生と肉球（済み）は常に表示され、一時停止と追加操作（月で今日はやらない、カレンダーで明日にする）は長押しで選べます。")
+        .description("指定したタグの残りを表示します。再生と肉球（済み）は常に表示され、一時停止と追加操作（月でまた今度、カレンダーで明日にする）は長押しで選べます。")
         .supportedFamilies([.systemMedium, .systemLarge,
                             .accessoryCircular, .accessoryRectangular, .accessoryInline])
     }

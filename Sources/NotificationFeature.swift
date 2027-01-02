@@ -4291,7 +4291,7 @@ final class RemainingNotificationStore: ObservableObject {
     /// do not cover, for a reminder condition: today's target
     /// sites (任意サイト excluded) and pending tasks dated
     /// today or earlier, judged by the same scoping as the
-    /// まとめ notification. Completed, 今日はやらない, and
+    /// まとめ notification. Completed, また今度, and
     /// expired items are not pending / not remaining, so they
     /// never count; items whose individual notification is off
     /// count, because nothing notifies them individually.
@@ -4534,7 +4534,7 @@ enum RemainingNotificationActionHandler {
         let stop = UNNotificationAction(identifier: stopActionID, title: "この通知を止める", options: [])
         let snooze = UNNotificationAction(identifier: snoozeActionID, title: "あとで知らせる", options: [])
         let complete = UNNotificationAction(identifier: completeActionID, title: "完了", options: [])
-        let skip = UNNotificationAction(identifier: skipActionID, title: "今日はやらない", options: [])
+        let skip = UNNotificationAction(identifier: skipActionID, title: SkipActionWording.title, options: [])
         let start = UNNotificationAction(identifier: startActionID, title: "開始", options: [])
         let pause = UNNotificationAction(identifier: pauseActionID, title: "一時停止", options: [])
         let repeatCategory = UNNotificationCategory(

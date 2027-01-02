@@ -390,6 +390,49 @@ struct PhoneWidgetEntry: Codable, Equatable, Identifiable {
     var canPostponeToTomorrow: Bool? = nil
 }
 
+/// The one wording for the skip action and undoing it,
+/// shared by every surface that offers it (list swipe and
+/// long-press menus, task detail, sequence screen,
+/// notifications, widget, Watch, Live Activity) so the
+/// same operation cannot drift into different names.
+/// Display wording only: the stored values and action
+/// strings (`skip` / `undoSkip`, `skippedAt`, …) are
+/// separate internal names and do not change.
+enum SkipActionWording {
+    /// Operation name: take today's target out for today
+    /// only (「また今度」).
+    static let title = "また今度"
+    /// Operation name for putting it back into today's
+    /// targets (「今やる」). It does not start the item.
+    static let undoTitle = "今やる"
+    /// Verb phrase for accessibility labels ("〜を<verb>").
+    static let accessibilityVerb = "また今度にする"
+    /// Message after the operation ("「○○」を<this>").
+    static let feedbackText = "また今度にしました"
+    /// Message after undoing it ("「○○」を<this>").
+    static let undoFeedbackText = "今やるに戻しました"
+    /// Decode-issue label for a site's skipped-at date.
+    /// The restore grouping list reads this same constant,
+    /// so the two cannot drift apart.
+    static let siteSkippedAtLabel = "また今度にした日時"
+    /// Decode-issue label for a day record's has-skipped.
+    static let recordHasSkippedLabel = "また今度にしたかどうか"
+    /// Decode-issue label for a day record's skipped count.
+    static let recordSkippedCountLabel = "また今度の数"
+    /// Decode-issue label for a task occurrence's
+    /// skipped-at date.
+    static let taskOccurrenceSkippedAtLabel =
+        "タスク回のまた今度日時"
+
+    static func title(isSkipped: Bool) -> String {
+        isSkipped ? undoTitle : title
+    }
+
+    static func symbolName(isSkipped: Bool) -> String {
+        isSkipped ? "arrow.uturn.backward" : "moon.fill"
+    }
+}
+
 /// One action button on a widget row. The raw values are the
 /// action strings queued for the app, so the button, its icon
 /// and the queued operation cannot drift apart between the
@@ -414,7 +457,7 @@ enum PhoneWidgetRowAction: String, Equatable {
         case .start: return "開始する"
         case .done: return "済みにする"
         case .pause: return "一時停止する"
-        case .skip: return "今日はやらない"
+        case .skip: return SkipActionWording.accessibilityVerb
         case .tomorrow: return "明日にする"
         }
     }
@@ -424,7 +467,7 @@ enum PhoneWidgetRowAction: String, Equatable {
     var feedbackText: String? {
         switch self {
         case .done: return "済みにしました"
-        case .skip: return "今日はやらないにしました"
+        case .skip: return SkipActionWording.feedbackText
         case .tomorrow: return "明日にしました"
         case .start, .pause: return nil
         }
@@ -450,7 +493,7 @@ enum PhoneWidgetAdditionalAction: String, Codable, Equatable, CaseIterable {
 
     /// The button this choice puts on one row, if any. A site
     /// cannot be postponed, so 明日にする becomes
-    /// 今日はやらない there; なし stays なし for sites too.
+    /// また今度 there; なし stays なし for sites too.
     /// A task whose `canPostponeToTomorrow` is not true
     /// (dateless, or an older snapshot) gets no button
     /// instead of a substitute.
@@ -463,7 +506,7 @@ enum PhoneWidgetAdditionalAction: String, Codable, Equatable, CaseIterable {
 
     /// Same judgement for surfaces whose row is not a widget
     /// snapshot entry (Live Activity rows): a site turns
-    /// 明日にする into 今日はやらない, and a task that cannot
+    /// 明日にする into また今度, and a task that cannot
     /// be postponed (dateless, or unknown) gets no button.
     func resolvedAction(
         kind: String, canPostponeToTomorrow: Bool?
@@ -1314,7 +1357,7 @@ enum PhoneWidgetStore {
     /// is a resume (started), 「開始→一時停止」 is paused. A
     /// site pause is invalid (sites cannot be paused), and a
     /// site tomorrow / undoTomorrow is invalid too (sites
-    /// cannot be postponed; the button becomes 今日はやらない
+    /// cannot be postponed; the button becomes また今度
     /// instead), so those are ignored and an older valid
     /// action for the same site still stands.
     static func latestPendingActionByEntryID()
@@ -1335,7 +1378,7 @@ enum PhoneWidgetStore {
         // Sites cannot be postponed: a tomorrow (or its undo)
         // aimed at a site is dropped here, so it neither
         // queues for the app nor hides the site's row. The
-        // button itself becomes 今日はやらない for sites;
+        // button itself becomes また今度 for sites;
         // this guards a stale widget still offering tomorrow.
         if ["tomorrow", "undoTomorrow"].contains(action.action),
            action.entryID.hasPrefix("site-") {

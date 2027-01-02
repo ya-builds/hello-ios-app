@@ -1367,14 +1367,14 @@ struct LiveActivityLockSettingsRows: View {
             Picker("追加の操作",
                    selection: $settings.liveActivityAdditionalAction) {
                 Text("なし").tag(PhoneWidgetAdditionalAction.none)
-                Text("今日はやらない")
+                Text(SkipActionWording.title)
                     .tag(PhoneWidgetAdditionalAction.skip)
                 Text("明日にする")
                     .tag(PhoneWidgetAdditionalAction.tomorrow)
             }
             .tint(.primary)
             .padding(.leading, 16)
-            SettingsExplanationView("ロック画面のボタン：再生と済みは常に出ます。一時停止と追加の操作は、ロック画面とDynamic Islandの展開表示だけに効きます（小さい表示・最小表示にはボタンがありません）。サイトでは「明日にする」の代わりに「今日はやらない」が出て、日付なしタスクでは出ません。ウィジェットの長押し設定とは別です。")
+            SettingsExplanationView("ロック画面のボタン：再生と済みは常に出ます。一時停止と追加の操作は、ロック画面とDynamic Islandの展開表示だけに効きます（小さい表示・最小表示にはボタンがありません）。サイトでは「明日にする」の代わりに「また今度」が出て、日付なしタスクでは出ません。ウィジェットの長押し設定とは別です。")
                 .padding(.leading, 16)
             LockCharacterSizePicker(
                 selection: $settings.lockCharacterSize)
@@ -1834,7 +1834,7 @@ struct PhoneWidgetSettingsSection: View {
                 }
             }
             .tint(.primary)
-            SettingsExplanationView("ウィジェット初期値：新しいウィジェットの文字・色・操作です。文字サイズ・色はアプリ本体の文字サイズとは別設定です。置いたウィジェットは長押しで個別に変えられ、長押しで個別に変えた設定は、設定の初期化とバックアップの対象外です。再生と肉球（済み）は、表示のみのとき以外は常に表示されます。一時停止は長押しで表示に変えられます（最初は表示しません）。追加操作は長押しで、なし（最初）・今日はやらない（月）・明日にする（カレンダー）から1つ選べます。サイトでは明日にするの代わりに今日はやらないになり、日付のないタスクでは明日にするは表示されません。アイコンサイズは、一覧・ポモドーロ・歩数・今日の一言の長押しで、自動（最初、文字サイズに合わせます）・小・標準・大・特大から選べます。自動以外は文字サイズを変えてもアイコンの大きさは変わりません。キャラクターと写真の大きさは変わりません。")
+            SettingsExplanationView("ウィジェット初期値：新しいウィジェットの文字・色・操作です。文字サイズ・色はアプリ本体の文字サイズとは別設定です。置いたウィジェットは長押しで個別に変えられ、長押しで個別に変えた設定は、設定の初期化とバックアップの対象外です。再生と肉球（済み）は、表示のみのとき以外は常に表示されます。一時停止は長押しで表示に変えられます（最初は表示しません）。追加操作は長押しで、なし（最初）・また今度（月）・明日にする（カレンダー）から1つ選べます。サイトでは明日にするの代わりにまた今度になり、日付のないタスクでは明日にするは表示されません。アイコンサイズは、一覧・ポモドーロ・歩数・今日の一言の長押しで、自動（最初、文字サイズに合わせます）・小・標準・大・特大から選べます。自動以外は文字サイズを変えてもアイコンの大きさは変わりません。キャラクターと写真の大きさは変わりません。")
         }
         DisclosureGroup("Live Activity", isExpanded: $liveActivityExpanded) {
             LiveActivitySettingsRows(

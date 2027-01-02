@@ -1525,7 +1525,7 @@ enum TaskOccurrenceStatus: String, Codable, Equatable {
     case skipped
     case deleted
     /// Ended automatically past its deadline. Kept apart from
-    /// 「今日はやらない」 in records; no points are awarded.
+    /// 「また今度」 in records; no points are awarded.
     case expired
 }
 
@@ -1533,7 +1533,7 @@ extension TaskOccurrence {
     /// The one running state every start entrance
     /// lands in (start tap, notification, entering an
     /// actual start in the editor): running from
-    /// `date`, and no longer 今日はやらない for a
+    /// `date`, and no longer また今度 for a
     /// occurrence taken out for today. Whether a start may
     /// happen (pending only) stays with each entrance.
     mutating func applyStart(at date: Date) {
@@ -1687,7 +1687,7 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
     /// This occurrence's own date presence, when it differs
     /// from what the definition implies: false is a dateless
     /// occurrence (its date was cleared; it stays in the
-    /// normal list, 今日はやらない only removes it for that
+    /// normal list, また今度 only removes it for that
     /// day, and 明日にする is not offered), true is a dated
     /// occurrence of a dateless one-off definition. Nil
     /// follows the definition: a dateless one-off is
@@ -1850,7 +1850,7 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
             Date.self, forKey: .completedAt, label: "タスク回の完了日時",
             recordMissing: false)
         skippedAt = container.tolerantOptional(
-            Date.self, forKey: .skippedAt, label: "タスク回のやらない日時",
+            Date.self, forKey: .skippedAt, label: SkipActionWording.taskOccurrenceSkippedAtLabel,
             recordMissing: false)
         startedAt = container.tolerantOptional(
             Date.self, forKey: .startedAt, label: "タスク回の開始日時",
@@ -1949,7 +1949,7 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         overrideHasScheduledDate ?? !definition.isDatelessOneOff
     }
 
-    /// Whether 「今日はやらない」 only takes this
+    /// Whether 「また今度」 only takes this
     /// occurrence out of today's targets, leaving it
     /// pending to return tomorrow, instead of ending
     /// it as `.skipped`. A dateless occurrence and a
@@ -1978,7 +1978,7 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
     /// taken out for; its anchor day says nothing. A
     /// dated task belongs to its effective day, and
     /// an overdue one also to a later day it was
-    /// taken out for with 「今日はやらない」 (that
+    /// taken out for with 「また今度」 (that
     /// day's record counted it, so the next day's
     /// recomputation must not drop it). A future
     /// task taken out early belongs to neither: it
@@ -2203,7 +2203,7 @@ struct TaskCardData: Identifiable, Equatable {
     var id: UUID { occurrence.id }
     var isPending: Bool { occurrence.status == .pending }
     var isCompleted: Bool { occurrence.status == .completed }
-    /// 今日はやらない. A dateless or one-off
+    /// また今度. A dateless or one-off
     /// occurrence stays pending and is only out of
     /// today's targets, like a site, returning
     /// tomorrow; a repeat occurrence ends as
@@ -2218,7 +2218,7 @@ struct TaskCardData: Identifiable, Equatable {
                 } ?? false)
     }
     /// Pending and counting as remaining today: not done,
-    /// not 今日はやらない, not expired.
+    /// not また今度, not expired.
     var isRemainingToday: Bool { isPending && !isSkipped }
     var isExpired: Bool { occurrence.status == .expired }
 
@@ -3807,7 +3807,7 @@ final class TaskStore: ObservableObject {
         return true
     }
 
-    /// Settles an old start / 今日はやらない into the done
+    /// Settles an old start / また今度 into the done
     /// history on its operation day, without touching the
     /// occurrence itself: that day's completion entry is
     /// removed when it does not postdate the operation,
@@ -5787,7 +5787,7 @@ final class TaskStore: ObservableObject {
     }
 
     /// The past-task list: occurrences actually finished
-    /// before the logical today (completed, 今日はやらない
+    /// before the logical today (completed, また今度
     /// or expired), newest finished day first and, within a
     /// day, earliest finished time first. Range, tag and
     /// name filtering live in the list screen.
@@ -6253,7 +6253,7 @@ final class TaskStore: ObservableObject {
             where: { $0.id == occurrenceID }) else { return }
         // A later start / completion / skip already moved
         // this occurrence on (for example completed today
-        // after yesterday's queued Watch 今日はやらない):
+        // after yesterday's queued Watch また今度):
         // settle the old skip on its operation day only
         // and leave today's state as it is.
         guard state.occurrences[index].status == .pending,
@@ -6344,7 +6344,7 @@ final class TaskStore: ObservableObject {
         reopen(occurrenceID: occurrenceID, operationDate: nil)
     }
 
-    /// Undoing a 済み / 今日はやらない tapped at `rawDate`
+    /// Undoing a 済み / また今度 tapped at `rawDate`
     /// (a queued Watch / widget undo): the occurrence is
     /// reopened only when the finish it would undo is
     /// still the current one, judged by the current
@@ -6354,7 +6354,7 @@ final class TaskStore: ObservableObject {
     /// later day, or a later start / completion / skip
     /// already moved it on, nothing changes and this
     /// returns false, so today's state is never undone
-    /// by yesterday's tap. Undoing 今日はやらない on a
+    /// by yesterday's tap. Undoing また今度 on a
     /// task taken out for that day (never finished, so no
     /// `finishedLogicalDay`) matches on the logical day
     /// of its skip mark instead.
@@ -6398,7 +6398,7 @@ final class TaskStore: ObservableObject {
                 return false
             }
         }
-        // Undoing 今日はやらない on a task that stayed
+        // Undoing また今度 on a task that stayed
         // pending only clears that day's mark; the
         // task never finished.
         if state.occurrences[index].status == .pending {
@@ -7059,7 +7059,7 @@ func taskTimingLine(for card: TaskCardData) -> TimingLineValues {
 /// Icon-only status mark, the same shape as the site
 /// rows: a text label squeezed beside the title wraps
 /// one character per line and makes the row taller
-/// (「やらない」 taller than 「完了」).
+/// (「また今度」 taller than 「完了」).
 private struct TaskStatusMark: View {
     let values: TaskRowDisplayValues
 
@@ -7071,7 +7071,7 @@ private struct TaskStatusMark: View {
         } else if values.isSkipped {
             Image(systemName: "moon.fill")
                 .foregroundStyle(.indigo)
-                .accessibilityLabel("やらない")
+                .accessibilityLabel(SkipActionWording.title)
         } else if values.isExpired {
             Image(systemName: "clock.badge.xmark")
                 .foregroundStyle(.red)
@@ -8940,7 +8940,7 @@ struct TaskOccurrenceEditView: View {
         case .completed:
             return "完了しているタスクです。削除してよいですか？"
         case .skipped:
-            return "今日はやらないにしたタスクです。削除してよいですか？"
+            return "\(SkipActionWording.title)にしたタスクです。削除してよいですか？"
         case .expired:
             return "期限切れのタスクです。削除してよいですか？"
         default:
@@ -10663,7 +10663,7 @@ struct TaskDefinitionListView: View {
         let status: String
         switch card.occurrence.status {
         case .completed: status = "完了"
-        case .skipped: status = "今日はやらない"
+        case .skipped: status = SkipActionWording.title
         case .expired: status = "期限切れ"
         default: status = ""
         }

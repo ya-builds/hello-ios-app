@@ -556,7 +556,7 @@ struct LinkItem: Identifiable, Codable, Equatable {
 
     /// Drops the completion registration when the site
     /// leaves the finished state another way (starting
-    /// again, 今日はやらない).
+    /// again, また今度).
     mutating func clearCompletionRecord() {
         actualStartedAt = nil
         actualSeconds = nil
@@ -663,7 +663,7 @@ extension LinkItem {
             Date.self, forKey: .doneAt, label: "済みにした日時")
         skippedAt = container.tolerantOptional(
             Date.self, forKey: .skippedAt,
-            label: "今日はやらないにした日時")
+            label: SkipActionWording.siteSkippedAtLabel)
         isOptional = container.tolerantOptional(
             Bool.self, forKey: .isOptional, label: "任意サイト")
         isUpdateExcluded = container.tolerantOptional(
@@ -1285,7 +1285,7 @@ struct ScheduleTimingInput {
         case unstarted
         case running
         case completed
-        /// 今日はやらない and 期限切れ alike: finished
+        /// また今度 and 期限切れ alike: finished
         /// for today without a completion record.
         case skipped
     }
@@ -1536,7 +1536,7 @@ enum ScheduleTimelineCalculator {
                     endIsLate: endIsLate))
                 freeTimes.append(nil)
             case .skipped:
-                // 実績なし完了 (今日はやらない・期限切れ):
+                // 実績なし完了 (また今度・期限切れ):
                 // the scheduled start and the estimate
                 // past it, exactly as scheduled — never
                 // shifted by the previous entry's end or
@@ -1588,7 +1588,7 @@ enum ScheduleTimelineCalculator {
     /// completed rows showing both a start and an
     /// end take part: a single point has no line to
     /// colour and never makes another row overlap,
-    /// and 今日はやらない・期限切れ show a scheduled
+    /// and また今度・期限切れ show a scheduled
     /// interval that never ran. Touching at an end
     /// point, and a zero-length completion, overlap
     /// nothing. The inputs are the displayed rows
@@ -1640,7 +1640,7 @@ enum ScheduleTimelineCalculator {
     /// is the last forecast end among the unfinished
     /// entries with an estimate. The completed form
     /// reads every entry under the tag filter, before
-    /// the 済み・やらない display hides or moves the
+    /// the 済み・また今度 display hides or moves the
     /// finished ones, so the line still shows when
     /// they are hidden: the actual total is the
     /// completed entries' recorded durations (seconds
@@ -2016,10 +2016,10 @@ struct DayRecord: Codable, Equatable {
     /// a combined backup in `dailyNotePhotoDataByDayKey`.
     var dailyPhotoFileName: String? = nil
     /// Tasks that ended as 期限切れ that day, kept apart from
-    /// completed and 「今日はやらない」. Optional so older records
+    /// completed and 「また今度」. Optional so older records
     /// and backups still decode.
     var expiredCount: Int? = nil
-    /// 「今日はやらない」 count, so all-finished (stamp /
+    /// 「また今度」 count, so all-finished (stamp /
     /// bonus) can be judged from the record alone. Optional
     /// for older records.
     var skippedCount: Int? = nil
@@ -2056,7 +2056,7 @@ extension DayRecord {
             range: 0...Int.max)
         hasSkipped = container.tolerant(
             Bool.self, forKey: .hasSkipped, default: false,
-            label: "今日はやらないにしたかどうか")
+            label: SkipActionWording.recordHasSkippedLabel)
         memo = container.tolerantOptional(
             String.self, forKey: .memo, label: "今日の一言")
         bonusCount = container.tolerantOptionalInt(
@@ -2069,7 +2069,7 @@ extension DayRecord {
             forKey: .expiredCount, label: "期限切れの数",
             range: 0...Int.max)
         skippedCount = container.tolerantOptionalInt(
-            forKey: .skippedCount, label: "今日はやらないの数",
+            forKey: .skippedCount, label: SkipActionWording.recordSkippedCountLabel,
             range: 0...Int.max)
     }
 }
@@ -5207,7 +5207,7 @@ extension PendingBackup {
                 "サイトごとの取得条件", "最後に確認した日時",
                 "サイトごとのページ拡大率", "サイトのメモ", "リンク切れの印",
                 "サイトの登録日時", "アーカイブ", "済みにした日時",
-                "今日はやらないにした日時", "任意サイト", "更新対象外",
+                SkipActionWording.siteSkippedAtLabel, "任意サイト", "更新対象外",
                 "サイトの開始時刻（時）", "サイトの開始時刻（分）",
                 "サイトの目安時間", "サイトの開始日時",
                 "サイトの前回の実際時間", "保存ページの消し方",
@@ -5325,7 +5325,7 @@ extension PendingBackup {
             }
             let recordLabels = [
                 "記録・スタンプ", "済んだ数", "対象の数",
-                "今日はやらないにしたかどうか", "今日の一言",
+                SkipActionWording.recordHasSkippedLabel, "今日の一言",
                 "任意サイトの済んだ数", "今日の一言の写真", "期限切れの数",
                 "済み履歴", "済み履歴の識別子", "済み履歴の日時",
                 "サイトの記録", "Cookie", "Cookieの名前",
@@ -6532,7 +6532,7 @@ struct ContentView: View {
     /// as before; the list snapshot passes the targets it
     /// already gathered for the progress bar.
     /// `applyDoneDisplay` is off for the list entries
-    /// themselves: 済み・やらないの表示 is applied once,
+    /// themselves: 済み・また今度の表示 is applied once,
     /// over tasks and sites together, by
     /// `applyingDoneDisplay`, so the ordering sees
     /// every entry. It stays on for the bulk-update
@@ -6636,7 +6636,7 @@ struct ContentView: View {
         /// site is a site here, exactly like an
         /// ordinary one, and 任意サイト /
         /// 更新対象外 do not remove it; only
-        /// today's 済み / 今日はやらない does.
+        /// today's 済み / また今度 does.
         /// A task is a target while it remains
         /// today. Which entries are judged at all
         /// is the displayed list's business (tag
@@ -6683,7 +6683,7 @@ struct ContentView: View {
             taskCards: visibleTaskCards)
     }
 
-    /// 済み・やらないの表示の状態, the one judgement
+    /// 済み・また今度の表示の状態, the one judgement
     /// every display form and the bulk-update targets
     /// share: 設定「そのまま」, 設定「下へ移動」,
     /// 設定「今日は消す」の非表示・混ざった表示・
@@ -6714,7 +6714,7 @@ struct ContentView: View {
     /// start; an old completion with no recorded
     /// actual start places by its completion moment,
     /// which is never shown as a start). 未開始 and
-    /// 実績なし完了 (今日はやらない・期限切れ): the
+    /// 実績なし完了 (また今度・期限切れ): the
     /// scheduled start.
     private func positionTime(
         of input: ScheduleTimingInput,
@@ -6742,7 +6742,7 @@ struct ContentView: View {
     /// always 直近順 whatever the sort setting says;
     /// `applyDoneDisplay` is off there because the
     /// upper / lower gathering happens between the
-    /// ordering and the 済み・やらないの表示 handling.
+    /// ordering and the 済み・また今度の表示 handling.
     private func makeVisibleEntries(
         items: [LinkItem], taskCards: [TaskCardData],
         forceNear: Bool = false,
@@ -6887,7 +6887,7 @@ struct ContentView: View {
                 timingInputsByID: timingInputsByID)
     }
 
-    /// 済み・やらないの表示, shared by every display
+    /// 済み・また今度の表示, shared by every display
     /// form: hidden, mixed in place, そのまま in
     /// place, or gathered below the unfinished
     /// entries, adding no heading. In 直近順 and the
@@ -6996,7 +6996,7 @@ struct ContentView: View {
     /// 今日の残りだけ carried over, in
     /// 直近順. Entries with a start time or an
     /// estimate gather above the entries with neither,
-    /// and 済み・やらないの表示 then applies over that
+    /// and 済み・また今度の表示 then applies over that
     /// gathering, exactly as it applies over the other
     /// forms' order. The timeline stacking reads only
     /// these entries, so filtered-out rows never shift
@@ -7045,7 +7045,7 @@ struct ContentView: View {
         let ordered = orderedResult.entries
         // The inputs the ordering already built, read
         // back per entry instead of built again here,
-        // in the 済み・やらないの表示 below, and again
+        // in the 済み・また今度の表示 below, and again
         // for the snapshot's timelines.
         let timingInputsByID = orderedResult.timingInputsByID
         let inputs = ordered.map {
@@ -7452,7 +7452,7 @@ struct ContentView: View {
         // The schedule list's timelines, stacked once
         // for this render in display order. Stacking
         // follows the upper gathering even when
-        // 済み・やらないの表示 moves finished entries
+        // 済み・また今度の表示 moves finished entries
         // below: they never shift the next entry, so
         // the unfinished stacking is the same either way.
         let scheduleInputs = schedule == nil
@@ -7563,7 +7563,7 @@ struct ContentView: View {
     /// fixes the minute, so the list is not
     /// rebuilt every minute. The logical day
     /// stays an input in every form, so
-    /// 済み・やらない and the relative date
+    /// 済み・また今度 and the relative date
     /// texts still turn over at the day boundary,
     /// and a running row's elapsed time and the
     /// overdue colour follow the minute at draw
@@ -10890,7 +10890,7 @@ struct ContentView: View {
     /// task is finished and when the screen opens.
     private func cleanDeliveredFinishedNotifications() {
         // A task taken out for today with
-        // 「今日はやらない」 but still pending (a
+        // 「また今度」 but still pending (a
         // dateless or one-off task) counts as finished
         // for today's delivered notifications, like a
         // skipped site; it returns tomorrow and is
@@ -12267,7 +12267,7 @@ struct ContentView: View {
                 }
                 .tint(.primary)
                 Toggle("スワイプ左右を入れ替え", isOn: $swipeSwapped)
-                Picker("済み・やらないの表示", selection: $doneDisplayModeRaw) {
+                Picker(AppSettings.label(.doneDisplayMode), selection: $doneDisplayModeRaw) {
                     ForEach(AppSettings.choices(.doneDisplayMode),
                             id: \.value) { choice in
                         Text(choice.label).tag(choice.value)
@@ -13281,7 +13281,7 @@ struct ContentView: View {
             }
         }
     } message: {
-        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの表示倍率、バッジの対象とタグごとの過ごし方、過ごし方の期間、過ごし方ごとの通知開始時刻、休みの日の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・やらないの表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み、空き時間を表示する間隔）、キャラクター・アクセントカラー・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ（プリセットも消えます）、ヘルスケア、天気、未完了通知ルール、時報（全部消えます）、日替わり処理で昨日分の通知を消す設定、リマインダー（全部消えます）、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、診断の記録（全体と裏処理、バックアップに含めるかどうか）、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説の文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 過ごし方（名前・色・印と、増やした過ごし方の登録先カレンダー・予定名）、登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）、ダウンロード済みのポモドーロ環境音。")
+        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの表示倍率、バッジの対象とタグごとの過ごし方、過ごし方の期間、過ごし方ごとの通知開始時刻、休みの日の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・また今度の表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み、空き時間を表示する間隔）、キャラクター・アクセントカラー・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ（プリセットも消えます）、ヘルスケア、天気、未完了通知ルール、時報（全部消えます）、日替わり処理で昨日分の通知を消す設定、リマインダー（全部消えます）、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、診断の記録（全体と裏処理、バックアップに含めるかどうか）、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説の文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 過ごし方（名前・色・印と、増やした過ごし方の登録先カレンダー・予定名）、登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）、ダウンロード済みのポモドーロ環境音。")
     }
     .onAppear {
         pageDiagnosticText = PageDiagnostic.text
@@ -15276,13 +15276,13 @@ struct ContentView: View {
     /// into two rows, read top, bottom, then the
     /// next column's top and bottom. The entries
     /// are the snapshot's, so the sort, tag filter,
-    /// search, 今日の残りだけ and 済み・やらないの
+    /// search, 今日の残りだけ and 済み・また今度の
     /// 表示 are the other forms' own, and the
     /// sequence targets are the displayed entries
     /// exactly as in the list and card forms. A tap
     /// opens the site / edits the task and a long
     /// press shows the same menu as the rows, where
-    /// 開始・完了・今日はやらない live; there is no
+    /// 開始・完了・また今度 live; there is no
     /// swipe action and no hand reordering here.
     /// Vertical scrolling stays: below the shelf is
     /// the same clear tag-swipe area as the other
@@ -15588,7 +15588,7 @@ struct ContentView: View {
             if isDoneAction {
                 Label(item.isDoneToday ? "済み解除" : "今日は済み", systemImage: item.isDoneToday ? "arrow.uturn.backward" : "checkmark.circle")
             } else {
-                Label(item.isSkippedToday ? "やらない解除" : "今日はやらない", systemImage: item.isSkippedToday ? "arrow.uturn.backward" : "moon.fill")
+                Label(SkipActionWording.title(isSkipped: item.isSkippedToday), systemImage: SkipActionWording.symbolName(isSkipped: item.isSkippedToday))
             }
         }
         .tint(isDoneAction ? (item.isDoneToday ? .gray : .green) : .indigo)
@@ -15611,7 +15611,7 @@ struct ContentView: View {
 
     /// Task-row swipe actions. A short swipe reveals two buttons;
     /// a long (full) swipe runs the first one. Done side:
-    /// 「完了／明日にする」. Skip side: 「今日はやらない／この回を削除」
+    /// 「完了／明日にする」. Skip side: 「また今度／この回を削除」
     /// (deletion runs on tap only, with no confirmation or undo).
     /// The buttons follow the swipe-swap setting.
     @ViewBuilder
@@ -15643,7 +15643,7 @@ struct ContentView: View {
             Button {
                 performTaskSwipe(card, rightward: rightward)
             } label: {
-                Label(card.isSkipped ? "やらない解除" : "今日はやらない", systemImage: card.isSkipped ? "arrow.uturn.backward" : "moon.fill")
+                Label(SkipActionWording.title(isSkipped: card.isSkipped), systemImage: SkipActionWording.symbolName(isSkipped: card.isSkipped))
             }
             .tint(.indigo)
             Button(role: .destructive) {
@@ -15705,7 +15705,7 @@ struct ContentView: View {
         Button {
             if card.isSkipped { undoableTaskReopen(card) } else { undoableTaskSkip(card) }
         } label: {
-            Label(card.isSkipped ? "やらない解除" : "今日はやらない", systemImage: card.isSkipped ? "arrow.uturn.backward" : "moon.fill")
+            Label(SkipActionWording.title(isSkipped: card.isSkipped), systemImage: SkipActionWording.symbolName(isSkipped: card.isSkipped))
         }
         if card.isPending, card.effective.hasScheduledDate {
             Button {
@@ -15799,7 +15799,7 @@ struct ContentView: View {
         Button {
             undoableSiteSkip(item, !item.isSkippedToday)
         } label: {
-            Label(item.isSkippedToday ? "やらない解除" : "今日はやらない", systemImage: item.isSkippedToday ? "arrow.uturn.backward" : "moon.fill")
+            Label(SkipActionWording.title(isSkipped: item.isSkippedToday), systemImage: SkipActionWording.symbolName(isSkipped: item.isSkippedToday))
         }
         Button {
             requestCheck(item)
@@ -16027,8 +16027,8 @@ struct ContentView: View {
     }
 
     private func undoableSiteSkip(_ item: LinkItem, _ skipped: Bool) {
-        performUndoable(message: skipped ? "「\(item.title)」を今日はやらないにしました"
-                                         : "「\(item.title)」のやらないを解除しました") {
+        performUndoable(message: skipped ? "「\(item.title)」を\(SkipActionWording.feedbackText)"
+                                         : "「\(item.title)」を\(SkipActionWording.undoFeedbackText)") {
             store.setSkippedToday(item, skipped)
         }
     }
@@ -16040,7 +16040,7 @@ struct ContentView: View {
     }
 
     private func undoableTaskSkip(_ card: TaskCardData) {
-        performUndoable(message: "「\(card.effective.text)」を今日はやらないにしました") {
+        performUndoable(message: "「\(card.effective.text)」を\(SkipActionWording.feedbackText)") {
             taskStore.skip(card)
         }
     }
@@ -20786,7 +20786,7 @@ struct ContentView: View {
     }
 
     /// All of today's targets finished, judged by state
-    /// alone: done, 今日はやらない and 期限切れ all count
+    /// alone: done, また今度 and 期限切れ all count
     /// as finished, archived and optional entries are not
     /// targets, and a paused completion does not finish its
     /// target (the remaining task does). At least one
@@ -22097,6 +22097,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.149", ["「今日はやらない」の操作名を「また今度」に、戻す操作名「やらない解除」を「今やる」に変えました。"]),
         ("7.148", ["繰り返しではないタスクの「今日はやらない」を、終了させず今日だけ対象から外して明日また未完了で戻るようにしました。"]),
         ("7.147", ["小説画面のメニューから、今読んでいる話のWebページを別画面で見られるようにしました。"]),
         ("7.146", ["タグの「すべて」に含める判定を変え、オンのタグが1つでも付いていれば「すべて」に出るようにしました。"]),
@@ -23301,7 +23302,7 @@ struct RecordCalendarView: View {
             return "\(dateText)：記録なし"
         }
         var text = record.targetCount > 0 ? "\(dateText)：\(record.targetCount)件中\(record.doneCount)件済み" : "\(dateText)：対象なし"
-        if record.hasSkipped { text += "・今日はやらないあり" }
+        if record.hasSkipped { text += "・\(SkipActionWording.title)あり" }
         if (record.expiredCount ?? 0) > 0 { text += "・期限切れ\(record.expiredCount ?? 0)件" }
         if (record.bonusCount ?? 0) > 0 { text += "・任意ボーナス\(record.bonusCount ?? 0)件" }
         return text
@@ -23577,7 +23578,7 @@ struct RecordCalendarView: View {
                 collectionCards
                 if !hiddenTodayItems.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("今日済み・やらない（\(hiddenTodayItems.count)件）").font(.caption).foregroundStyle(.secondary)
+                        Text("今日済み・\(SkipActionWording.title)（\(hiddenTodayItems.count)件）").font(.caption).foregroundStyle(.secondary)
                         ForEach(hiddenTodayItems) { item in
                             HStack(spacing: 8) {
                                 Image(systemName: item.isDoneToday ? "checkmark.circle.fill" : "moon.fill")
@@ -24417,7 +24418,7 @@ struct ScheduleRow: View, Equatable {
         case .skipped:
             ScheduleRowStaticIcon(
                 systemName: "moon.fill",
-                color: .indigo, label: "やらない")
+                color: .indigo, label: SkipActionWording.title)
         case .expired:
             ScheduleRowStaticIcon(
                 systemName: "clock.badge.xmark",
@@ -24635,7 +24636,7 @@ struct LinkCard: View, Equatable {
 
 /// The state mark at the top of a bookshelf spine,
 /// in the rows' own shapes and colours: 完了 is the
-/// green check, やらない the indigo moon, 期限切れ
+/// green check, また今度 the indigo moon, 期限切れ
 /// the red clock, 開始中 the orange pause a running
 /// task row shows, and 固定中 the pin. A novel
 /// site's 新着 is the rows' blue dot, overlaid on
@@ -24657,7 +24658,7 @@ enum BookshelfSpineMark: Equatable {
     var label: String? {
         switch self {
         case .done: return "完了"
-        case .skipped: return "やらない"
+        case .skipped: return SkipActionWording.title
         case .expired: return "期限切れ"
         case .started: return "開始中"
         case .pinned: return "固定中"
@@ -31698,7 +31699,7 @@ struct SequenceTaskView: View {
                     Button {
                         onAction(.skipped)
                     } label: {
-                        Label("今日はやらない", systemImage: "moon.fill")
+                        Label(SkipActionWording.title, systemImage: "moon.fill")
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
                             .frame(maxWidth: .infinity)
@@ -32258,7 +32259,7 @@ struct BrowserView: View, Equatable {
                        expands: expands) {
             action(.done)
         }
-        sequenceButton("やらない", expands: expands) {
+        sequenceButton(SkipActionWording.title, expands: expands) {
             action(.skipped)
         }
         sequenceButton("あとで", expands: expands) {
@@ -32442,7 +32443,7 @@ struct BrowserView: View, Equatable {
                     // large text size leaves too little
                     // width for one row, use two rows
                     // instead of letting SwiftUI compress
-                    // 「やらない」 into 「やらな／い」.
+                    // 「また今度」 into 「また／今度」.
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 6) {
                             sequenceRemainingLabel

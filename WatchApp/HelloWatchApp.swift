@@ -519,7 +519,7 @@ struct WatchEntryDetailView: View {
                     store.send(action: "skip", for: entry)
                     dismiss()
                 } label: {
-                    Label("今日はやらない", systemImage: "moon.fill")
+                    Label(SkipActionWording.title, systemImage: "moon.fill")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)

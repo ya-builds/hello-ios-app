@@ -1942,7 +1942,7 @@ enum PendingActionApplier {
                                 || action.action == "undoTomorrow" {
                         // Sites cannot be postponed: the
                         // widget's additional action becomes
-                        // 今日はやらない for a site, so a
+                        // また今度 for a site, so a
                         // queued tomorrow (for example from
                         // a stale widget) is ignored. Task
                         // tomorrow is handled below.

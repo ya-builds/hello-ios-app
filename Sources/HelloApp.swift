@@ -265,7 +265,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         NotificationCenter.default.post(name: Notification.Name("pocketLink.openSettings"), object: nil)
     }
 
-    /// Applies a task notification's 完了 / 今日はやらない action, then asks
+    /// Applies a task notification's 完了 / また今度 action, then asks
     /// the app to reschedule notifications.
     private func handleTaskNotificationAction(userInfo: [AnyHashable: Any], action: String) async {
         if let occurrenceIDText = userInfo["occurrenceID"] as? String,

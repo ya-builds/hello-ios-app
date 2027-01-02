@@ -1172,7 +1172,7 @@ struct StartedEntryLiveActivityButtons: View {
         let title: String = switch action {
         case .done: "済み"
         case .pause: "一時停止"
-        case .skip: "今日はやらない"
+        case .skip: SkipActionWording.title
         case .tomorrow: "明日にする"
         case .start: "開始"
         }
