@@ -497,6 +497,272 @@ enum PageArchiveStore {
         PageDiagnostic.record(line())
     }
 
+    // MARK: Page-data breakdown measurement
+    //
+    // Temporary diagnostic for the page-data size
+    // investigation: while its switch (診断画面の
+    // 「ページデータの内訳を測る」, off at first) is
+    // on, the first successfully saved page of each
+    // host is measured at save time and the
+    // breakdown is left as one diagnostic line, so
+    // the line stays even after the page data
+    // itself is discarded after text extraction.
+    // While the overall 「診断を記録する」 switch
+    // is off nothing is measured and the
+    // first-per-host place is not used up.
+    // Switching the measurement switch off or on
+    // clears the measured hosts, so switching it
+    // on again measures the first saved page of
+    // each host afresh. The memory is not saved:
+    // relaunching the app with the switch left on
+    // also measures the first saved page of each
+    // host again. Nothing about fetching or
+    // saving changes; only this line is added.
+    private static var pageDataBreakdownMeasuredHosts:
+        Set<String> = []
+
+    static func resetPageDataBreakdownMeasurement() {
+        lock.lock()
+        defer { lock.unlock() }
+        pageDataBreakdownMeasuredHosts = []
+    }
+
+    /// Caller must hold the lock (the save entrance
+    /// does). `data` is the page data as saved,
+    /// measured before any discarding of the file
+    /// can matter: the bytes are already here.
+    private static func recordPageDataBreakdownIfNeededLocked(
+        origin: SaveOrigin, host: String, data: Data
+    ) {
+        guard diagnosticEnabled,
+              AppSettings.bool(
+                  .pageDataBreakdownDiagnosticEnabled),
+              !pageDataBreakdownMeasuredHosts
+                  .contains(host)
+        else { return }
+        // The place is used up even when the data
+        // cannot be read as an archive: retrying
+        // the parse on every save of this host is
+        // the load this measurement must not add.
+        pageDataBreakdownMeasuredHosts.insert(host)
+        diagnostic(pageDataBreakdownLine(
+            origin: origin, host: host, data: data))
+    }
+
+    private enum PageDataPartKind: CaseIterable {
+        case html, script, css, image, font, other
+
+        var label: String {
+            switch self {
+            case .html: return "HTML"
+            case .script: return "スクリプト"
+            case .css: return "CSS"
+            case .image: return "画像"
+            case .font: return "フォント"
+            case .other: return "その他"
+            }
+        }
+    }
+
+    /// Part kind from its MIME type, with the file
+    /// extension as the fallback for a part whose
+    /// MIME type is missing or says nothing
+    /// (application/octet-stream and the like).
+    private static func pageDataPartKind(
+        mimeType: String?, urlString: String?
+    ) -> PageDataPartKind {
+        let mime = (mimeType ?? "")
+            .split(separator: ";").first
+            .map(String.init)?
+            .trimmingCharacters(in: .whitespaces)
+            .lowercased() ?? ""
+        switch mime {
+        case "text/html", "application/xhtml+xml":
+            return .html
+        case "text/css":
+            return .css
+        default:
+            break
+        }
+        if mime.contains("javascript")
+            || mime.contains("ecmascript") {
+            return .script
+        }
+        if mime.hasPrefix("image/") {
+            return .image
+        }
+        if mime.hasPrefix("font/")
+            || mime.contains("font")
+            || mime == "application/vnd.ms-fontobject" {
+            return .font
+        }
+        let pathExtension = urlString
+            .flatMap { URL(string: $0)?.pathExtension }
+            .map { $0.lowercased() } ?? ""
+        switch pathExtension {
+        case "html", "htm", "xhtml":
+            return .html
+        case "js", "mjs":
+            return .script
+        case "css":
+            return .css
+        case "png", "jpg", "jpeg", "gif", "webp",
+             "svg", "avif", "ico", "bmp":
+            return .image
+        case "woff", "woff2", "ttf", "otf", "eot":
+            return .font
+        default:
+            return .other
+        }
+    }
+
+    /// Host and file name of one part for the
+    /// largest-parts list: never the whole URL, so
+    /// no episode address or query string is left
+    /// in the diagnostic. A part that is not an
+    /// http(s) address (a data: part above all,
+    /// whose address is the content itself) is
+    /// named by its scheme alone.
+    private static func pageDataPartPlace(
+        urlString: String?
+    ) -> String {
+        guard let urlString,
+              let url = URL(string: urlString)
+        else { return "-" }
+        let scheme = url.scheme?.lowercased() ?? ""
+        guard scheme == "http" || scheme == "https"
+        else {
+            return scheme.isEmpty ? "-" : scheme + ":"
+        }
+        let host = url.host ?? "-"
+        let fileName = url.lastPathComponent
+            .replacingOccurrences(of: " ", with: "_")
+            .replacingOccurrences(of: ",", with: "_")
+            .replacingOccurrences(of: "[", with: "_")
+            .replacingOccurrences(of: "]", with: "_")
+        return fileName.isEmpty
+            ? host : host + "/" + fileName
+    }
+
+    private static func pageDataBreakdownLine(
+        origin: SaveOrigin, host: String, data: Data
+    ) -> String {
+        let head = "ページデータ内訳"
+            + " 入口=\(origin.rawValue) host=\(host)"
+            + " 合計=\(data.count)"
+        guard let resources = archiveResources(
+            from: data, includeMainResources: true,
+            maxFrameDepth: Int.max)
+        else {
+            return head + " 部品=不明 理由=解析失敗"
+        }
+        var counts: [PageDataPartKind: Int] = [:]
+        var bytes: [PageDataPartKind: Int] = [:]
+        var parts: [(kind: PageDataPartKind,
+                     byteCount: Int, place: String)] = []
+        for resource in resources {
+            let kind = pageDataPartKind(
+                mimeType: resource.mimeType,
+                urlString: resource.urlString)
+            counts[kind, default: 0] += 1
+            bytes[kind, default: 0] += resource.data.count
+            parts.append((
+                kind, resource.data.count,
+                pageDataPartPlace(
+                    urlString: resource.urlString)))
+        }
+        let classifiedTotal = bytes.values
+            .reduce(0, +)
+        // The gap between the whole and the parts
+        // is the archive's own wrapping records;
+        // it is written out so the two totals can
+        // be told apart at a glance.
+        var line = head
+            + " 部品=\(resources.count)"
+        for kind in PageDataPartKind.allCases {
+            line += " \(kind.label)="
+                + "\(counts[kind, default: 0])件"
+                + "/\(bytes[kind, default: 0])"
+        }
+        line += " 分類合計=\(classifiedTotal)"
+            + " 差=\(data.count - classifiedTotal)"
+        let largest = parts
+            .sorted { $0.byteCount > $1.byteCount }
+            .prefix(5)
+            .map {
+                "\($0.kind.label):\($0.byteCount)"
+                    + ":\($0.place)"
+            }
+        line += " 上位=["
+            + largest.joined(separator: ", ") + "]"
+        return line
+    }
+
+    /// One part held in page data: its address,
+    /// MIME type and bytes, as the archive records
+    /// them.
+    private struct ArchiveResource {
+        var urlString: String?
+        var mimeType: String?
+        var data: Data
+    }
+
+    /// Every part in page data, through the main
+    /// resource, the subresources and the frame
+    /// archives. The one walk of an archive's
+    /// parts: the image extraction below reads
+    /// only subresources one frame deep, exactly
+    /// as before, and the breakdown above reads
+    /// every part at any depth, so the two cannot
+    /// drift into different part sets by accident.
+    /// Nil when the data is not an archive at all.
+    private static func archiveResources(
+        from data: Data,
+        includeMainResources: Bool,
+        maxFrameDepth: Int
+    ) -> [ArchiveResource]? {
+        guard let plist = try? PropertyListSerialization
+                .propertyList(
+                    from: data, options: [], format: nil),
+              let archive = plist as? [String: Any]
+        else { return nil }
+        var resources: [ArchiveResource] = []
+        func append(_ resource: [String: Any]) {
+            guard let bytes = resource["WebResourceData"]
+                    as? Data
+            else { return }
+            resources.append(ArchiveResource(
+                urlString: resource["WebResourceURL"]
+                    as? String,
+                mimeType: resource["WebResourceMIMEType"]
+                    as? String,
+                data: bytes))
+        }
+        func walk(_ archive: [String: Any], depth: Int) {
+            if includeMainResources,
+               let main = archive["WebMainResource"]
+                   as? [String: Any] {
+                append(main)
+            }
+            if let subresources =
+                archive["WebSubresources"]
+                    as? [[String: Any]] {
+                for resource in subresources {
+                    append(resource)
+                }
+            }
+            if depth < maxFrameDepth,
+               let frames = archive["WebSubframeArchives"]
+                   as? [[String: Any]] {
+                for frame in frames {
+                    walk(frame, depth: depth + 1)
+                }
+            }
+        }
+        walk(archive, depth: 0)
+        return resources
+    }
+
     private static func shortHash(forKey key: String) -> String {
         fileName(forKey: key)
     }
@@ -3933,6 +4199,10 @@ enum PageArchiveStore {
             checkedSiteIDs: checkedSiteIDs,
             checkedAt: checkedSiteIDs.isEmpty
                 ? nil : now)
+        if succeeded {
+            recordPageDataBreakdownIfNeededLocked(
+                origin: origin, host: host, data: data)
+        }
         return succeeded
     }
 
@@ -4986,46 +5256,26 @@ enum PageArchiveStore {
     static func archiveImageResources(
         from data: Data
     ) -> [String: (data: Data, mimeType: String?)] {
-        guard let plist = try? PropertyListSerialization
-                .propertyList(
-                    from: data, options: [], format: nil),
-              let archive = plist as? [String: Any]
+        // Subresources only, one frame deep, as
+        // before: the shared archive walk with the
+        // main resources left out.
+        guard let parts = archiveResources(
+            from: data, includeMainResources: false,
+            maxFrameDepth: 1)
         else { return [:] }
         var resources: [String: (data: Data, mimeType: String?)] = [:]
-        func collect(_ resource: [String: Any]) {
-            guard let url = resource["WebResourceURL"]
-                    as? String,
-                  let bytes = resource["WebResourceData"]
-                    as? Data,
-                  !bytes.isEmpty
-            else { return }
-            let mime = resource["WebResourceMIMEType"]
-                as? String
-            guard mime?.hasPrefix("image/") == true,
+        for part in parts {
+            guard let url = part.urlString,
+                  !part.data.isEmpty,
+                  part.mimeType?.hasPrefix("image/")
+                      == true,
                   let parsed = URL(string: url)
-            else { return }
+            else { continue }
             // Same key the extraction side looks up, so
             // host case, a default port or a fragment
             // cannot split one image into two keys.
             resources[normalizedURLKey(parsed)] =
-                (bytes, mime)
-        }
-        if let subresources = archive["WebSubresources"]
-            as? [[String: Any]] {
-            for resource in subresources {
-                collect(resource)
-            }
-        }
-        if let frames = archive["WebSubframeArchives"]
-            as? [[String: Any]] {
-            for frame in frames {
-                if let subresources = frame["WebSubresources"]
-                    as? [[String: Any]] {
-                    for resource in subresources {
-                        collect(resource)
-                    }
-                }
-            }
+                (part.data, part.mimeType)
         }
         return resources
     }

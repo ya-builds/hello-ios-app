@@ -48,7 +48,7 @@ private enum PocketLinkIntentData {
             return taskStore.targetCards()
                 .filter { card in
                     card.isRemainingToday
-                        && tags.includes(tag: card.effective.tag)
+                        && tags.includes(tags: card.effective.tags)
                 }
                 .map(\.effective.text)
         }
@@ -127,11 +127,10 @@ struct PocketLinkTagQuery: EntityStringQuery {
     }
 }
 
-/// One added 過ごし方, offered by the Shortcuts action
-/// from the same active added-style list the in-app
-/// repeat editor's choices are built from. 通常の日／
-/// 休みの日 keep their own repeat kinds and are not
-/// offered here.
+/// One 過ごし方, offered by the Shortcuts action from
+/// the same active-style list the in-app repeat
+/// editor's choices are built from, 通常の日 and
+/// 休みの日 included in the same form as added styles.
 struct PocketLinkDayStyleEntity: AppEntity {
     static var typeDisplayRepresentation =
         TypeDisplayRepresentation(name: "過ごし方")
@@ -163,7 +162,7 @@ struct PocketLinkDayStyleQuery: EntityStringQuery {
     func entities(
         matching string: String
     ) async throws -> [PocketLinkDayStyleEntity] {
-        DayStyleStore.activeAddedStyles()
+        DayStyleStore.activeStyles()
             .filter {
                 string.isEmpty
                     || $0.name.localizedCaseInsensitiveContains(
@@ -177,7 +176,7 @@ struct PocketLinkDayStyleQuery: EntityStringQuery {
 
     func suggestedEntities(
     ) async throws -> [PocketLinkDayStyleEntity] {
-        DayStyleStore.activeAddedStyles().map {
+        DayStyleStore.activeStyles().map {
             PocketLinkDayStyleEntity(
                 id: $0.id, title: $0.name)
         }
@@ -262,11 +261,15 @@ enum PocketLinkTaskDeadline: String, AppEnum {
 /// The repeat kinds of the Shortcuts action: the same
 /// kinds, in the same order and wording, as the shared
 /// repeat choices (`TaskRepeatOption`). The day-style
-/// kinds name their added 過ごし方 through the separate
-/// 過ごし方 parameter, because an AppEnum's cases are
-/// fixed while added styles are registered by the user;
-/// together they offer the same choices as the in-app
-/// editor.
+/// kinds name their 過ごし方 (通常の日 and 休みの日
+/// included) through the separate 過ごし方 parameter,
+/// because an AppEnum's cases are fixed while added
+/// styles are registered by the user; together they
+/// offer the same choices as the in-app editor. The
+/// dedicated 通常の日 / 休みの日 cases stay so a
+/// shortcut made before the unification still runs;
+/// it creates the unified form, exactly as choosing
+/// that style through the 過ごし方 parameter does.
 enum PocketLinkTaskRepeat: String, AppEnum {
     case once
     case daily
@@ -333,7 +336,7 @@ struct AddPocketLinkTaskIntent: AppIntent {
     @Parameter(title: "予定日（空なら日付なし）")
     var scheduledDate: Date?
 
-    @Parameter(title: "タグ（空なら最初のタスクタグ）")
+    @Parameter(title: "タグ（空ならタグなし）")
     var tag: PocketLinkTagEntity?
 
     @Parameter(title: "期限", default: PocketLinkTaskDeadline.none)
@@ -402,9 +405,9 @@ struct AddPocketLinkTaskIntent: AppIntent {
         guard !name.isEmpty else {
             return .result(value: false, dialog: "タスク名を入力してください。")
         }
-        // A day-style repeat names one active added
-        // 過ごし方, checked against the same shared
-        // choices as the editor and the import file.
+        // A day-style repeat names one active 過ごし方,
+        // checked against the same shared choices as the
+        // editor and the import file.
         // Naming none, or one deleted since the shortcut
         // was made, adds nothing instead of saving a
         // repeat that lands on no day.
@@ -448,10 +451,14 @@ struct AddPocketLinkTaskIntent: AppIntent {
             parameters.deadlineMinute = parts.minute
         }
         parameters.autoExpire = autoExpire
-        parameters.repeatKind = repeatKind.kind
-        parameters.repeatStyleID =
-            repeatKind.kind.isDayStyleKind
-            ? dayStyle?.id : nil
+        // A shortcut made with a dedicated 通常の日 /
+        // 休みの日 case creates the unified named-style
+        // form, the same as naming that style here.
+        let unified = repeatKind.kind.unified(
+            styleID: repeatKind.kind.isDayStyleKind
+                ? dayStyle?.id : nil)
+        parameters.repeatKind = unified.kind
+        parameters.repeatStyleID = unified.styleID
         parameters.weekdays = weekdays ?? []
         parameters.monthDay = monthDay
         parameters.intervalValue = intervalValue ?? 1

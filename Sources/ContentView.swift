@@ -984,7 +984,7 @@ struct TaskRowDisplayValues: Equatable {
     var isExpired: Bool
     var isPending: Bool
     var isStarted: Bool
-    var tag: String
+    var tags: [String]
     var scheduleText: String?
     var displayMemo: String
     var timingSegments: [TimingLineSegment]
@@ -2102,7 +2102,7 @@ enum DayRecordRefresher {
             $0.isArchived != true && $0.isOptionalSite && inScope($0)
         }
         let taskTargets = taskCards.filter {
-            badgeTags.includes(tag: $0.effective.tag)
+            badgeTags.includes(tags: $0.effective.tags)
         }
         let logicalToday = DayBoundary.logicalDate(for: now)
         let key = dayKey(forLogicalDay: logicalToday)
@@ -5911,6 +5911,7 @@ struct ContentView: View {
     @AppStorage(AppSettings.key(.diagnosticEnabled)) private var diagnosticEnabled = AppSettings.defaultBool(.diagnosticEnabled)
     @AppStorage(AppSettings.key(.backgroundDiagnosticEnabled)) private var backgroundDiagnosticEnabled = AppSettings.defaultBool(.backgroundDiagnosticEnabled)
     @AppStorage(AppSettings.key(.backgroundDiagnosticIncludeInBackup)) private var backgroundDiagnosticIncludeInBackup = AppSettings.defaultBool(.backgroundDiagnosticIncludeInBackup)
+    @AppStorage(AppSettings.key(.pageDataBreakdownDiagnosticEnabled)) private var pageDataBreakdownDiagnosticEnabled = AppSettings.defaultBool(.pageDataBreakdownDiagnosticEnabled)
     @AppStorage(AppSettings.key(.appLockEnabled)) private var appLockEnabled = AppSettings.defaultBool(.appLockEnabled)
     @AppStorage(AppSettings.key(.appLockDelayMinutes)) private var appLockDelayMinutes = AppSettings.defaultInt(.appLockDelayMinutes)
     @AppStorage(AppSettings.key(.appLockWidgetDisplay)) private var appLockWidgetDisplayRaw = AppSettings.defaultString(.appLockWidgetDisplay)
@@ -6050,6 +6051,23 @@ struct ContentView: View {
     /// screen); the update result counts them as failed.
     @State private var prefetchBodyFailureIDs: Set<UUID> = []
     @State private var didRestoreStartup = false
+    /// The last site waiting to be opened at
+    /// startup (起動時=最後のサイト), held until
+    /// the list has appeared and every pending
+    /// entrance (a notification tap and the like)
+    /// has run, so a chosen destination wins over
+    /// it exactly as before. Cleared when the
+    /// startup entrance finishes, whether it
+    /// opened or a destination took its place;
+    /// while the Face ID lock is on it waits with
+    /// the other entrances until unlock.
+    @State private var pendingStartupItem: LinkItem?
+    /// Whether the startup entrance has finished
+    /// and its 「起動時判定 入口処理後」 line has
+    /// been recorded: once per launch, never
+    /// again when returning to the list or
+    /// unlocking later.
+    @State private var didFinishStartupEntrance = false
     private var globalCheckTiming: CheckTiming { CheckTiming(rawValue: globalCheckTimingRaw) ?? .always }
     @State private var selectedTags: Set<String> = []
     @State private var showUntaggedOnly = false
@@ -6090,7 +6108,7 @@ struct ContentView: View {
     @State private var pendingTagRenameOld: String?
     @State private var pendingTagRenameNew: String?
     @State private var pendingRepeatTagSave: TaskDefinition?
-    @State private var pendingRepeatTagOld = ""
+    @State private var pendingRepeatTagOld: [String] = []
     /// Completion waiting on the repeat-tag confirmation
     /// for a 「繰り返しタスクを送る」 save; called with
     /// the definition as actually saved, or nil when the
@@ -6449,10 +6467,11 @@ struct ContentView: View {
     /// all switched off for it; untagged entries and
     /// entries with a switched-on tag stay in, and
     /// selecting a tag shows its entries regardless.
-    /// Only sites can be untagged, so a task never
-    /// matches 「なし」.
+    /// Sites and tasks share this one judgement: an
+    /// untagged task matches 「なし」 like an untagged
+    /// site, and a multi-tag selection is AND.
     private func matchesTagFilter(
-        tags: [String], allowsUntagged: Bool
+        tags: [String]
     ) -> Bool {
         // The same judgement as before, split so the
         // common 「すべて」 case builds no set per entry:
@@ -6462,7 +6481,7 @@ struct ContentView: View {
         // decides alone, with no inclusion judgement
         // on top.
         if showUntaggedOnly {
-            return allowsUntagged && tags.isEmpty
+            return tags.isEmpty
         }
         if selectedTags.isEmpty {
             return store.isShownInAll(tags: tags)
@@ -6497,7 +6516,7 @@ struct ContentView: View {
 
     /// The task counterpart of `matchesSiteSearch`:
     /// name, memo (including this occurrence's own
-    /// memo) and tag.
+    /// memo) and tags (any one tag matching is enough).
     private func matchesTaskSearch(
         _ card: TaskCardData,
         effective: EffectiveTaskValues,
@@ -6510,8 +6529,9 @@ struct ContentView: View {
                 .localizedCaseInsensitiveContains(query)
             || card.occurrence.extraMemo
                 .localizedCaseInsensitiveContains(query)
-            || effective.tag
-                .localizedCaseInsensitiveContains(query)
+            || effective.tags.contains {
+                $0.localizedCaseInsensitiveContains(query)
+            }
     }
 
     /// Holds the sort keys of a site (and its
@@ -6680,8 +6700,7 @@ struct ContentView: View {
             // read; read it once for both judgements.
             let tags = item.tagNames
             return item.isArchived != true &&
-            matchesTagFilter(
-                tags: tags, allowsUntagged: true) &&
+            matchesTagFilter(tags: tags) &&
             matchesSiteSearch(
                 item, tags: tags, query: query)
         }
@@ -6725,9 +6744,7 @@ struct ContentView: View {
             let effective = card.effective
             return (targetIDs?.contains(card.id) ?? true) &&
             (!showingTodayRemainingOnly || card.isRemainingToday) &&
-            matchesTagFilter(
-                tags: [effective.tag],
-                allowsUntagged: false) &&
+            matchesTagFilter(tags: effective.tags) &&
             matchesTaskSearch(
                 card, effective: effective,
                 query: query)
@@ -7147,9 +7164,7 @@ struct ContentView: View {
             item in
             let tags = item.tagNames
             return item.isArchived != true
-                && matchesTagFilter(
-                    tags: tags,
-                    allowsUntagged: true)
+                && matchesTagFilter(tags: tags)
                 && matchesSiteSearch(
                     item, tags: tags, query: query)
         }
@@ -7165,9 +7180,7 @@ struct ContentView: View {
                 : scheduleSites,
             taskCards: allCards.filter { card in
                 let effective = card.effective
-                return matchesTagFilter(
-                        tags: [effective.tag],
-                        allowsUntagged: false)
+                return matchesTagFilter(tags: effective.tags)
                     && matchesTaskSearch(
                         card, effective: effective,
                         query: query)
@@ -7483,7 +7496,7 @@ struct ContentView: View {
             isExpired: card.isExpired,
             isPending: card.isPending,
             isStarted: card.occurrence.startedAt != nil,
-            tag: effective.tag,
+            tags: effective.tags,
             scheduleText: effective.hasScheduledDate
                 ? taskScheduleText(for: card) : nil,
             displayMemo: card.displayMemo,
@@ -8280,8 +8293,17 @@ struct ContentView: View {
                     browserSession.clearOpened()
                 } else if startupModeRaw == "last",
                           let item = startupLastItem {
-                    browserSession.refreshWiFiJudgement()
-                    browsingItem = item
+                    // Held, not shown yet: the site
+                    // is opened through the ordinary
+                    // open below, after the pending
+                    // entrances have run, so a
+                    // notification destination wins
+                    // and the display-entrance update
+                    // check runs as for any opening.
+                    // Setting the shown site directly
+                    // here was the one entrance that
+                    // skipped that processing.
+                    pendingStartupItem = item
                 }
                 PageDiagnostic.record(
                     "起動時判定 設定=" + startupModeRaw
@@ -8295,7 +8317,7 @@ struct ContentView: View {
                         + (startupLastItem != nil
                             ? "あり" : "なし")
                         + " サイト画面="
-                        + (browsingItem != nil
+                        + (pendingStartupItem != nil
                             ? "開く" : "開かない")
                         + " ロック="
                         + (appLockGate.isLocked
@@ -8309,6 +8331,8 @@ struct ContentView: View {
                 reconcileTagSelectionWithTagBar()
                 updateBadge()
                 if !appLockGate.isLocked {
+                    let destinationTaken =
+                        startupDestinationTaken
                     handlePendingIntentAction()
                     // Notification destinations run after the
                     // startup screen is restored, so the
@@ -8320,19 +8344,9 @@ struct ContentView: View {
                     applyPendingWatchActions()
                     applyPendingWidgetActions()
                     importShareSiteInbox()
-                    // The other half of the startup
-                    // judgement line above: whether
-                    // the site it opened is still
-                    // open after every pending
-                    // entrance has run.
-                    if startupModeRaw == "last" {
-                        PageDiagnostic.record(
-                            "起動時判定 入口処理後"
-                                + " サイト画面="
-                                + (browsingItem != nil
-                                    ? "開いている"
-                                    : "閉じている"))
-                    }
+                    finishStartupEntrance(
+                        destinationTaken:
+                            destinationTaken)
                 }
                 reconcilePoints()
                 checkHealthSteps()
@@ -8949,12 +8963,13 @@ struct ContentView: View {
 
     private func finishPendingRepeatTagSave(rewritePast: Bool) {
         guard let definition = pendingRepeatTagSave else { return }
-        let oldTag = pendingRepeatTagOld
+        let oldTags = pendingRepeatTagOld
         let completion = pendingRepeatTagSaveCompletion
         pendingRepeatTagSave = nil
         pendingRepeatTagSaveCompletion = nil
         let saved = performSaveTaskDefinition(
-            definition, rewritePast: rewritePast, oldTag: oldTag)
+            definition, rewritePast: rewritePast,
+            oldTags: oldTags)
         completion?(saved)
     }
 
@@ -8970,7 +8985,6 @@ struct ContentView: View {
             TaskDefinitionEditView(
                 definition: definition,
                 taskTags: taskCategories,
-                initialTag: definition.tag,
                 onSave: { updated in
                     saveTaskDefinition(updated)
                 },
@@ -9052,12 +9066,14 @@ struct ContentView: View {
             }, canEditDefinition: { card in
                 editableRepeatDefinition(for: card) != nil
             }, onSaveEdit: {
-                card, text, tag, hasStartTime, hour, minute,
+                card, text, tags, hasStartTime, hour, minute,
                 estimateMinutes, deadlineKind, deadlineHour,
                 deadlineMinute, autoExpire, memo, shortcutName,
                 effectiveDay in
                 let savedCard = taskStore.applyOccurrenceEdit(
-                    cardID: card.id, text: text, tag: tag,
+                    cardID: card.id, text: text,
+                    tags: registerEditedTaskTags(
+                        tags, keeping: card.effective.tags),
                     hasStartTime: hasStartTime, hour: hour, minute: minute,
                     estimateMinutes: estimateMinutes,
                     deadlineKind: deadlineKind,
@@ -9066,11 +9082,6 @@ struct ContentView: View {
                     autoExpire: autoExpire, memo: memo,
                     shortcutName: shortcutName,
                     effectiveDay: effectiveDay)
-                // The editor only offers existing task tags,
-                // タグなし, or this occurrence's own (possibly
-                // deleted) tag, so saving must never register
-                // or revive a tag, nor turn a normal tag into
-                // a task tag.
                 refreshNotifications()
                 return savedCard
             }, onResetOverrides: { card in
@@ -9198,9 +9209,11 @@ struct ContentView: View {
             TaskDefinitionEditView(
                 definition: nil,
                 taskTags: taskCategories,
-                initialTag: selectedTaskTag,
                 templates: taskStore.templates,
                 onUpsertTemplate: { template in
+                    var template = template
+                    template.tags = registerEditedTaskTags(
+                        template.tags)
                     taskStore.upsertTemplate(template)
                 },
                 onDeleteTemplate: { templateID in
@@ -9225,7 +9238,6 @@ struct ContentView: View {
             TaskDefinitionEditView(
                 definition: definition,
                 taskTags: taskCategories,
-                initialTag: definition.tag,
                 onSave: { updated in
                     saveTaskDefinition(updated)
                 },
@@ -9305,6 +9317,8 @@ struct ContentView: View {
             TaskDefinitionListView(
                 kind: .future,
                 futureCards: taskStore.futureOccurrenceCards(),
+                skippedTodayCards: taskStore
+                    .skippedTodayOneOffCards(),
                 taskTags: taskCategories,
                 subtitle: { _ in "" },
                 onSaveDefinition: { saveTaskDefinition($0) },
@@ -9322,6 +9336,9 @@ struct ContentView: View {
                 },
                 onDeleteOccurrence: { card in
                     deleteTaskOccurrenceWithUndo(card)
+                },
+                onUndoSkip: { card in
+                    undoableTaskReopen(card)
                 },
                 previewEntries: futureRepeatPreviewEnabled
                     ? taskStore.futureRepeatPreview(
@@ -9780,9 +9797,11 @@ struct ContentView: View {
     /// Every tag's count in one pass over the sites and
     /// the already-generated task cards. The counts are
     /// the same as the old per-tag `tagCount`: すべて is
-    /// only what すべて actually shows, なし is untagged
-    /// sites only, and a real tag counts its sites plus
-    /// its task cards. Search text never affects them.
+    /// only what すべて actually shows (counted once
+    /// per entry), なし is untagged sites and tasks,
+    /// and a real tag counts its sites plus its task
+    /// cards, once per tag carried. Search text never
+    /// affects them.
     private func makeTagCounts(
         allCards: [TaskCardData]
     ) -> [String: Int] {
@@ -9802,11 +9821,16 @@ struct ContentView: View {
             }
         }
         for card in allCards {
-            let tag = card.effective.tag
-            if store.isShownInAll(tags: [tag]) {
+            let tags = card.effective.tags
+            if store.isShownInAll(tags: tags) {
                 counts["すべて", default: 0] += 1
             }
-            counts[tag, default: 0] += 1
+            if tags.isEmpty {
+                counts["なし", default: 0] += 1
+            }
+            for tag in tags {
+                counts[tag, default: 0] += 1
+            }
         }
         return counts
     }
@@ -9922,7 +9946,7 @@ struct ContentView: View {
         }
         let taskPool = (todayOnly ? badgeTargetTaskCards
             : taskStore.visibleCards()).filter {
-                store.isShownInAll(tags: [$0.effective.tag])
+                store.isShownInAll(tags: $0.effective.tags)
             }
         let entries = WatchEntryBuilder.entries(
             sitePool: sitePool,
@@ -10135,8 +10159,8 @@ struct ContentView: View {
                     entries.append(PhoneWidgetEntry(
                         id: "task-\(card.id.uuidString)", kind: "task",
                         title: card.effective.text, memo: card.effective.memo,
-                        tags: [card.effective.tag], isOptional: false,
-                        isTodayTarget: badgeTags.includes(tag: card.effective.tag),
+                        tags: card.effective.tags, isOptional: false,
+                        isTodayTarget: badgeTags.includes(tags: card.effective.tags),
                         isOptionalTodayScope: false, sortIndex: entries.count,
                         startedAt: card.occurrence.startedAt,
                         estimateMinutes: card.effective.estimateMinutes,
@@ -10158,8 +10182,8 @@ struct ContentView: View {
                     entries.append(PhoneWidgetEntry(
                         id: "task-\(card.id.uuidString)", kind: "task",
                         title: card.effective.text, memo: card.effective.memo,
-                        tags: [card.effective.tag], isOptional: false,
-                        isTodayTarget: badgeTags.includes(tag: card.effective.tag),
+                        tags: card.effective.tags, isOptional: false,
+                        isTodayTarget: badgeTags.includes(tags: card.effective.tags),
                         isOptionalTodayScope: false, sortIndex: entries.count,
                         startedAt: card.occurrence.startedAt,
                         estimateMinutes: card.effective.estimateMinutes,
@@ -10184,8 +10208,8 @@ struct ContentView: View {
                     entries.append(PhoneWidgetEntry(
                         id: "task-\(occurrence.id.uuidString)", kind: "task",
                         title: effective.text, memo: effective.memo,
-                        tags: [effective.tag], isOptional: false,
-                        isTodayTarget: badgeTags.includes(tag: effective.tag),
+                        tags: effective.tags, isOptional: false,
+                        isTodayTarget: badgeTags.includes(tags: effective.tags),
                         isOptionalTodayScope: false, sortIndex: entries.count,
                         startedAt: occurrence.startedAt,
                         estimateMinutes: effective.estimateMinutes,
@@ -10223,8 +10247,8 @@ struct ContentView: View {
                         entries.append(PhoneWidgetEntry(
                             id: "task-\(existing.id.uuidString)", kind: "task",
                             title: effective.text, memo: effective.memo,
-                            tags: [effective.tag], isOptional: false,
-                            isTodayTarget: badgeTags.includes(tag: effective.tag),
+                            tags: effective.tags, isOptional: false,
+                            isTodayTarget: badgeTags.includes(tags: effective.tags),
                             isOptionalTodayScope: false, sortIndex: entries.count,
                             startedAt: existing.startedAt,
                             estimateMinutes: effective.estimateMinutes,
@@ -10243,8 +10267,8 @@ struct ContentView: View {
                             id: "task-future-\(definition.id.uuidString)-\(Int(logicalDay.timeIntervalSince1970))",
                             kind: "task",
                             title: definition.text, memo: definition.memo,
-                            tags: [definition.tag], isOptional: false,
-                            isTodayTarget: badgeTags.includes(tag: definition.tag),
+                            tags: definition.tags, isOptional: false,
+                            isTodayTarget: badgeTags.includes(tags: definition.tags),
                             isOptionalTodayScope: false, sortIndex: entries.count,
                             estimateMinutes: definition.estimateMinutes,
                             startTimeText: definition.hasStartTimeValue ? definition.timeText : nil))
@@ -10570,7 +10594,7 @@ struct ContentView: View {
                         day: day, definition: definition,
                         boundary: boundary)
                     else { return false }
-                    return scope.includes(tag: effective.tag)
+                    return scope.includes(tags: effective.tags)
                 }
                 func siteFinished(_ item: LinkItem) -> Bool {
                     [item.doneAt, item.skippedAt]
@@ -10905,6 +10929,7 @@ struct ContentView: View {
     }
 
     private func processDeferredAfterUnlock() {
+        let destinationTaken = startupDestinationTaken
         cleanDeliveredIndividualNotifications()
         processSavedPagePendingOnConnectivity()
         checkAppGroupAtLaunch()
@@ -10927,9 +10952,80 @@ struct ContentView: View {
         }
         // The startup judgement ran under the
         // lock and its pending entrances waited
-        // until here; whether the site it opened
-        // is still open is recorded the same way
-        // as the unlocked launch.
+        // until here; the held last site opens
+        // now, after them, the same way as the
+        // unlocked launch, and never before the
+        // lock is released. On a later unlock
+        // nothing is held and nothing is
+        // recorded again.
+        finishStartupEntrance(
+            destinationTaken: destinationTaken)
+    }
+
+    /// Whether a destination other than the held
+    /// last site is already chosen for this
+    /// launch: a pending entrance waiting in the
+    /// defaults (a notification tap, a shortcut
+    /// action, a held link), or a screen already
+    /// showing. Read before the pending entrances
+    /// run, because several of them land on the
+    /// list itself, which afterwards looks the
+    /// same as nothing having been chosen. Watch
+    /// and widget actions and the share inbox
+    /// choose no screen, so they do not take the
+    /// destination, as before.
+    private var startupDestinationTaken: Bool {
+        let defaults = UserDefaults.standard
+        let pendingKeys = [
+            "pocketLink.pendingIntentAction",
+            "pocketLink.pendingOpenLinkID",
+            "pocketLink.pendingOpenList",
+            "pocketLink.pendingRemainingTag",
+            "pocketLink.pendingOpenPomodoro",
+            "pocketLink.pendingOpenSettings"
+        ]
+        if pendingKeys.contains(where: {
+            defaults.object(forKey: $0) != nil
+        }) {
+            return true
+        }
+        return pendingLockedURL != nil
+            || browsingItem != nil
+            || showingSettings || showingPomodoro
+            || showingAdd || showingAddTask
+            || pendingTaskConfirmation != nil
+            || sequenceTaskCard != nil
+    }
+
+    /// The end of the startup entrance, once per
+    /// launch: the held last site opens through
+    /// the ordinary open (the display-entrance
+    /// update check included), unless a chosen
+    /// destination took its place, and the other
+    /// half of the startup judgement line is
+    /// recorded. Opening at startup alone does
+    /// not move the site's last-opened date, so
+    /// it does not count as opened today.
+    private func finishStartupEntrance(
+        destinationTaken: Bool
+    ) {
+        guard didRestoreStartup,
+              !didFinishStartupEntrance
+        else { return }
+        didFinishStartupEntrance = true
+        if let item = pendingStartupItem {
+            pendingStartupItem = nil
+            if !destinationTaken,
+               browsingItem == nil,
+               !showingSettings, !showingPomodoro,
+               !showingAdd, !showingAddTask,
+               pendingTaskConfirmation == nil,
+               sequenceTaskCard == nil,
+               let current = store.items.first(
+                   where: { $0.id == item.id }) {
+                open(current, markOpened: false)
+            }
+        }
         if startupModeRaw == "last" {
             PageDiagnostic.record(
                 "起動時判定 入口処理後"
@@ -11117,7 +11213,7 @@ struct ContentView: View {
                         : targetItems.filter { $0.tagNames.contains(tag) }
                     let cards = tag == "すべて"
                         ? targetCards
-                        : targetCards.filter { $0.effective.tag == tag }
+                        : targetCards.filter { $0.effective.tags.contains(tag) }
                     let tagAllDone = tag == "すべて"
                         ? allTargetsDone
                         : (!items.isEmpty || !cards.isEmpty)
@@ -11569,10 +11665,6 @@ struct ContentView: View {
         store.categories.filter { taskStore.isTaskTag($0) }
     }
 
-    private var selectedTaskTag: String? {
-        selectedTags.first { taskStore.isTaskTag($0) }
-    }
-
     /// Generates occurrences (expiring overdue auto-expire tasks
     /// first); a started task that expired stops the Pomodoro
     /// timer, and Live Activities reconcile via refreshNotifications.
@@ -11653,44 +11745,72 @@ struct ContentView: View {
         if let old = taskStore.definitions.first(where: {
             $0.id == definition.id
         }), old.repeatKind != .once || definition.repeatKind != .once,
-           old.tag != definition.tag.trimmingCharacters(
-               in: .whitespacesAndNewlines) {
-            pendingRepeatTagOld = old.tag
+           !TaskTags.sameCombination(
+               old.tags, definition.tags) {
+            pendingRepeatTagOld = old.tags
             pendingRepeatTagSave = definition
             pendingRepeatTagSaveCompletion = completion
             return
         }
         let saved = performSaveTaskDefinition(
-            definition, rewritePast: false, oldTag: nil)
+            definition, rewritePast: false, oldTags: nil)
         completion?(saved)
+    }
+
+    /// The one registration judgement for tags chosen in
+    /// an editor (definition, template, this occurrence
+    /// only, manual creation): a brand-new name becomes a
+    /// task tag; a name already carried by the edited
+    /// entry but no longer in the tag list (a deleted
+    /// tag) stays as it is without being revived; a name
+    /// that exists as a normal tag is never silently
+    /// turned into a task tag — only that tag comes off,
+    /// the rest stay, and the user is told. The result
+    /// follows tag-list order.
+    private func registerEditedTaskTags(
+        _ tags: [String], keeping existing: [String] = []
+    ) -> [String] {
+        var kept: [String] = []
+        var dropped: [String] = []
+        for tag in TaskTags.normalized(tags) {
+            if existing.contains(tag),
+               !store.categories.contains(tag) {
+                kept.append(tag)
+            } else if store.categories.contains(tag),
+                      !taskStore.isTaskTag(tag) {
+                dropped.append(tag)
+            } else {
+                store.addCategory(tag)
+                taskStore.setKind(.task, for: tag)
+                kept.append(tag)
+            }
+        }
+        if !dropped.isEmpty {
+            let names = dropped.map { "「\($0)」" }
+                .joined(separator: "、")
+            message = kept.isEmpty
+                ? "\(names)は通常タグのため、タスクタグにはできませんでした。タグなしで保存しました。"
+                : "\(names)は通常タグのため付けられませんでした。他のタグはそのまま保存しました。"
+        }
+        return TaskTags.ordered(kept, by: store.categories)
     }
 
     @discardableResult
     private func performSaveTaskDefinition(
         _ definition: TaskDefinition,
-        rewritePast: Bool, oldTag: String?
+        rewritePast: Bool, oldTags: [String]?
     ) -> TaskDefinition {
-        // A tag that already exists as a normal tag is never
-        // silently turned into a task tag here; the editor
-        // only offers task tags or a brand-new name, and a
-        // brand-new name colliding with a normal tag keeps
-        // the task tagless rather than converting it.
         var definition = definition
-        let tag = definition.tag.trimmingCharacters(
-            in: .whitespacesAndNewlines)
-        if !tag.isEmpty, store.categories.contains(tag),
-           !taskStore.isTaskTag(tag) {
-            definition.tag = ""
-            message = "「\(tag)」は通常タグのため、タスクタグにはできませんでした。タグなしで保存しました。"
-        } else if !tag.isEmpty {
-            store.addCategory(tag)
-            taskStore.setKind(.task, for: tag)
-        }
+        let existing = taskStore.definitions.first {
+            $0.id == definition.id
+        }?.tags ?? []
+        definition.tags = registerEditedTaskTags(
+            definition.tags, keeping: existing)
         taskStore.upsertDefinition(definition)
-        if rewritePast, let oldTag {
-            taskStore.rewriteFinishedTag(
+        if rewritePast, let oldTags {
+            taskStore.rewriteFinishedTags(
                 definitionID: definition.id,
-                from: oldTag, to: definition.tag)
+                from: oldTags, to: definition.tags)
         }
         updateBadge()
         saveTodayRecord()
@@ -11707,15 +11827,13 @@ struct ContentView: View {
         definition: TaskDefinition,
         values: TaskOccurrenceEditValues
     ) -> String {
+        var values = values
+        let priorMessage = message
+        values.tags = registerEditedTaskTags(values.tags)
+        let tagNotice = message != priorMessage ? message : nil
         guard let created = taskStore.createManualOccurrence(
             definitionID: definition.id, values: values) else {
             return "「\(values.text)」を作れませんでした。"
-        }
-        let trimmedTag = values.tag.trimmingCharacters(
-            in: .whitespacesAndNewlines)
-        if !trimmedTag.isEmpty, !store.categories.contains(trimmedTag) {
-            store.addCategory(trimmedTag)
-            taskStore.setKind(.task, for: trimmedTag)
         }
         updateBadge()
         refreshNotifications(requestPermission: true)
@@ -11723,7 +11841,10 @@ struct ContentView: View {
         let destination = created.effective.hasScheduledDate
             && created.occurrence.effectiveDay > logicalToday
             ? "未来のタスク一覧" : "通常の一覧"
-        return "「\(created.effective.text)」を\(destination)に作りました。"
+        let createdMessage =
+            "「\(created.effective.text)」を\(destination)に作りました。"
+        return tagNotice.map { "\($0)\(createdMessage)" }
+            ?? createdMessage
     }
 
     private func openPendingRemainingListIfNeeded() {
@@ -11983,8 +12104,7 @@ struct ContentView: View {
         else { return }
         var resultParts: [String] = []
         if !items.isEmpty {
-            for tag in Set(items.map(\.tag))
-            where !tag.isEmpty {
+            for tag in Set(items.flatMap(\.tags)) {
                 store.addCategory(tag)
                 taskStore.setKind(.task, for: tag)
             }
@@ -12572,21 +12692,24 @@ struct ContentView: View {
         return kinds
     }
 
-    /// Keeps 休みの日's own calendar destination and event
-    /// title in step with the older single-destination
-    /// settings, which the behaviour restore and the
-    /// settings reset still write. Without this the style
-    /// and the legacy fallback would disagree.
-    private func syncRestDayStyleWithLegacyHolidaySettings() {
+    /// Writes 休みの日's calendar destination and event
+    /// title onto the style itself, the only place they
+    /// are kept. Used by the settings reset and by a
+    /// restore, which read the title and destination
+    /// name from the file (the identifier never travels,
+    /// so the destination is the one chosen on the
+    /// restore screen, or none).
+    private func setRestDayStyleCalendar(
+        destinationID: String, destinationName: String,
+        eventTitle: String
+    ) {
         var styles = DayStyleStore.loadAll()
         guard let index = styles.firstIndex(
             where: { $0.id == "rest" }) else { return }
-        styles[index].calendarDestinationID =
-            HolidayCalendarSettings.destinationID
+        styles[index].calendarDestinationID = destinationID
         styles[index].calendarDestinationName =
-            HolidayCalendarSettings.destinationName
-        styles[index].eventTitle =
-            HolidayCalendarSettings.eventTitle
+            destinationName
+        styles[index].eventTitle = eventTitle
         DayStyleStore.saveAll(styles)
     }
 
@@ -12607,7 +12730,15 @@ struct ContentView: View {
             onNotificationStartChange: {
                 refreshNotifications()
             },
-            todayTargetKinds: todayTargetDayKinds)
+            todayTargetKinds: todayTargetDayKinds,
+            notificationTargetCounts: { styleID in
+                notificationStore
+                    .enabledTargetCounts(styleID: styleID)
+            },
+            onDeleteStyle: { styleID in
+                notificationStore
+                    .disableTargeting(styleID: styleID)
+            })
         .preferredColorScheme(appearanceColorScheme)
     }
 
@@ -12804,23 +12935,55 @@ struct ContentView: View {
     private func tagEditSheetView(_ category: String) -> some View {
         let isPseudo = category == "すべて" || category == "なし"
         let selection = badgeSelection(for: category)
-        // User-added 過ごし方 join the choices by name.
-        // 通常の日 / 休みの日 keep their own choices above
-        // (通常の日 / 休みの日), so they are not listed twice.
-        let customDayStyles =
-            DayStyleStore.activeAddedStyles()
-        // A selection naming a style that is no longer an
-        // active custom style (deleted, or 通常の日 /
-        // 休みの日 from a backup) stays visible as the
-        // current choice instead of showing blank.
-        let currentDayStyle = selection.kind == .dayStyle
-            ? selection.styleID.flatMap {
+        // Every active 過ごし方 joins the choices by name
+        // in the same named-style form, 通常の日 and
+        // 休みの日 included. The row order is the one the
+        // dedicated 通常の日 / 休みの日 choices had, with
+        // added styles after すべてと連動, as before.
+        let activeDayStyles = DayStyleStore.activeStyles()
+        var daySelectionOptions:
+            [(value: String, label: String)] = [
+                (value: "kind:\(DaySelectionKind.daily.rawValue)",
+                 label: DaySelectionKind.daily.label)
+            ]
+        for style in activeDayStyles.prefix(2) {
+            daySelectionOptions.append(
+                (value: "style:\(style.id)",
+                 label: style.name))
+        }
+        for kind in [DaySelectionKind.weekdays, .weekends,
+                     .weekly] {
+            daySelectionOptions.append(
+                (value: "kind:\(kind.rawValue)",
+                 label: kind.label))
+        }
+        if category != "すべて" {
+            daySelectionOptions.append(
+                (value: "kind:\(DaySelectionKind.linkedToAll.rawValue)",
+                 label: DaySelectionKind.linkedToAll.label))
+        }
+        for style in activeDayStyles.dropFirst(2) {
+            daySelectionOptions.append(
+                (value: "style:\(style.id)",
+                 label: style.name))
+        }
+        // A selection naming a style that is no longer
+        // active (deleted, or unknown) stays visible as
+        // the current choice instead of showing blank,
+        // and saving without touching it keeps it.
+        if selection.kind == .dayStyle,
+           !activeDayStyles.contains(
+               where: { $0.id == selection.styleID }) {
+            let currentStyle = selection.styleID.flatMap {
                 DayStyleStore.style(id: $0)
-            } : nil
-        let showsCurrentDayStyle = currentDayStyle.map {
-            style in
-            !customDayStyles.contains { $0.id == style.id }
-        } ?? false
+            }
+            daySelectionOptions.append((
+                value: "style:\(selection.styleID ?? "")",
+                label: currentStyle.map {
+                    $0.isDeleted
+                        ? "\($0.name)（削除済み）" : $0.name
+                } ?? "過ごし方"))
+        }
         NavigationStack {
             Form {
                 if !isPseudo {
@@ -12860,12 +13023,25 @@ struct ContentView: View {
                                 let hasCards = store.items.contains {
                                     $0.tagNames.contains(category)
                                 } || taskStore.definitions.contains {
-                                    $0.tag == category
+                                    $0.tags.contains(category)
                                 }
                                 if hasCards {
                                     pendingTagKindChange = category
                                 } else {
+                                    // Convert the umbrella
+                                    // choice before the kind
+                                    // changes, then take this
+                                    // tag off it alone if it
+                                    // stops being a task tag.
+                                    weatherTasks
+                                        .convertLegacyTaskTagIfNeeded(
+                                            taskTagsInOrder:
+                                                taskCategories)
                                     taskStore.setKind(newKind, for: category)
+                                    if newKind == .normal {
+                                        weatherTasks
+                                            .removeTaskTag(category)
+                                    }
                                     stripTaskTagsFromSites()
                                     refreshNotifications()
                                 }
@@ -12952,24 +13128,10 @@ struct ContentView: View {
                                     tag: category, kind: kind)
                             }
                         })) {
-                        ForEach(DaySelectionKind.allCases.filter {
-                            $0 != .dayStyle
-                                && (category != "すべて"
-                                    || $0 != .linkedToAll)
-                        }) { kind in
-                            Text(kind.label)
-                                .tag("kind:\(kind.rawValue)")
-                        }
-                        ForEach(customDayStyles) { style in
-                            Text(style.name)
-                                .tag("style:\(style.id)")
-                        }
-                        if showsCurrentDayStyle,
-                           let currentDayStyle {
-                            Text(currentDayStyle.isDeleted
-                                ? "\(currentDayStyle.name)（削除済み）"
-                                : currentDayStyle.name)
-                                .tag("style:\(currentDayStyle.id)")
+                        ForEach(daySelectionOptions,
+                                id: \.value) { option in
+                            Text(option.label)
+                                .tag(option.value)
                         }
                     }
                     .tint(.primary)
@@ -13025,9 +13187,17 @@ struct ContentView: View {
                 }
                 Button("変更する") {
                     if let category = pendingTagKindChange {
+                        weatherTasks
+                            .convertLegacyTaskTagIfNeeded(
+                                taskTagsInOrder: taskCategories)
+                        let becomesNormal =
+                            taskStore.isTaskTag(category)
                         taskStore.setKind(
-                            taskStore.isTaskTag(category) ? .normal : .task,
+                            becomesNormal ? .normal : .task,
                             for: category)
+                        if becomesNormal {
+                            weatherTasks.removeTaskTag(category)
+                        }
                         stripTaskTagsFromSites()
                         refreshNotifications()
                     }
@@ -13039,7 +13209,7 @@ struct ContentView: View {
                         $0.tagNames.contains(category)
                     }.count
                     let taskCount = taskStore.definitions.filter {
-                        $0.tag == category
+                        $0.tags.contains(category)
                     }.count
                     Text(taskStore.isTaskTag(category)
                          ? "「\(category)」を通常タグにします。登録済みのサイト\(siteCount)件とタスク\(taskCount)件は消えず、そのまま残ります。これから追加するカードの種類が変わります。"
@@ -13121,10 +13291,16 @@ struct ContentView: View {
                             includeFinished: includeFinished)
         // Deleted definitions follow the rename like active
         // ones; frozen versions keep the old name snapshot.
-        if taskStore.deletedDefinitions.contains(where: { $0.tag == old }) {
+        if taskStore.deletedDefinitions.contains(where: {
+            $0.tags.contains(old)
+        }) {
             for index in taskStore.deletedDefinitions.indices
-            where taskStore.deletedDefinitions[index].tag == old {
-                taskStore.deletedDefinitions[index].tag = new
+            where taskStore.deletedDefinitions[index]
+                .tags.contains(old) {
+                taskStore.deletedDefinitions[index].tags =
+                    TaskTags.replacing(
+                        old, with: new,
+                        in: taskStore.deletedDefinitions[index].tags)
             }
             taskStore.restoreSnapshot(
                 tagKinds: taskStore.tagKinds,
@@ -13135,6 +13311,9 @@ struct ContentView: View {
                 templates: taskStore.templates)
         }
         renameTagDisplayOrder(old, to: new)
+        weatherTasks.convertLegacyTaskTagIfNeeded(
+            taskTagsInOrder: taskCategories)
+        weatherTasks.renameTaskTag(old, to: new)
         if selectedTags.contains(old) {
             selectedTags.remove(old)
             selectedTags.insert(new)
@@ -13158,11 +13337,14 @@ struct ContentView: View {
     /// tag row stays in the database as deleted (past tasks
     /// keep it); only the site links come off.
     private func deleteTag(_ category: String) {
+        weatherTasks.convertLegacyTaskTagIfNeeded(
+            taskTagsInOrder: taskCategories)
+        weatherTasks.removeTaskTag(category)
         store.deleteCategory(category)
         // Tag-specific notification rules go with the tag;
         // tasks, past occurrences, repeats and templates
-        // stay. Templates keep existing, tagless, with no
-        // trace of the deleted name.
+        // stay. Only this tag comes off a template and
+        // the umbrella selection; their other tags stay.
         notificationStore.deleteTag(category)
         taskStore.clearTemplateTag(category)
         selectedTags.remove(category)
@@ -13387,6 +13569,8 @@ struct ContentView: View {
             backgroundDiagnosticEnabled: $backgroundDiagnosticEnabled,
             backgroundDiagnosticIncludeInBackup:
                 $backgroundDiagnosticIncludeInBackup,
+            pageDataBreakdownDiagnosticEnabled:
+                $pageDataBreakdownDiagnosticEnabled,
             onClearDiagnostics: {
                 PageDiagnostic.clear()
                 PomodoroDiagnostic.clear()
@@ -14441,8 +14625,8 @@ struct ContentView: View {
             .buttonStyle(.plain)
             .accessibilityLabel("並び替え")
             Menu {
-                Button { showingAdd = true } label: { Label("サイトを追加", systemImage: "link") }
                 Button { showingAddTask = true } label: { Label("タスクを追加", systemImage: "checklist") }
+                Button { showingAdd = true } label: { Label("サイトを追加", systemImage: "link") }
                 Button {
                     pastedLinkText = ""
                     pastedLinkMessage = nil
@@ -15945,7 +16129,7 @@ struct ContentView: View {
 
     private func repeatingTaskSubtitle(_ definition: TaskDefinition) -> String {
         var parts = [definition.summaryText]
-        if !definition.tag.isEmpty { parts.append("#\(definition.tag)") }
+        parts += definition.tags.map { "#\($0)" }
         return parts.joined(separator: "・")
     }
 
@@ -16572,19 +16756,16 @@ struct ContentView: View {
         dayPeriods = []
         DayPeriodStore.save(dayPeriods)
         // 休みの日のカレンダー登録 returns to the initial
-        // title and no destination. Events already in the
-        // calendar are left as they are.
-        AppSettings.set(
-            .string(AppSettings.resetString(
-                .holidayCalendarEventTitle)),
-            for: .holidayCalendarEventTitle)
-        HolidayCalendarSettings.clearDestination()
-        // The 過ごし方 themselves (names, colours, marks, and
-        // a user-added style's calendar destination and
-        // event title) are not deleted by the reset; only
-        // 休みの日's destination and title return to their
-        // initial values with the legacy settings above.
-        syncRestDayStyleWithLegacyHolidaySettings()
+        // title and no destination, on the style itself.
+        // Events already in the calendar are left as they
+        // are. The 過ごし方 themselves (names, colours,
+        // marks, and a user-added style's calendar
+        // destination and event title) are not deleted by
+        // the reset.
+        setRestDayStyleCalendar(
+            destinationID: "", destinationName: "",
+            eventTitle: HolidayCalendarSettings
+                .restDefaultEventTitle)
         // 過ごし方ごとの通知開始時刻 returns to 「いつも通り」
         // for every kind.
         DayKindNotificationStartStore.reset()
@@ -18325,9 +18506,11 @@ struct ContentView: View {
             (settings.tasks?.tagKinds ?? [:])
                 .filter { $0.value == .task }.keys)
         backupTaskTags.formUnion(
-            (settings.tasks?.definitions ?? []).map(\.tag))
+            (settings.tasks?.definitions ?? [])
+                .flatMap(\.tags))
         backupTaskTags.formUnion(
-            (settings.tasks?.templates ?? []).map(\.tag))
+            (settings.tasks?.templates ?? [])
+                .flatMap(\.tags))
         backupTaskTags.formUnion(
             (settings.deletedTags ?? [])
                 .filter { $0.kind == .task }.map(\.name))
@@ -18380,20 +18563,20 @@ struct ContentView: View {
             .intersection(Set(store.categories))
         guard !names.isEmpty else { return }
         let logicalToday = DayBoundary.current.logicalDate(for: Date())
-        let frozenTagByVersion = Dictionary(
+        let frozenTagsByVersion = Dictionary(
             uniqueKeysWithValues:
                 (tasks.definitionArchive?.versions ?? [])
-                    .map { ($0.id, $0.tagName) })
+                    .map { ($0.id, $0.tagNames) })
         tasks.definitions = tasks.definitions.map {
             var definition = $0
-            if names.contains(definition.tag) {
-                definition.tag = ""
-            }
+            definition.tags = TaskTags.removing(
+                names, from: definition.tags)
             return definition
         }
         tasks.templates = tasks.templates?.map {
             var template = $0
-            if names.contains(template.tag) { template.tag = "" }
+            template.tags = TaskTags.removing(
+                names, from: template.tags)
             return template
         }
         tasks.occurrences = tasks.occurrences.map {
@@ -18401,14 +18584,20 @@ struct ContentView: View {
             guard occurrence.status == .pending,
                   occurrence.effectiveDay >= logicalToday
             else { return occurrence }
-            if let override = occurrence.overrideTag,
-               names.contains(override) {
-                occurrence.overrideTag = ""
-            } else if occurrence.overrideTag == nil,
-                      let versionID = occurrence.frozenVersionID,
-                      let frozenTag = frozenTagByVersion[versionID],
-                      names.contains(frozenTag) {
-                occurrence.overrideTag = ""
+            // Only the deleted names come off the
+            // combination this occurrence would show;
+            // its other tags stay.
+            let shownTags = occurrence.overrideTags
+                ?? occurrence.frozenVersionID.flatMap {
+                    frozenTagsByVersion[$0]
+                }
+                ?? tasks.definitions.first {
+                    $0.id == occurrence.definitionID
+                }?.tags
+                ?? []
+            if shownTags.contains(where: names.contains) {
+                occurrence.overrideTags = TaskTags.removing(
+                    names, from: shownTags)
             }
             return occurrence
         }
@@ -18525,6 +18714,17 @@ struct ContentView: View {
             renameKeys(settings.badgeWeekdaysByTag)
         settings.badgeDaySelectionsByTag =
             renameKeys(settings.badgeDaySelectionsByTag)
+        if var weather = settings.behavior?.weather {
+            if let tags = weather.taskTags {
+                weather.taskTags = TaskTags.replacing(
+                    old, with: new, in: tags)
+                weather.taskTag = weather.taskTags?.first
+            } else if weather.taskTag == old {
+                weather.taskTag = new.isEmpty ? nil : new
+                weather.taskTags = new.isEmpty ? [] : [new]
+            }
+            settings.behavior?.weather = weather
+        }
         if settings.initialCategory == old {
             settings.initialCategory = new.isEmpty ? "すべて" : new
         }
@@ -18556,36 +18756,48 @@ struct ContentView: View {
         }
         if isTask, var tasks = settings.tasks {
             tasks.tagKinds = renameKeys(tasks.tagKinds) ?? [:]
+            // Only that one tag in each combination is
+            // renamed (or removed, when the new name is
+            // empty); the rest stay, without duplicates.
             tasks.definitions = tasks.definitions.map {
                 var definition = $0
-                definition.tag = renamed(definition.tag)
+                definition.tags = TaskTags.replacing(
+                    old, with: new, in: definition.tags)
                 return definition
             }
             tasks.occurrences = tasks.occurrences.map {
                 var occurrence = $0
-                if occurrence.overrideTag == old {
-                    occurrence.overrideTag =
-                        new.isEmpty ? "" : new
+                if let override = occurrence.overrideTags,
+                   override.contains(old) {
+                    occurrence.overrideTags =
+                        TaskTags.replacing(
+                            old, with: new, in: override)
                 }
                 return occurrence
             }
             tasks.templates = tasks.templates?.map {
                 var template = $0
-                template.tag = renamed(template.tag)
+                template.tags = TaskTags.replacing(
+                    old, with: new, in: template.tags)
                 return template
             }
             if var archive = tasks.definitionArchive {
                 archive.deletedDefinitions =
                     archive.deletedDefinitions.map {
                         var definition = $0
-                        definition.tag = renamed(definition.tag)
+                        definition.tags = TaskTags.replacing(
+                            old, with: new,
+                            in: definition.tags)
                         return definition
                     }
                 archive.versions = archive.versions.map {
                     var version = $0
-                    version.tagName = renamed(version.tagName)
-                    version.definition.tag =
-                        renamed(version.definition.tag)
+                    version.tagNames = TaskTags.replacing(
+                        old, with: new, in: version.tagNames)
+                    version.definition.tags =
+                        TaskTags.replacing(
+                            old, with: new,
+                            in: version.definition.tags)
                     return version
                 }
                 tasks.definitionArchive = archive
@@ -19010,15 +19222,20 @@ struct ContentView: View {
                                 // applied, so 休みの日 keeps
                                 // this device's destination and
                                 // title instead of the file's.
+                                let currentRest =
+                                    DayStyleStore.style(
+                                        id: "rest")
                                 style.calendarDestinationID =
-                                    HolidayCalendarSettings
-                                        .destinationID
+                                    currentRest?
+                                        .calendarDestinationID
+                                        ?? ""
                                 style.calendarDestinationName =
-                                    HolidayCalendarSettings
-                                        .destinationName
+                                    currentRest?
+                                        .calendarDestinationName
+                                        ?? ""
                                 style.eventTitle =
-                                    HolidayCalendarSettings
-                                        .eventTitle
+                                    currentRest?.eventTitle
+                                    ?? ""
                             }
                             return style
                         },
@@ -19219,14 +19436,16 @@ struct ContentView: View {
                 .filter { !deletedTagNames.contains($0) }
                 .forEach { store.addCategory($0) }
             tasks.definitions
-                .filter { !deletedTagNames.contains($0.tag) }
-                .forEach { store.addCategory($0.tag) }
+                .flatMap(\.tags)
+                .filter { !deletedTagNames.contains($0) }
+                .forEach { store.addCategory($0) }
             taskStore.importBackup(
                 tasks, archive: tasks.definitionArchive,
                 replace: options.tasks == .replace)
             tasks.definitions
-                .filter { !deletedTagNames.contains($0.tag) }
-                .forEach { store.addCategory($0.tag) }
+                .flatMap(\.tags)
+                .filter { !deletedTagNames.contains($0) }
+                .forEach { store.addCategory($0) }
         }
 
         // Notifications: remaining rules, reminders and
@@ -19584,23 +19803,25 @@ struct ContentView: View {
                     behavior.weather?.enabled == true
                 healthSteps.importState(behavior.health)
                 weatherTasks.importState(behavior.weather)
+                weatherTasks.pruneTaskTags(
+                    keeping: taskCategories)
                 // Missing in an older backup means initial values.
                 TimeoutSettingsStore.save(behavior.timeouts ?? TimeoutSettings())
-                AppSettings.set(
-                    .string(HolidayCalendarSettings.normalizedTitle(
-                        behavior.holidayCalendarEventTitle ?? "")),
-                    for: .holidayCalendarEventTitle)
-                // The backup carries only the calendar name:
-                // the destination is whatever was chosen on
-                // the restore screen, or unselected.
-                if let calendarID = options.holidayCalendarID,
-                   let calendarName = options.holidayCalendarName {
-                    HolidayCalendarSettings.setDestination(
-                        id: calendarID, name: calendarName)
-                } else {
-                    HolidayCalendarSettings.clearDestination()
-                }
-                syncRestDayStyleWithLegacyHolidaySettings()
+                // 休みの日's title comes from the file and
+                // its destination from the restore screen
+                // (the backup carries only the calendar
+                // name), both written onto the style
+                // itself.
+                setRestDayStyleCalendar(
+                    destinationID:
+                        options.holidayCalendarID ?? "",
+                    destinationName:
+                        options.holidayCalendarName ?? "",
+                    eventTitle: HolidayCalendarSettings
+                        .normalizedTitle(
+                            behavior
+                                .holidayCalendarEventTitle
+                                ?? ""))
                 // Missing in an older backup means every
                 // 過ごし方 is 「いつも通り」; a written value
                 // is restored as written.
@@ -19638,12 +19859,10 @@ struct ContentView: View {
                 healthSteps.importState(nil)
                 weatherTasks.importState(nil)
                 TimeoutSettingsStore.reset()
-                AppSettings.set(
-                    .string(AppSettings.resetString(
-                        .holidayCalendarEventTitle)),
-                    for: .holidayCalendarEventTitle)
-                HolidayCalendarSettings.clearDestination()
-                syncRestDayStyleWithLegacyHolidaySettings()
+                setRestDayStyleCalendar(
+                    destinationID: "", destinationName: "",
+                    eventTitle: HolidayCalendarSettings
+                        .restDefaultEventTitle)
                 DayKindNotificationStartStore.reset()
             }
             if initialCategory != "すべて", initialCategory != "なし",
@@ -20952,10 +21171,12 @@ struct ContentView: View {
                 ? [2, 3, 4, 5, 6] : Array(covered).sorted()
         }
         selection.kind = kind
+        selection.normalizeUnifiedDayStyle()
         setBadgeSelection(tag: tag, selection: selection)
     }
 
-    /// Chooses one user-added 過ごし方 as a tag's target
+    /// Chooses one 過ごし方 (通常の日 and 休みの日
+    /// included) as a tag's target
     /// days. The weekdays and the on/off switch stay as
     /// they are, like every other kind change.
     private func setBadgeDayStyle(tag: String, styleID: String) {
@@ -21140,7 +21361,7 @@ struct ContentView: View {
         allCards: [TaskCardData], tags: BadgeTargetScope
     ) -> [TaskCardData] {
         allCards.filter { card in
-            tags.includes(tag: card.effective.tag)
+            tags.includes(tags: card.effective.tags)
         }
     }
 
@@ -21478,11 +21699,18 @@ struct ContentView: View {
         store.effectiveTiming(for: item, global: globalCheckTiming)
     }
 
-    private func open(_ item: LinkItem) {
+    private func open(
+        _ item: LinkItem, markOpened: Bool = true
+    ) {
         // A cancelled tag drag may have left its
         // marks on the tag bar.
         clearTagDrag()
-        store.markOpened(item)
+        // Only the startup opening passes false:
+        // being shown because the app launched
+        // does not move the last-opened date.
+        if markOpened {
+            store.markOpened(item)
+        }
         browserSession.open(
             item, timing: effectiveTiming(for: item)
         ) { id, date, kind in handleChecked(id, at: date, kind: kind) }
@@ -22067,7 +22295,11 @@ struct ImportBackupView: View {
     /// the file carries one. The identifier never travels,
     /// so the destination is chosen again here.
     private var backupHolidayCalendarName: String {
-        backup.settings?.behavior?.holidayCalendarName ?? ""
+        backup.settings?.behavior?.holidayCalendarName
+            ?? backup.settings?.dayStyles?
+                .first { $0.id == "rest" }?
+                .calendarDestinationName
+            ?? ""
     }
 
     private var hasLinksOrTags: Bool {
@@ -22470,6 +22702,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.152", ["保存したページデータの内訳を、診断画面のスイッチをオンにしたときにドメインごとに測って診断記録に残せるようにしました。", "起動時に「最後のサイト」を開く処理を通常の開く処理にそろえ、診断記録に起動時判定を残すようにしました。", "小説の本文テキスト表示で目次を開いている間に、先取りで目次が作り直されてスクロール位置が戻らないようにしました。", "一覧の「＋」メニューの並びを「タスクを追加」「サイトを追加」「リンクで追加」の順に変えました。", "今日また今度にした単発タスクを、未来のタスク一覧の先頭の「また今度」区分に表示するようにしました。", "事前通知で選べる対象を、個別通知ルールの「対象」と同じ「全体・タグ・なし」のリストにしました。", "事前通知の行のゴミ箱を押しても消えなかった問題を直しました。", "タスクにもタスク用タグを複数付けられるようにし、一覧・通知・バッジ・傘タスクなどでも複数タグで判定するようにしました。", "通常の日・休みの日・追加した過ごし方の持ち方を統一し、休みの日の○日目と最後の日も選べるようにしました。"]),
         ("7.151", ["未来のタスク一覧で、同じ日の中では開始時刻順に並び、開始時刻のないタスクはその日の最後に表示されるようにしました。", "繰り返しタスクの定義を、繰り返し設定の編集画面と繰り返しタスク一覧の長押しからリンクで送れるようにしました。", "個別通知ルールに事前通知の組み合わせを登録し、開始時刻の前に通知できるようにしました。"]),
         ("7.150", ["一覧・シンプル・予定一覧でサイトを上部のタグへドラッグして、タグを付けたり外したりできるようにしました。"]),
         ("7.149", ["「今日はやらない」の操作名を「また今度」に、戻す操作名「やらない解除」を「今やる」に変えました。"]),
@@ -25654,34 +25887,12 @@ struct LinkEditView: View {
     private var editorFormSections: some View {
                 editLinkSection
                 Section("タグ") {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(Array(Set(categories).union(draft.selectedTags)).sorted(), id: \.self) { value in
-                                Button {
-                                    if draft.selectedTags.contains(value) { draft.selectedTags.remove(value) } else { draft.selectedTags.insert(value) }
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        if draft.selectedTags.contains(value) {
-                                            Image(systemName: "checkmark")
-                                        }
-                                        Text(value)
-                                    }
-                                }
-                                .buttonStyle(.bordered)
-                                .tint(draft.selectedTags.contains(value) ? .teal : .gray)
-                            }
-                        }
-                        .padding(.vertical, 2)
-                    }
-                    HStack {
-                        TextField("新しいタグ", text: $draft.newTag)
-                        Button("追加") {
-                            let value = draft.newTag.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !value.isEmpty, value != "すべて" { draft.selectedTags.insert(value) }
-                            draft.newTag = ""
-                        }
-                        .disabled(draft.newTag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
+                    // The same two-row chip selection as
+                    // the task editors, in tag-list order.
+                    TagChipSelectionView(
+                        options: categories,
+                        selected: $draft.selectedTags,
+                        newTag: $draft.newTag)
                 }
                 Section {
                     Toggle(SiteIndividualSettings.pinnedTitle, isOn: $draft.isPinned)
@@ -26320,14 +26531,22 @@ struct LinkEditView: View {
                         + (url.host ?? "-"))
             }
         }
+        // A name typed in the new-tag field counts as
+        // chosen even without tapping 追加, the same as
+        // in the task editors.
+        var savedSiteTags = draft.selectedTags
+        if let pending = TagChipSelectionView
+            .pendingTagName(draft.newTag) {
+            savedSiteTags.insert(pending)
+        }
         onSave(LinkItem(
             id: draft.siteID,
             title: finalTitle.isEmpty ? (url.host ?? "リンク") : finalTitle,
             urlString: url.absoluteString,
             isPinned: draft.isPinned,
             lastOpenedAt: original?.lastOpenedAt,
-            category: draft.selectedTags.sorted().first,
-            tags: draft.selectedTags.sorted(),
+            category: savedSiteTags.sorted().first,
+            tags: savedSiteTags.sorted(),
             checkTiming: draft.checkTimingRaw == "inherit" ? nil : draft.checkTimingRaw,
             lastCheckedAt: original?.lastCheckedAt,
                 pageZoom: original?.pageZoom,
@@ -27098,8 +27317,6 @@ struct ReminderListView: View, Equatable {
                     ForEach(notificationStore.rules) { rule in
                         RemainingNotificationRuleRow(
                             rule: rule,
-                            individualOverallLabel: notificationStore
-                                .individualOverallLabel(for: rule),
                             onEdit: {
                                 editingRule = rule
                             },
@@ -27639,6 +27856,7 @@ struct DataDiagnosticResetSectionsView: View {
     @Binding var diagnosticEnabled: Bool
     @Binding var backgroundDiagnosticEnabled: Bool
     @Binding var backgroundDiagnosticIncludeInBackup: Bool
+    @Binding var pageDataBreakdownDiagnosticEnabled: Bool
     let onClearDiagnostics: () -> Void
     /// Manual Live Activity rebuild; the completion runs
     /// after the rebuild so the diagnostic can be re-read.
@@ -27714,6 +27932,29 @@ struct DataDiagnosticResetSectionsView: View {
                         AppSettings.label(
                             .backgroundDiagnosticIncludeInBackup),
                         isOn: $backgroundDiagnosticIncludeInBackup)
+                }
+                // The page-data breakdown measurement
+                // only means anything while the
+                // overall switch is on (off there, it
+                // measures nothing), so it is hidden
+                // with it off, like the switches
+                // above. Switching it on starts the
+                // measurement again from the first
+                // saved page of each domain;
+                // switching it off clears that
+                // memory too, so the next switch-on
+                // measures afresh either way.
+                if diagnosticEnabled {
+                    Toggle(
+                        AppSettings.label(
+                            .pageDataBreakdownDiagnosticEnabled),
+                        isOn: $pageDataBreakdownDiagnosticEnabled)
+                        .onChange(
+                            of: pageDataBreakdownDiagnosticEnabled
+                        ) { _, _ in
+                            PageArchiveStore
+                                .resetPageDataBreakdownMeasurement()
+                        }
                 }
                 HStack(spacing: 12) {
                     Button {
@@ -27898,17 +28139,34 @@ enum PageDiagnostic {
             // The newest of each bulk line: start,
             // end, and the breakdown / writes /
             // access lines that follow the end.
-            // The newest thermal-change and
-            // startup-judgement lines are kept the
-            // same way, so one change stays one
-            // record and is not pushed out by the
-            // per-site lines around it.
-            let keep = [
-                "一括開始", "一括終了", "一括内訳",
-                "一括書き込み", "一括アクセス",
-                "熱状態", "起動時判定"
-            ].compactMap { marker in
-                lines.last { $0.contains(marker) }
+            // The newest thermal-change line is
+            // kept the same way, so one change
+            // stays one record and is not pushed
+            // out by the per-site lines around it.
+            // The startup judgement is two lines
+            // (the judgement and the state after
+            // the pending entrances), so its two
+            // newest lines are kept: keeping only
+            // the newest pushed the judgement
+            // itself out. The page-data breakdown
+            // is one line per host while its
+            // measurement switch is on, measured
+            // at the first saved page of a bulk
+            // run and then surrounded by that
+            // run's per-site lines, so its lines
+            // are kept up to the log's own cap.
+            let keepCounts: [(marker: String, count: Int)] = [
+                ("一括開始", 1), ("一括終了", 1),
+                ("一括内訳", 1), ("一括書き込み", 1),
+                ("一括アクセス", 1), ("熱状態", 1),
+                ("起動時判定", 2),
+                ("ページデータ内訳",
+                 DiagnosticLogLimit.maxLines)
+            ]
+            let keep = keepCounts.flatMap { entry in
+                Array(lines.filter {
+                    $0.contains(entry.marker)
+                }.suffix(entry.count))
             }
             let rest = lines.filter { !keep.contains($0) }
             lines = keep + Array(
@@ -32021,7 +32279,10 @@ struct SequenceTaskView: View {
                         .foregroundStyle(.secondary)
                 }
                 VStack(alignment: .leading, spacing: 8) {
-                    Label(card.effective.tag, systemImage: "tag")
+                    if !card.effective.tags.isEmpty {
+                        Label(card.effective.tags.joined(separator: "、"),
+                              systemImage: "tag")
+                    }
                     if card.effective.hasStartTime {
                         Label("開始時刻 \(card.effective.timeText)", systemImage: "clock")
                     }
@@ -33814,30 +34075,44 @@ private struct BrowserSiteMenuView: View, Equatable {
     /// before the menu is opened, like the
     /// saved state above.
     private var menuWebPageTargetURL: URL? {
+        // Captured at opening, standing as
+        // captured while the menu is open, like
+        // the saved state above; a capture left
+        // from an earlier opening on another page
+        // is not used.
+        if capturedWebPageTargetItemID == item.id,
+           openedSavedState?.pageURL
+               == controller.currentPageURL {
+            return openedWebPageTargetURL
+        }
         guard isNovel, !isUnregisteredPreview,
               !isReadingURLUndetermined
         else { return nil }
-        if capturedWebPageTargetItemID == item.id {
-            return openedWebPageTargetURL
-        }
         return controller.webPageViewTargetURL
     }
 
     /// The saved state the menu items are decided
     /// from: the one captured when the menu was
-    /// opened, while it is still about the page
-    /// being read. Before the menu is opened (or
-    /// after the page moved on), the state as it
-    /// stands now, so opening the menu always
-    /// shows the current items.
+    /// opened, standing as captured while the
+    /// menu is open, so this work's own prefetch
+    /// and extraction finishing behind it cannot
+    /// insert or remove items. The capture is
+    /// only checked for still being about the
+    /// page being read (the reader cannot move
+    /// pages while the menu is open, so that
+    /// check never turns over behind an open
+    /// menu); a capture left from an earlier
+    /// opening on another page is not used.
+    /// Before the menu is opened, the state as
+    /// it stands now, so opening the menu always
+    /// shows the current items; every item that
+    /// acts clears the capture, so the next
+    /// opening captures afresh.
     private var menuSavedState: OpenedSavedState? {
-        guard isNovel, !isUnregisteredPreview,
-              !isReadingURLUndetermined,
-              let pageURL = controller.currentPageURL
-        else { return nil }
         if let openedSavedState,
            openedSavedState.itemID == item.id,
-           openedSavedState.pageURL == pageURL {
+           openedSavedState.pageURL
+               == controller.currentPageURL {
             return openedSavedState
         }
         return currentSavedState()

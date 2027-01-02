@@ -48,7 +48,12 @@ struct TaskImportEntry: Decodable {
     /// Defaults to `name`.
     var text: String?
     var memo: String?
+    /// One task tag, the older writing.
     var tag: String?
+    /// Every task tag, the newer writing. When both
+    /// are written, `tags` decides (an empty list is
+    /// タグなし); when neither is, the task is tagless.
+    var tags: [String]?
     /// Scheduled day for a one-off task, first day (and interval
     /// anchor) for a repeat. Defaults to today.
     var startDate: String?
@@ -67,13 +72,16 @@ struct TaskImportEntry: Decodable {
     var month: Int?
     /// "none" / "forward" / "backward".
     var normalDayShift: String?
-    /// The added 過ごし方 a day-style repeat
-    /// ("dayStyle" / "monthlyDayStyle" /
-    /// "monthlyLastDayStyle") names, by its registered
-    /// name and/or its id. Either one alone is enough;
-    /// when both are written they must name the same
-    /// active added style. 通常の日／休みの日 keep
-    /// their own repeat kinds and are not named here.
+    /// The 過ごし方 a day-style repeat ("dayStyle" /
+    /// "monthlyDayStyle" / "monthlyLastDayStyle") names,
+    /// by its registered name and/or its id, 通常の日
+    /// and 休みの日 included. Either one alone is
+    /// enough; when both are written they must name the
+    /// same active style. The older dedicated kinds
+    /// ("normalDays" / "restDays" / "monthlyNormalDay" /
+    /// "monthlyLastNormalDay") still read, as the unified
+    /// form naming 通常の日 / 休みの日, and these fields
+    /// are ignored beside them, as they always were.
     var repeatStyleName: String?
     var repeatStyleID: String?
     var shortcutName: String?
@@ -101,7 +109,7 @@ struct TaskImportItem: Identifiable {
     var template: TaskTemplate?
     var title: String
     var detail: String
-    var tag: String
+    var tags: [String]
     /// Set by the preview when this entry duplicates an
     /// existing task/template or an earlier entry in the
     /// same file. Duplicates start turned off so the same
@@ -231,7 +239,7 @@ enum TaskImportParser {
             return .failure("名前がありません。")
         }
 
-        let kind: TaskRepeatKind
+        var kind: TaskRepeatKind
         if let raw = entry.repeatKind {
             guard let parsed = TaskRepeatKind(rawValue: raw) else {
                 return .failure("繰り返しの種類「\(raw)」が分かりません。")
@@ -239,6 +247,15 @@ enum TaskImportParser {
             kind = parsed
         } else {
             kind = .once
+        }
+        // An older file's dedicated 通常の日 / 休みの日
+        // kind reads as the unified named-過ごし方 form;
+        // the style it already meant needs no name field.
+        var impliedStyleID: String?
+        let unified = kind.unified(styleID: nil)
+        if unified.kind != kind {
+            kind = unified.kind
+            impliedStyleID = unified.styleID
         }
 
         // No start date means a blank date, like the other
@@ -327,8 +344,7 @@ enum TaskImportParser {
             guard (1...5).contains(monthDay) else {
                 return .failure("何回目の曜日は1〜5（5は最終）にしてください。")
             }
-        case .monthly, .monthlyNormalDay,
-             .monthlyDayStyle, .yearly:
+        case .monthly, .monthlyDayStyle, .yearly:
             monthDay = entry.monthDay
                 ?? calendar.component(.day, from: startDay)
             guard (1...31).contains(monthDay) else {
@@ -360,28 +376,28 @@ enum TaskImportParser {
             shift = TaskNormalDayShift.isOffered(for: kind) ? parsed : .none
         }
 
-        // A day-style repeat names one added 過ごし方,
-        // checked against the same choices the in-app
-        // editor offers. Naming none, or naming a style
-        // that is not an active added one, rejects the
-        // entry instead of saving a repeat that lands on
-        // no day. For other kinds the fields are ignored,
-        // like a shift written for a kind that does not
-        // offer it.
-        var repeatStyleID: String?
-        if kind.isDayStyleKind {
+        // A day-style repeat names one active 過ごし方,
+        // 通常の日 and 休みの日 included, checked against
+        // the same choices the in-app editor offers.
+        // Naming none, or naming a style that is not an
+        // active one, rejects the entry instead of saving
+        // a repeat that lands on no day. For other kinds
+        // the fields are ignored, like a shift written
+        // for a kind that does not offer it.
+        var repeatStyleID: String? = impliedStyleID
+        if kind.isDayStyleKind, impliedStyleID == nil {
             let writtenID = normalizedRepeatStyleID(
                 entry.repeatStyleID)
             let writtenName = (entry.repeatStyleName ?? "")
                 .trimmingCharacters(
                     in: .whitespacesAndNewlines)
-            let addedStyles =
-                DayStyleStore.activeAddedStyles()
+            let activeStyles =
+                DayStyleStore.activeStyles()
             let byID = writtenID.flatMap { id in
-                addedStyles.first { $0.id == id }
+                activeStyles.first { $0.id == id }
             }
             let byName = writtenName.isEmpty ? nil
-                : addedStyles.first {
+                : activeStyles.first {
                     $0.name == writtenName
                 }
             if writtenID != nil, byID == nil {
@@ -437,8 +453,8 @@ enum TaskImportParser {
             return .failure("期限の時刻が必要です。")
         }
 
-        let tag = (entry.tag ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let tags = TaskTags.normalized(
+            entry.tags ?? [entry.tag ?? ""])
         let memo = entry.memo ?? ""
         let repeatText = taskRepeatText(
             kind: kind, weekdays: weekdays, monthDay: monthDay,
@@ -452,7 +468,7 @@ enum TaskImportParser {
         if isTemplate {
             let template = TaskTemplate(
                 name: name,
-                tag: tag,
+                tags: tags,
                 text: (entry.text ?? name)
                     .trimmingCharacters(in: .whitespacesAndNewlines),
                 memo: memo,
@@ -474,11 +490,11 @@ enum TaskImportParser {
                 template: template,
                 title: name,
                 detail: "テンプレート・\(repeatText)",
-                tag: tag))
+                tags: tags))
         }
 
         let definition = TaskDefinition(
-            tag: tag,
+            tags: tags,
             text: name,
             memo: memo,
             hour: hour, minute: minute,
@@ -519,7 +535,7 @@ enum TaskImportParser {
             definition: definition,
             title: name,
             detail: detail,
-            tag: tag))
+            tags: tags))
     }
 
     /// Strict "yyyy-MM-dd": the components must round-trip, so
@@ -632,16 +648,15 @@ struct TaskImportPreviewView: View {
                 taskData.tagKinds.filter {
                     $0.value == .task
                 }.map(\.key))
-                .union(preview.items.map(\.tag))
-                .subtracting([""]))
+                .union(preview.items.flatMap(\.tags)))
         siteItems = annotatedSites
         _selectedIDs = State(initialValue: Set(
             annotated.filter { $0.duplicateReason == nil }
                 .map(\.id)))
         _enabledSiteDomains = State(initialValue: Set(
             annotatedSites.map(\.host)))
-        let importTags = Set(preview.items.map(\.tag))
-            .subtracting([""])
+        let importTags = Set(
+            preview.items.flatMap(\.tags))
         collidingTags = importTags.filter { tag in
             categories.contains(tag)
                 && taskData.tagKinds[tag] != .task
@@ -769,15 +784,25 @@ struct TaskImportPreviewView: View {
     private var selectedItems: [TaskImportItem] {
         items.filter { selectedIDs.contains($0.id) }
             .map { item in
-                guard let renamed = renamedTags[item.tag]?
-                    .trimmingCharacters(
-                        in: .whitespacesAndNewlines),
-                      !renamed.isEmpty, renamed != item.tag
-                else { return item }
+                // Each colliding tag in the combination
+                // takes its new name alone; the rest stay,
+                // and merging into a tag already present
+                // leaves it once.
+                var tags = item.tags
+                for tag in item.tags {
+                    guard let renamed = renamedTags[tag]?
+                        .trimmingCharacters(
+                            in: .whitespacesAndNewlines),
+                          !renamed.isEmpty, renamed != tag
+                    else { continue }
+                    tags = TaskTags.replacing(
+                        tag, with: renamed, in: tags)
+                }
+                guard tags != item.tags else { return item }
                 var copy = item
-                copy.tag = renamed
-                copy.definition?.tag = renamed
-                copy.template?.tag = renamed
+                copy.tags = tags
+                copy.definition?.tags = tags
+                copy.template?.tags = tags
                 return copy
             }
     }
@@ -789,7 +814,7 @@ struct TaskImportPreviewView: View {
     private var unresolvedCollidingTags: [String] {
         let selectedTags = Set(
             items.filter { selectedIDs.contains($0.id) }
-                .map(\.tag))
+                .flatMap(\.tags))
         return collidingTags.filter { tag in
             selectedTags.contains(tag)
                 && !isUsableRename(for: tag)
@@ -815,7 +840,7 @@ struct TaskImportPreviewView: View {
                     in: .whitespacesAndNewlines)
             }
         if otherRenames.contains(renamed) { return false }
-        let otherImportTags = Set(items.map(\.tag))
+        let otherImportTags = Set(items.flatMap(\.tags))
             .subtracting([tag])
         return !otherImportTags.contains(renamed)
     }
@@ -825,7 +850,8 @@ struct TaskImportPreviewView: View {
     /// Marks entries that duplicate an existing
     /// definition/template or an earlier entry in the
     /// same file. Identity is the entry's own content
-    /// (name, tag, repeat shape, day and time), not its
+    /// (name, tag combination, repeat shape, day and
+    /// time), not its
     /// fresh ID, so importing the same file again marks
     /// every entry.
     private static func annotatingDuplicates(
@@ -877,7 +903,8 @@ struct TaskImportPreviewView: View {
                 .timeIntervalSince1970
             : 0
         return [
-            definition.text, definition.tag,
+            definition.text,
+            definition.tags.sorted().joined(separator: ","),
             definition.repeatKind.rawValue,
             definition.repeatStyleID ?? "",
             String(hasDate), String(day),
@@ -899,7 +926,9 @@ struct TaskImportPreviewView: View {
         _ template: TaskTemplate
     ) -> String {
         [
-            template.name, template.tag, template.text,
+            template.name,
+            template.tags.sorted().joined(separator: ","),
+            template.text,
             template.repeatKind.rawValue,
             template.repeatStyleID ?? "",
             String(template.hour), String(template.minute),
@@ -1117,9 +1146,9 @@ struct TaskImportPreviewView: View {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(item.title)
                                             .lineLimit(1)
-                                        Text(item.tag.isEmpty
+                                        Text(item.tags.isEmpty
                                              ? item.detail
-                                             : "\(item.tag)・\(item.detail)")
+                                             : "\(item.tags.joined(separator: "、"))・\(item.detail)")
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)

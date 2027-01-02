@@ -2139,7 +2139,7 @@ enum BackgroundDayRecordSaver {
             guard occurrence.belongsToDayRecord(
                 day: yesterday, definition: definition,
                 boundary: boundary) else { return false }
-            return badgeTags.includes(tag: effective.tag)
+            return badgeTags.includes(tags: effective.tags)
         }
         // A late Watch completion settled against this day
         // lives in done history even when today's site state
@@ -2232,9 +2232,9 @@ enum BackgroundWatchPublisher {
         }
         let taskPool = taskStore.visibleCards().filter { card in
             (!todayOnly
-             || badgeTags.includes(tag: card.effective.tag))
+             || badgeTags.includes(tags: card.effective.tags))
                 && linkStore.isShownInAll(
-                    tags: [card.effective.tag])
+                    tags: card.effective.tags)
         }
         let sortMode = AppSettings.string(.sortMode, defaults: defaults)
         let entries = WatchEntryBuilder.entries(
@@ -2314,23 +2314,19 @@ enum WeatherTaskCreator {
         }
         if alreadyExists { return true }
         let taskTags = linkStore.categories.filter { taskStore.isTaskTag($0) }
-        var tag = weather.taskTag.flatMap {
-            taskTags.contains($0) ? $0 : nil
-        } ?? taskTags.first
-        if tag == nil {
-            var name = "タスク"
-            var suffix = 2
-            while linkStore.categories.contains(name) {
-                name = "タスク\(suffix)"
-                suffix += 1
-            }
-            linkStore.addCategory(name)
-            taskStore.setKind(.task, for: name)
-            tag = name
-        }
-        guard let tag else { return false }
+        // The old 「一番上のタスクタグ」 choice converts
+        // once here too, so a background creation before
+        // the settings are ever opened keeps its tag.
+        weather.convertLegacyTaskTagIfNeeded(
+            taskTagsInOrder: taskTags)
+        // Only tags that are still task tags go on the
+        // created task; none left means タグなし, and no
+        // tag is created for it.
+        let tags = TaskTags.ordered(
+            weather.taskTags.filter { taskTags.contains($0) },
+            by: taskTags)
         taskStore.upsertDefinition(TaskDefinition(
-            tag: tag,
+            tags: tags,
             text: title,
             memo: memo,
             hour: weather.startHour,
@@ -2576,7 +2572,7 @@ todayTags.includes(tags: item.tagNames)
         }.count
         let taskCount = badgeCountMode == "none" ? 0 : taskStore.targetCards().filter {
             $0.isRemainingToday
-                && todayTags.includes(tag: $0.effective.tag)
+                && todayTags.includes(tags: $0.effective.tags)
         }.count
         diagnostic.stageEnd(
             "バッジ件数計算",
@@ -2611,7 +2607,7 @@ todayTags.includes(tags: item.tagNames)
                 }.map { "site-\($0.id.uuidString)" }
                 + taskStore.targetCards().filter {
                     $0.isRemainingToday
-                        && todayTags.includes(tag: $0.effective.tag)
+                        && todayTags.includes(tags: $0.effective.tags)
                 }.map { "task-\($0.id.uuidString)" }
         )
         diagnostic.stageEnd("バッジ記録")
@@ -2703,8 +2699,8 @@ todayTags.includes(tags: item.tagNames)
                     entries.append(PhoneWidgetEntry(
                         id: "task-\(card.id.uuidString)", kind: "task",
                         title: card.effective.text, memo: card.effective.memo,
-                        tags: [card.effective.tag], isOptional: false,
-                        isTodayTarget: badgeTags.includes(tag: card.effective.tag),
+                        tags: card.effective.tags, isOptional: false,
+                        isTodayTarget: badgeTags.includes(tags: card.effective.tags),
                         isOptionalTodayScope: false, sortIndex: entries.count,
                         startedAt: card.occurrence.startedAt,
                         estimateMinutes: card.effective.estimateMinutes,
@@ -2726,8 +2722,8 @@ todayTags.includes(tags: item.tagNames)
                     entries.append(PhoneWidgetEntry(
                         id: "task-\(card.id.uuidString)", kind: "task",
                         title: card.effective.text, memo: card.effective.memo,
-                        tags: [card.effective.tag], isOptional: false,
-                        isTodayTarget: badgeTags.includes(tag: card.effective.tag),
+                        tags: card.effective.tags, isOptional: false,
+                        isTodayTarget: badgeTags.includes(tags: card.effective.tags),
                         isOptionalTodayScope: false, sortIndex: entries.count,
                         startedAt: card.occurrence.startedAt,
                         estimateMinutes: card.effective.estimateMinutes,
@@ -2756,8 +2752,8 @@ todayTags.includes(tags: item.tagNames)
                     entries.append(PhoneWidgetEntry(
                         id: "task-\(occurrence.id.uuidString)", kind: "task",
                         title: effective.text, memo: effective.memo,
-                        tags: [effective.tag], isOptional: false,
-                        isTodayTarget: badgeTags.includes(tag: effective.tag),
+                        tags: effective.tags, isOptional: false,
+                        isTodayTarget: badgeTags.includes(tags: effective.tags),
                         isOptionalTodayScope: false, sortIndex: entries.count,
                         startedAt: occurrence.startedAt,
                         estimateMinutes: effective.estimateMinutes,
@@ -2795,8 +2791,8 @@ todayTags.includes(tags: item.tagNames)
                         entries.append(PhoneWidgetEntry(
                             id: "task-\(existing.id.uuidString)", kind: "task",
                             title: effective.text, memo: effective.memo,
-                            tags: [effective.tag], isOptional: false,
-                            isTodayTarget: badgeTags.includes(tag: effective.tag),
+                            tags: effective.tags, isOptional: false,
+                            isTodayTarget: badgeTags.includes(tags: effective.tags),
                             isOptionalTodayScope: false, sortIndex: entries.count,
                             startedAt: existing.startedAt,
                             estimateMinutes: effective.estimateMinutes,
@@ -2815,8 +2811,8 @@ todayTags.includes(tags: item.tagNames)
                             id: "task-future-\(definition.id.uuidString)-\(Int(logicalDay.timeIntervalSince1970))",
                             kind: "task",
                             title: definition.text, memo: definition.memo,
-                            tags: [definition.tag], isOptional: false,
-                            isTodayTarget: badgeTags.includes(tag: definition.tag),
+                            tags: definition.tags, isOptional: false,
+                            isTodayTarget: badgeTags.includes(tags: definition.tags),
                             isOptionalTodayScope: false, sortIndex: entries.count,
                             estimateMinutes: definition.estimateMinutes,
                             startTimeText: definition.hasStartTimeValue
@@ -4305,6 +4301,13 @@ enum CombinedBackupBuilder {
         // the field. Deleted tags stay nil only when the
         // database could not be read, so "none" is never
         // claimed for a database that was not seen.
+        // Convert the umbrella tag choice before it is
+        // written, so the backup carries the selected
+        // tags themselves, not the old 「一番上」 form.
+        weatherTasks.convertLegacyTaskTagIfNeeded(
+            taskTagsInOrder: linkStore.categories.filter {
+                taskStore.isTaskTag($0)
+            })
         var taskBackup = taskStore.exportBackup()
         if taskBackup.definitionArchive == nil {
             // `exportBackup` embeds the archive (deleted
@@ -4451,14 +4454,25 @@ enum CombinedBackupBuilder {
                 weather: weatherTasks.exportState(),
                 timeouts: TimeoutSettingsStore.load(),
                 dayBoundaryMinutes: taskStore.dayBoundaryMinutes,
-                holidayCalendarEventTitle:
-                    HolidayCalendarSettings.eventTitle,
-                // Name only; the calendar identifier stays
-                // on this device.
-                holidayCalendarName:
-                    HolidayCalendarSettings.destinationID.isEmpty
-                    ? nil
-                    : HolidayCalendarSettings.destinationName,
+                // 休みの日's title and destination name,
+                // read from the style itself (the only
+                // place they are kept) and written here
+                // too, so a restore -- this version's or
+                // an older one's -- finds them where it
+                // looks. Name only; the calendar
+                // identifier stays on this device.
+                holidayCalendarEventTitle: {
+                    let rest = DayStyleStore.style(id: "rest")
+                        ?? .rest
+                    return HolidayCalendarSettings
+                        .normalizedTitle(rest.eventTitle)
+                }(),
+                holidayCalendarName: {
+                    let rest = DayStyleStore.style(id: "rest")
+                    return rest?.calendarDestinationID
+                        .isEmpty == false
+                        ? rest?.calendarDestinationName : nil
+                }(),
                 // 過ごし方ごとの通知開始時刻 in its stored
                 // form; empty (every kind 「いつも通り」) is
                 // written as absent, which restores the same.

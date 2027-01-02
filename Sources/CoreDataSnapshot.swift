@@ -139,20 +139,28 @@ enum CoreDataSnapshotNormalizer {
         }
         for definition in snapshot.definitions
             + snapshot.deletedDefinitions {
-            ensureTag(
-                definition.tag, kind: .task,
-                active: definition.deletedAt == nil)
+            for name in definition.tags {
+                ensureTag(
+                    name, kind: .task,
+                    active: definition.deletedAt == nil)
+            }
         }
         for template in snapshot.templates {
-            ensureTag(template.tag, kind: .task, active: true)
+            for name in template.tags {
+                ensureTag(name, kind: .task, active: true)
+            }
         }
         for version in snapshot.versions {
-            ensureTag(version.tagName, kind: .task)
-            ensureTag(version.definition.tag, kind: .task)
+            for name in version.tagNames {
+                ensureTag(name, kind: .task)
+            }
+            for name in version.definition.tags {
+                ensureTag(name, kind: .task)
+            }
         }
         for occurrence in snapshot.occurrences {
-            if let tag = occurrence.overrideTag {
-                ensureTag(tag, kind: .task)
+            for name in occurrence.overrideTags ?? [] {
+                ensureTag(name, kind: .task)
             }
         }
 
@@ -197,6 +205,47 @@ enum CoreDataSnapshotNormalizer {
             }
             if !order.contains("なし") { order.append("なし") }
             snapshot.displayOrder = order
+        }
+
+        // Every task tag combination is kept in tag-list
+        // order, so its first entry is the topmost tag:
+        // that is the one tag an older version reads from
+        // the single `tag` field of a backup or payload.
+        // Names outside the current list (a deleted tag on
+        // a past task) keep their order behind the listed
+        // ones; the combination itself never changes here.
+        for index in snapshot.definitions.indices {
+            snapshot.definitions[index].tags = TaskTags.ordered(
+                snapshot.definitions[index].tags,
+                by: snapshot.displayOrder)
+        }
+        for index in snapshot.deletedDefinitions.indices {
+            snapshot.deletedDefinitions[index].tags =
+                TaskTags.ordered(
+                    snapshot.deletedDefinitions[index].tags,
+                    by: snapshot.displayOrder)
+        }
+        for index in snapshot.templates.indices {
+            snapshot.templates[index].tags = TaskTags.ordered(
+                snapshot.templates[index].tags,
+                by: snapshot.displayOrder)
+        }
+        for index in snapshot.versions.indices {
+            snapshot.versions[index].tagNames = TaskTags.ordered(
+                snapshot.versions[index].tagNames,
+                by: snapshot.displayOrder)
+            snapshot.versions[index].definition.tags =
+                TaskTags.ordered(
+                    snapshot.versions[index].definition.tags,
+                    by: snapshot.displayOrder)
+        }
+        for index in snapshot.occurrences.indices {
+            if let override = snapshot.occurrences[index]
+                .overrideTags {
+                snapshot.occurrences[index].overrideTags =
+                    TaskTags.ordered(
+                        override, by: snapshot.displayOrder)
+            }
         }
 
         // Sites are one table with a deletion-pending marker.
@@ -279,7 +328,7 @@ enum CoreDataSnapshotNormalizer {
             version.definition.deletedAt = nil
             version.definitionID = version.definition.id
             let hash = try contentHash(
-                version.definition, tagName: version.tagName)
+                version.definition, tagNames: version.tagNames)
             if let existing = versionsByHash[hash] {
                 versionIDMap[version.id] = existing.id
             } else {
@@ -290,7 +339,7 @@ enum CoreDataSnapshotNormalizer {
 
         func versionID(for definition: TaskDefinition) throws -> UUID {
             let hash = try contentHash(
-                definition, tagName: definition.tag)
+                definition, tagNames: definition.tags)
             if let existing = versionsByHash[hash] {
                 return existing.id
             }
@@ -415,14 +464,14 @@ enum CoreDataSnapshotNormalizer {
 
     static func contentHash(
         _ definition: TaskDefinition,
-        tagName: String? = nil
+        tagNames: [String]? = nil
     ) throws -> String {
         var copy = definition
         // Deletion time is state, not definition content. The
-        // frozen tag name replaces the definition's current
-        // tag so a rename after freezing stays visible.
+        // frozen tag names replace the definition's current
+        // tags so a rename after freezing stays visible.
         copy.deletedAt = nil
-        if let tagName { copy.tag = tagName }
+        if let tagNames { copy.tags = tagNames }
         let data = try CoreJSON.encode(copy)
         return SHA256.hash(data: data)
             .map { String(format: "%02x", $0) }.joined()

@@ -13,35 +13,16 @@ import UIKit
 enum HolidayCalendarSettings {
     static let marker = "毎日ちょっとずつで登録"
 
-    static var eventTitle: String {
-        normalizedTitle(AppSettings.string(.holidayCalendarEventTitle))
+    /// 休みの日's event title when its own row is empty:
+    /// the long-standing 休暇 default.
+    static var restDefaultEventTitle: String {
+        AppSettings.defaultString(.holidayCalendarEventTitle)
     }
 
     static func normalizedTitle(_ title: String) -> String {
         let trimmed = title.trimmingCharacters(
             in: .whitespacesAndNewlines)
-        return trimmed.isEmpty
-            ? AppSettings.defaultString(.holidayCalendarEventTitle)
-            : trimmed
-    }
-
-    /// Device-local destination. The identifier never leaves
-    /// this device; the name is kept for display and backup.
-    static var destinationID: String {
-        AppSettings.string(.holidayCalendarID)
-    }
-
-    static var destinationName: String {
-        AppSettings.string(.holidayCalendarName)
-    }
-
-    static func setDestination(id: String, name: String) {
-        AppSettings.set(.string(id), for: .holidayCalendarID)
-        AppSettings.set(.string(name), for: .holidayCalendarName)
-    }
-
-    static func clearDestination() {
-        setDestination(id: "", name: "")
+        return trimmed.isEmpty ? restDefaultEventTitle : trimmed
     }
 }
 
@@ -126,9 +107,9 @@ final class HolidayCalendarService {
             for: DayStyleStore.style(id: "rest") ?? .rest)
     }
 
-    /// The destination state of one 過ごし方. The rest day
-    /// falls back to the older single-destination settings
-    /// until its own destination is stored on the style.
+    /// The destination state of one 過ごし方, read from
+    /// the style itself, 休みの日 included: the style is
+    /// the only place a destination is kept.
     func destinationStatus(
         for style: DayStyle
     ) -> HolidayCalendarDestinationStatus {
@@ -143,19 +124,11 @@ final class HolidayCalendarService {
     }
 
     func destinationID(for style: DayStyle) -> String {
-        if !style.calendarDestinationID.isEmpty {
-            return style.calendarDestinationID
-        }
-        return style.id == "rest"
-            ? HolidayCalendarSettings.destinationID : ""
+        style.calendarDestinationID
     }
 
     func destinationName(for style: DayStyle) -> String {
-        if !style.calendarDestinationName.isEmpty {
-            return style.calendarDestinationName
-        }
-        return style.id == "rest"
-            ? HolidayCalendarSettings.destinationName : ""
+        style.calendarDestinationName
     }
 
     func eventTitle(for style: DayStyle) -> String {
@@ -163,7 +136,8 @@ final class HolidayCalendarService {
             in: .whitespacesAndNewlines)
         if !title.isEmpty { return title }
         return style.id == "rest"
-            ? HolidayCalendarSettings.eventTitle : style.name
+            ? HolidayCalendarSettings.restDefaultEventTitle
+            : style.name
     }
 
     /// The notes marker of one 過ごし方. The rest day keeps

@@ -55,6 +55,18 @@ struct DayPeriodManagementView: View {
     /// from today's task occurrences and their repeats). A
     /// style in here cannot be deleted today.
     var todayTargetKinds: Set<DayKind> = []
+    /// How many enabled notification rules and time signals
+    /// name only the given 過ごし方: deleting it turns
+    /// those off, and the deletion confirmation shows the
+    /// counts. Judged by the caller, who owns them.
+    var notificationTargetCounts: (String)
+        -> (rules: Int, timeSignals: Int) = { _ in (0, 0) }
+    /// Called with a 過ごし方's id right after it is
+    /// deleted, before the period change is handed over,
+    /// so the caller can turn off the rules and time
+    /// signals that named only it and rebuild the
+    /// notification reservations from that state.
+    var onDeleteStyle: (String) -> Void = { _ in }
 
     /// Every 過ごし方 record, logical deletions included, as
     /// last read from DayStyleStore. The tabs show the active
@@ -107,13 +119,19 @@ struct DayPeriodManagementView: View {
          onReflectTasks: @escaping (DayPeriodTaskReflectionPlan)
             -> Void = { _ in },
          onNotificationStartChange: @escaping () -> Void = {},
-         todayTargetKinds: Set<DayKind> = []) {
+         todayTargetKinds: Set<DayKind> = [],
+         notificationTargetCounts: @escaping (String)
+            -> (rules: Int, timeSignals: Int) = { _ in (0, 0) },
+         onDeleteStyle: @escaping (String) -> Void = { _ in }) {
         _periods = periods
         self.themeColor = themeColor
         self.onChange = onChange
         self.onReflectTasks = onReflectTasks
         self.onNotificationStartChange = onNotificationStartChange
         self.todayTargetKinds = todayTargetKinds
+        self.notificationTargetCounts =
+            notificationTargetCounts
+        self.onDeleteStyle = onDeleteStyle
         let calendar = Calendar.current
         let today = DayBoundary.logicalDate(for: Date())
         _startDay = State(initialValue: today)
@@ -318,12 +336,10 @@ struct DayPeriodManagementView: View {
         refreshDestinationStatus()
     }
 
-    /// Saves the event-title draft onto the given style. An
-    /// empty title stays empty: the calendar side then uses
-    /// the style's name (休みの日 keeps its older 休暇
-    /// default through the legacy setting, kept in step
-    /// below so clearing the row cannot resurrect an old
-    /// destination or title through that fallback).
+    /// Saves the event-title draft onto the given style,
+    /// the only place it is kept. An empty title stays
+    /// empty: the calendar side then uses the style's
+    /// name (休みの日 uses its 休暇 default).
     private func commitEventTitle(for kind: DayKind) {
         guard kind != .normal,
               let style = style(for: kind) else { return }
@@ -331,12 +347,6 @@ struct DayPeriodManagementView: View {
             in: .whitespacesAndNewlines)
         if style.eventTitle != title {
             updateStyle(id: style.id) { $0.eventTitle = title }
-        }
-        if kind == .rest {
-            AppSettings.set(
-                .string(HolidayCalendarSettings
-                    .normalizedTitle(title)),
-                for: .holidayCalendarEventTitle)
         }
     }
 
@@ -587,6 +597,13 @@ struct DayPeriodManagementView: View {
             hasSelection = false
         }
         DayStyleStore.softDelete(id: style.id)
+        // Rules and time signals naming only this style
+        // could never take effect again once its periods
+        // are released, so they are turned off here (the
+        // target itself stays, to be chosen again in
+        // their editors). Tag targets and repeats are
+        // not touched.
+        onDeleteStyle(style.id)
         styles = DayStyleStore.loadAll()
         if kind.rawValue == style.id {
             kind = .rest
@@ -610,6 +627,20 @@ struct DayPeriodManagementView: View {
                 "登録済みの期間\(periodCount)件は、過去・未来の分も含めて解除されます（カレンダーへ入れた予定も消えます）。")
         } else {
             sentences.append("登録済みの期間はありません。")
+        }
+        let counts = notificationTargetCounts(style.id)
+        if counts.rules > 0 || counts.timeSignals > 0 {
+            var parts: [String] = []
+            if counts.rules > 0 {
+                parts.append("通知ルール\(counts.rules)件")
+            }
+            if counts.timeSignals > 0 {
+                parts.append("時報\(counts.timeSignals)件")
+            }
+            sentences.append(
+                "「\(style.name)だけ」を対象にした"
+                + parts.joined(separator: "と")
+                + "はオフになります（対象は残るので、編集画面で別の過ごし方を選び直してオンに戻せます）。")
         }
         sentences.append(
             "記録は残るため、過去の表示では名前がそのまま出ます。")
@@ -1028,26 +1059,14 @@ struct DayPeriodManagementView: View {
                     } ?? ""
                 ) { choice in
                     if let style = selectedStyle {
+                        // The style itself is the only
+                        // place its destination is kept,
+                        // 休みの日 included.
                         updateStyle(id: style.id) {
                             $0.calendarDestinationID =
                                 choice?.id ?? ""
                             $0.calendarDestinationName =
                                 choice?.title ?? ""
-                        }
-                        // 休みの日 also keeps the older
-                        // single-destination setting in step,
-                        // so its fallback cannot resurrect a
-                        // destination cleared here.
-                        if style.id == "rest" {
-                            if let choice {
-                                HolidayCalendarSettings
-                                    .setDestination(
-                                        id: choice.id,
-                                        name: choice.title)
-                            } else {
-                                HolidayCalendarSettings
-                                    .clearDestination()
-                            }
                         }
                     }
                     refreshDestinationStatus()

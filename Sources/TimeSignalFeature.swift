@@ -619,9 +619,11 @@ struct TimeSignalEditView: View {
                         displayedComponents: .hourAndMinute)
                     Picker("過ごし方", selection: $draft.targetDay) {
                         ForEach(
-                            RemainingNotificationTargetDay.allCases
+                            RemainingNotificationTargetDay
+                                .editorCases(
+                                    current: draft.targetDay)
                         ) { day in
-                            Text(day.label).tag(day)
+                            Text(day.editorLabel).tag(day)
                         }
                     }
                     TextField("メモ（空なら「時報」）",

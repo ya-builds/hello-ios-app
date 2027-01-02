@@ -12863,6 +12863,23 @@ struct NovelBarView: View {
     @State private var showingSeconds = false
     @State private var showingEpisodeJump = false
     @State private var showingSavedContents = false
+    /// The saved-episodes contents as they stood
+    /// when the sheet was opened: rows, title and
+    /// the episode being read. While the sheet is
+    /// open, this work's own prefetch and text
+    /// extraction keep saving episodes behind it,
+    /// and rebuilding the list from those saves
+    /// flickered the sheet and sent its scroll
+    /// back to the top. The captured rows stand
+    /// until the sheet is closed; opening it
+    /// again captures the state afresh, saved
+    /// marks included.
+    @State private var openedSavedContentsEntries:
+        [NovelStore.SavedContentsEntry]?
+    @State private var openedSavedContentsTitle:
+        String?
+    @State private var openedSavedContentsCurrentEpisode:
+        Int?
     /// The contents row waiting on the move
     /// confirmation, with its wording and
     /// whether confirming it also approves
@@ -12917,6 +12934,12 @@ struct NovelBarView: View {
                         contentsError = nil
                         contentsWrapsTitles = false
                         markBubbleEpisode = nil
+                        openedSavedContentsEntries =
+                            controller.savedContentsEntries
+                        openedSavedContentsTitle =
+                            controller.savedContentsTitle
+                        openedSavedContentsCurrentEpisode =
+                            controller.currentEpisode
                         showingSavedContents = true
                     } else {
                         controller.goTop()
@@ -13162,8 +13185,24 @@ struct NovelBarView: View {
     /// total, unsaved ones as frames, opened at the
     /// episode being read.
     private var savedContentsSheet: some View {
+        // The rows captured when the sheet opened,
+        // not the live ones: this work's own
+        // prefetch saving behind the open sheet
+        // must not rebuild the list under the
+        // reader's scroll. The live rows are only
+        // the fallback for a sheet shown without
+        // the capture above.
         let entries: [NovelStore.SavedContentsEntry] =
-            controller.savedContentsEntries
+            openedSavedContentsEntries
+            ?? controller.savedContentsEntries
+        let contentsTitle =
+            openedSavedContentsEntries != nil
+            ? openedSavedContentsTitle
+            : controller.savedContentsTitle
+        let currentEpisode =
+            openedSavedContentsEntries != nil
+            ? openedSavedContentsCurrentEpisode
+            : controller.currentEpisode
         return NavigationStack {
             Group {
                 if entries.isEmpty {
@@ -13179,8 +13218,7 @@ struct NovelBarView: View {
                             // only the sheet's 「目次」
                             // title above stays fixed.
                             if let title =
-                                controller
-                                    .savedContentsTitle {
+                                contentsTitle {
                                 Text(title)
                                     .font(contentsFont(
                                         contentsTitleBaseSize,
@@ -13213,7 +13251,7 @@ struct NovelBarView: View {
                         }
                         .onAppear {
                             if let current =
-                                controller.currentEpisode,
+                                currentEpisode,
                                entries.contains(where: {
                                    $0.episode == current
                                }) {
@@ -13237,8 +13275,7 @@ struct NovelBarView: View {
                                     // the row heights
                                     // changing.
                                     if let current =
-                                        controller
-                                            .currentEpisode {
+                                        currentEpisode {
                                         DispatchQueue.main
                                             .async {
                                                 proxy.scrollTo(
@@ -13327,8 +13364,10 @@ struct NovelBarView: View {
     private func savedContentsRow(
         _ entry: NovelStore.SavedContentsEntry
     ) -> some View {
-        let isCurrent =
-            entry.episode == controller.currentEpisode
+        let isCurrent = entry.episode
+            == (openedSavedContentsEntries != nil
+                ? openedSavedContentsCurrentEpisode
+                : controller.currentEpisode)
         let mark: String = !entry.isSaved
             ? "未保存"
             : entry.hasNovelText ? "抽出済み"

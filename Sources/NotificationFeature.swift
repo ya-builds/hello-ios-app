@@ -25,24 +25,40 @@ enum RemainingNotificationScope: String, Codable, CaseIterable, Identifiable {
 /// Which kind of day a rule applies to. `unspecified` is the
 /// pre-existing behaviour (every day) and the default, so rules
 /// saved by older versions and older backups decode as
-/// unspecified and keep notifying exactly as before. A
-/// normal/rest-only rule is judged by the logical day the
-/// notification chain belongs to, through the shared
-/// `DayTypeCalendar` (registered periods, then Japanese
-/// holidays, then weekday) — the same judgement the tag
-/// target days use, never a second weekday/holiday table.
+/// unspecified and keep notifying exactly as before. Every
+/// named 過ごし方 -- 通常の日, 休みの日 and any the user added
+/// -- is held the same way, as "style:<style id>", and judged
+/// by the logical day the notification chain belongs to,
+/// through the shared `DayTypeCalendar` (registered periods,
+/// then Japanese holidays, then weekday) -- the same judgement
+/// the tag target days use, never a second weekday/holiday
+/// table. The older dedicated values "normalOnly" / "restOnly"
+/// still decode, as the unified form naming 通常の日 /
+/// 休みの日, so an older save or backup keeps its exact
+/// meaning and the next save writes the unified form. A value
+/// in neither form is kept as read and matches no day, never
+/// quietly moved to another target.
 struct RemainingNotificationTargetDay: Codable, CaseIterable,
     Identifiable, Equatable, Hashable {
     var rawValue: String
 
-    init(rawValue: String) { self.rawValue = rawValue }
+    init(rawValue: String) {
+        switch rawValue {
+        case "normalOnly":
+            self.rawValue = "style:\(DayKind.normal.rawValue)"
+        case "restOnly":
+            self.rawValue = "style:\(DayKind.rest.rawValue)"
+        default:
+            self.rawValue = rawValue
+        }
+    }
 
     static let unspecified = RemainingNotificationTargetDay(
         rawValue: "unspecified")
-    static let normalOnly = RemainingNotificationTargetDay(
-        rawValue: "normalOnly")
-    static let restOnly = RemainingNotificationTargetDay(
-        rawValue: "restOnly")
+    /// 通常の日だけ / 休みの日だけ, in the same unified
+    /// form as every added style.
+    static let normalOnly = style(DayKind.normal.rawValue)
+    static let restOnly = style(DayKind.rest.rawValue)
 
     static func style(_ id: String)
         -> RemainingNotificationTargetDay {
@@ -58,40 +74,53 @@ struct RemainingNotificationTargetDay: Codable, CaseIterable,
     var id: String { rawValue }
 
     /// 指定なし, then every active 過ごし方 in registration
-    /// order. 通常の日 and 休みの日 keep their stored
-    /// raw values, so older rules read back unchanged.
+    /// order, 通常の日 and 休みの日 included in the same
+    /// form as the added styles.
     static var allCases: [RemainingNotificationTargetDay] {
         [.unspecified] + DayStyleStore.activeStyles().map {
-            switch $0.id {
-            case "normal": return .normalOnly
-            case "rest": return .restOnly
-            default: return .style($0.id)
-            }
+            .style($0.id)
         }
+    }
+
+    /// The choices an editor offers for `current`: the
+    /// active choices, plus the current one itself when it
+    /// is no longer among them (its 過ごし方 was deleted, or
+    /// the value is one this version does not know), so
+    /// opening the editor shows the current setting and
+    /// saving without touching it changes nothing. The
+    /// same shape the tag target setting uses.
+    static func editorCases(
+        current: RemainingNotificationTargetDay
+    ) -> [RemainingNotificationTargetDay] {
+        let cases = allCases
+        return cases.contains(current) ? cases : cases + [current]
     }
 
     var label: String {
-        switch self {
-        case .unspecified: return "指定なし"
-        case .normalOnly: return "通常の日だけ"
-        case .restOnly: return "休みの日だけ"
-        default:
-            let name = styleID.flatMap {
-                DayStyleStore.style(id: $0)?.name
-            } ?? "過ごし方"
-            return "\(name)だけ"
+        if self == .unspecified { return "指定なし" }
+        let name = styleID.flatMap {
+            DayStyleStore.style(id: $0)?.name
+        } ?? "過ごし方"
+        return "\(name)だけ"
+    }
+
+    /// The editor's wording: a deleted 過ごし方 says so,
+    /// so it is clear the rule cannot take effect until
+    /// another style is chosen. List summaries keep the
+    /// plain `label`, as before.
+    var editorLabel: String {
+        guard let styleID,
+              let style = DayStyleStore.style(id: styleID),
+              style.isDeleted else {
+            return label
         }
+        return "\(style.name)だけ（削除済み）"
     }
 
     func matches(_ kind: DayKind) -> Bool {
-        switch self {
-        case .unspecified: return true
-        case .normalOnly: return kind == .normal
-        case .restOnly: return kind == .rest
-        default:
-            guard let styleID else { return false }
-            return kind == DayKind(styleID: styleID)
-        }
+        if self == .unspecified { return true }
+        guard let styleID else { return false }
+        return kind == DayKind(styleID: styleID)
     }
 
     func matches(logicalDay: Date,
@@ -102,7 +131,7 @@ struct RemainingNotificationTargetDay: Codable, CaseIterable,
 
     init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
-        rawValue = try container.decode(String.self)
+        self.init(rawValue: try container.decode(String.self))
     }
 
     func encode(to encoder: Encoder) throws {
@@ -137,20 +166,58 @@ enum RemainingNotificationStopMode: String, Codable, CaseIterable, Identifiable 
     }
 }
 
+extension Optional where Wrapped == String {
+    /// How a notification target stored as an optional
+    /// tag reads: nil is 「全体」, a string is itself
+    /// (「なし」 included). The one wording shared by a
+    /// rule's 対象 and a 事前通知 combination, which
+    /// store their target the same way.
+    var remainingNotificationTargetLabel: String {
+        self ?? "全体"
+    }
+}
+
 /// One 事前通知 combination inside an individual
-/// notification rule: targets carrying `tag` also ring
+/// notification rule: targets matching `tag` also ring
 /// once, `minutesBefore` before their start time. The
+/// tag means exactly what the rule's own 対象 means,
+/// and is stored the same way: nil is 「全体」 (every
+/// target of this rule's individual notifications),
+/// 「なし」 is targets carrying no tag, and any other
+/// string is that tag, judged within this rule's
+/// individual targets. Combinations saved before
+/// 「全体」 and 「なし」 could be chosen hold a plain
+/// tag string and read back unchanged; nothing is
+/// converted and none is added automatically. The
 /// choices are fixed (no free input); a stored value
 /// outside them (a hand-edited backup) is kept as read
 /// and ignored when generating, never dropped on read.
 struct RemainingPreNotification: Codable, Equatable, Hashable {
-    var tag: String
+    var tag: String?
     var minutesBefore: Int
 
     static let choices = [5, 10, 15, 30, 45, 60, 90, 120]
 
     var isValidChoice: Bool {
         Self.choices.contains(minutesBefore)
+    }
+
+    /// 「全体」 for nil, otherwise the tag itself
+    /// (「なし」 included), as the rule's 対象 shows.
+    var targetLabel: String {
+        tag.remainingNotificationTargetLabel
+    }
+
+    /// Whether a target carrying `targetTags` (empty
+    /// when it has no tag) matches this combination.
+    /// The caller only asks about targets of the
+    /// rule's individual notifications, so 「全体」
+    /// matches all of them and a tag matches within
+    /// them, never widening the rule's own 対象.
+    func matches(targetTags: [String]) -> Bool {
+        guard let tag else { return true }
+        if tag == "なし" { return targetTags.isEmpty }
+        return targetTags.contains(tag)
     }
 
     static func label(minutesBefore: Int) -> String {
@@ -212,7 +279,9 @@ struct RemainingNotificationRule: Identifiable, Codable, Equatable {
     /// (and older backups) decode as empty.
     var preNotifications: [RemainingPreNotification] = []
 
-    var targetLabel: String { tag ?? "全体" }
+    var targetLabel: String {
+        tag.remainingNotificationTargetLabel
+    }
     var timeText: String { String(format: "%d:%02d", hour, minute) }
     var bodyText: String {
         if let tag {
@@ -234,9 +303,9 @@ struct RemainingNotificationRule: Identifiable, Codable, Equatable {
                 if $0.minutesBefore != $1.minutesBefore {
                     return $0.minutesBefore < $1.minutesBefore
                 }
-                return $0.tag < $1.tag
+                return $0.targetLabel < $1.targetLabel
             }
-            .map { "\($0.tag)\($0.label)" }
+            .map { "\($0.targetLabel)\($0.label)" }
         return "開始前：" + parts.joined(separator: "・")
     }
 
@@ -1072,8 +1141,8 @@ final class RemainingNotificationStore: ObservableObject {
     /// days of `kind`: the first (topmost) enabled overall
     /// rule with 個別通知 on whose 対象の日 matches that kind,
     /// matching the scheduler's choice. This is the one
-    /// selection path; the scheduler, the rule-list label
-    /// and the site/task fallbacks all judge through it (or
+    /// selection path; the scheduler and the site/task
+    /// fallbacks all judge through it (or
     /// through the logical-day form below), so reordering
     /// the list or splitting rules by day kind moves the
     /// label and the actual choice together.
@@ -1086,28 +1155,6 @@ final class RemainingNotificationStore: ObservableObject {
         }
     }
 
-    /// Rule-list label for the overall rule individual
-    /// notifications use. A rule chosen for both kinds keeps
-    /// the plain wording; a rule chosen for one kind only
-    /// says which, so a normal-day rule and a rest-day rule
-    /// are not ambiguous. Nil when the rule is chosen for
-    /// neither kind.
-    func individualOverallLabel(for rule: RemainingNotificationRule)
-        -> String? {
-        let kinds = DayKind.allCases.filter {
-            individualOverallRule(for: $0)?.id == rule.id
-        }
-        switch kinds {
-        case [.normal, .rest]:
-            return "個別通知に使われます"
-        case [.normal]:
-            return "通常の日の個別通知に使われます"
-        case [.rest]:
-            return "休みの日の個別通知に使われます"
-        default:
-            return nil
-        }
-    }
     var isFreshInstall: Bool { RemainingNotificationSettings.isFreshInstall }
 
     var authorizationText: String {
@@ -1428,6 +1475,69 @@ final class RemainingNotificationStore: ObservableObject {
             updated.snoozeStates = kept.isEmpty ? nil : kept
         }
         settings = updated
+    }
+
+    /// How many enabled rules and time signals name only
+    /// the 過ごし方 `styleID` as their target day: the
+    /// ones deleting that style would turn off. Shown in
+    /// the deletion confirmation, so the counts there and
+    /// the switch-off below judge the same way.
+    func enabledTargetCounts(
+        styleID: String
+    ) -> (rules: Int, timeSignals: Int) {
+        (
+            rules: settings.rules.filter {
+                $0.isEnabled
+                    && $0.targetDay.styleID == styleID
+            }.count,
+            timeSignals: settings.timeSignals.filter {
+                $0.isEnabled
+                    && $0.targetDay.styleID == styleID
+            }.count
+        )
+    }
+
+    /// Turns off every enabled rule and time signal that
+    /// names only the 過ごし方 `styleID`, when that style
+    /// is deleted: its registered periods are released
+    /// with it, so such a rule could never take effect
+    /// again until another style is chosen, and leaving
+    /// it on would read as still working. The target
+    /// itself is kept, so the editor still shows
+    /// 「○○だけ（削除済み）」 and choosing another style
+    /// and turning it back on revives it. Rules and
+    /// signals already off, and ones naming another
+    /// style or 指定なし, are untouched; turning one back
+    /// on by hand without choosing another style leaves
+    /// it matching no day, as its periods are gone.
+    /// Snooze pauses of a rule turned off here end with
+    /// it, the same as switching the rule off by hand.
+    func disableTargeting(styleID: String) {
+        var updated = settings
+        var changed = false
+        for index in updated.rules.indices
+        where updated.rules[index].isEnabled
+            && updated.rules[index].targetDay.styleID
+                == styleID {
+            updated.rules[index].isEnabled = false
+            changed = true
+            if let states = updated.snoozeStates {
+                let kept = states.filter {
+                    $0.value.ruleID
+                        != updated.rules[index].id.uuidString
+                }
+                updated.snoozeStates = kept.isEmpty
+                    ? nil : kept
+            }
+        }
+        for index in updated.timeSignals.indices
+        where updated.timeSignals[index].isEnabled
+            && updated.timeSignals[index].targetDay.styleID
+                == styleID {
+            updated.timeSignals[index].isEnabled = false
+            changed = true
+        }
+        if changed { settings = updated }
     }
 
     func renameTag(_ old: String, to new: String) {
@@ -1853,21 +1963,48 @@ final class RemainingNotificationStore: ObservableObject {
         })
     }
 
-    /// Whether tasks with `tag` are covered by individual
-    /// timing on one logical day: their own enabled
-    /// task-tag rule applying that day decides when one
+    /// The tag whose rule decides a task's individual
+    /// timing: among the tags it carries, the highest in
+    /// tag-list order that has an enabled task-tag rule
+    /// applying that day — the same judgement a
+    /// multi-tag site gets in `assignedRule`. Nil when
+    /// none of its tags has such a rule, so the overall
+    /// rule supplies the timing instead. One task gets
+    /// one rule, however many tags it carries.
+    private func assignedTaskTag(
+        tags: [String],
+        tagsWithEnabledRule: Set<String>,
+        context: RemainingNotificationContext
+    ) -> String? {
+        let ordered = context.tagOrder.filter {
+            tags.contains($0)
+        } + tags.filter {
+            !context.tagOrder.contains($0)
+        }
+        return ordered.first {
+            tagsWithEnabledRule.contains($0)
+        }
+    }
+
+    /// Whether a task carrying `tags` is covered by
+    /// individual timing on one logical day: the
+    /// assigned tag's enabled rule decides when one
     /// exists (個別通知 off there blocks the overall
-    /// fallback, so those tasks count as remaining
+    /// fallback, so the task counts as remaining
     /// instead), otherwise the overall individual rule
     /// for that day supplies the timing.
-    private func taskTagHasIndividualCoverage(
-        _ tag: String,
+    private func taskTagsHaveIndividualCoverage(
+        _ tags: [String],
         tagsWithEnabledRule: Set<String>,
         tagsWithIndividualRule: Set<String>,
-        hasOverallRule: Bool
+        hasOverallRule: Bool,
+        context: RemainingNotificationContext
     ) -> Bool {
-        if tagsWithEnabledRule.contains(tag) {
-            return tagsWithIndividualRule.contains(tag)
+        if let assigned = assignedTaskTag(
+            tags: tags,
+            tagsWithEnabledRule: tagsWithEnabledRule,
+            context: context) {
+            return tagsWithIndividualRule.contains(assigned)
         }
         return hasOverallRule
     }
@@ -2264,7 +2401,8 @@ final class RemainingNotificationStore: ObservableObject {
             let stillPending = context.taskCards.contains { card in
                 card.isRemainingToday
                     && card.occurrence.definitionID == definitionID
-                    && (rule.tag == nil || card.effective.tag == rule.tag)
+                    && (rule.tag == nil
+                        || card.effective.tags.contains(rule.tag!))
                     && calendar.startOfDay(for: card.occurrence.scheduledDay) == scheduledDay
                     && (phase != "completion" || card.occurrence.startedAt != nil)
                     && (phase != "start" || card.occurrence.startedAt == nil)
@@ -2287,10 +2425,11 @@ final class RemainingNotificationStore: ObservableObject {
                 guard let definition = displayDefinition(
                     for: exactPendingOccurrence, context: context)
                 else { return false }
-                let effectiveTag = EffectiveTaskValues(
+                let effectiveTags = EffectiveTaskValues(
                     definition: definition,
-                    occurrence: exactPendingOccurrence).tag
-                return rule.tag == nil || effectiveTag == rule.tag
+                    occurrence: exactPendingOccurrence).tags
+                return rule.tag == nil
+                    || effectiveTags.contains(rule.tag!)
             }
             // A snooze of a future occurrence that has not been
             // generated yet: keep it while the active definition
@@ -2299,7 +2438,8 @@ final class RemainingNotificationStore: ObservableObject {
             guard let definition = context.taskDefinitions.first(where: {
                 $0.id == definitionID && $0.isEnabled
             }) else { return false }
-            guard rule.tag == nil || definition.tag == rule.tag else {
+            guard rule.tag == nil
+                    || definition.tags.contains(rule.tag!) else {
                 return false
             }
             if definition.skipsNextIfPendingExists,
@@ -2349,7 +2489,9 @@ final class RemainingNotificationStore: ObservableObject {
 
     /// 事前通知 candidates derived from the start chains
     /// in `groups`: for each start chain whose rule has a
-    /// combination matching a tag the target carries, one
+    /// combination matching the target (「全体」 every
+    /// target of the rule, 「なし」 a target with no tag,
+    /// a tag within the rule's targets), one
     /// candidate per combination, that many minutes
     /// before the start moment. A fire time before the
     /// day's 通知開始時刻 or 日替わり時刻 is delayed to
@@ -2403,7 +2545,8 @@ final class RemainingNotificationStore: ObservableObject {
             for combination in chain.rule.preNotifications
                 .filter({
                     $0.isValidChoice
-                        && chain.targetTags.contains($0.tag)
+                        && $0.matches(
+                            targetTags: chain.targetTags)
                 })
                 .sorted(by: {
                     $0.minutesBefore < $1.minutesBefore
@@ -2735,8 +2878,18 @@ final class RemainingNotificationStore: ObservableObject {
                     guard effectiveDay <= logicalToday else {
                         continue
                     }
+                    // One task, one rule: the highest tag
+                    // it carries that has an enabled rule
+                    // that day decides; the overall rule
+                    // covers it only when no carried tag
+                    // has one.
+                    let assignedTag = assignedTaskTag(
+                        tags: card.effective.tags,
+                        tagsWithEnabledRule:
+                            enabledTaskTags(on: effectiveDay),
+                        context: context)
                     if let taskRuleTag {
-                        guard card.effective.tag == taskRuleTag,
+                        guard assignedTag == taskRuleTag,
                               ruleApplies(rule, on: effectiveDay,
                                           context: context),
                               isBadgeTargetTag(
@@ -2748,8 +2901,7 @@ final class RemainingNotificationStore: ObservableObject {
                         guard rule.id == overallIndividualRule(
                                 on: effectiveDay,
                                 context: context)?.id,
-                              !enabledTaskTags(on: effectiveDay)
-                                .contains(card.effective.tag) else {
+                              assignedTag == nil else {
                             continue
                         }
                     }
@@ -2802,7 +2954,7 @@ final class RemainingNotificationStore: ObservableObject {
                     let createdAt = card.definition.createdAt
                     infos.append(makeInfo(
                         key: Self.taskChainStateKey(rule: rule, definitionID: card.definition.id, scheduledDay: scheduledDay, chainStart: start),
-                        groupKey: "task|\(card.effective.tag)|\(card.definition.id.uuidString)|\(Int(scheduledDay.timeIntervalSince1970))",
+                        groupKey: "task|\(card.definition.id.uuidString)|\(Int(scheduledDay.timeIntervalSince1970))",
                         rule: rule,
                         chainStart: start,
                         chainBoundary: chainBoundary,
@@ -3082,9 +3234,26 @@ final class RemainingNotificationStore: ObservableObject {
         // that day blocks the fallback.
         var enabledTaskTagsByDay: [Date: Set<String>] = [:]
         var overallRuleIDByDay: [Date: UUID?] = [:]
-        func covers(_ effectiveTag: String, on day: Date) -> Bool {
+        func covers(_ effectiveTags: [String],
+                    on day: Date) -> Bool {
+            let enabledTags: Set<String>
+            if let cached = enabledTaskTagsByDay[day] {
+                enabledTags = cached
+            } else {
+                enabledTags = tagsWithEnabledTaskRule(
+                    on: day, context: context)
+                enabledTaskTagsByDay[day] = enabledTags
+            }
+            // One task, one rule: the highest carried tag
+            // with an enabled rule that day decides, and
+            // the overall rule covers the task only when
+            // no carried tag has one.
+            let assignedTag = assignedTaskTag(
+                tags: effectiveTags,
+                tagsWithEnabledRule: enabledTags,
+                context: context)
             if let tag {
-                return effectiveTag == tag
+                return assignedTag == tag
                     && ruleApplies(rule, on: day, context: context)
             }
             let overallID: UUID?
@@ -3096,15 +3265,7 @@ final class RemainingNotificationStore: ObservableObject {
                 overallRuleIDByDay[day] = overallID
             }
             guard overallID == rule.id else { return false }
-            let enabledTags: Set<String>
-            if let cached = enabledTaskTagsByDay[day] {
-                enabledTags = cached
-            } else {
-                enabledTags = tagsWithEnabledTaskRule(
-                    on: day, context: context)
-                enabledTaskTagsByDay[day] = enabledTags
-            }
-            return !enabledTags.contains(effectiveTag)
+            return assignedTag == nil
         }
 
         struct Chain {
@@ -3125,8 +3286,8 @@ final class RemainingNotificationStore: ObservableObject {
         // day coverage below, so the next occurrence still
         // ends this chain even when that occurrence's day
         // belongs to the other kind's rule.
-        func tagMatches(_ effectiveTag: String) -> Bool {
-            tag.map { effectiveTag == $0 } ?? true
+        func tagMatches(_ effectiveTags: [String]) -> Bool {
+            tag.map { effectiveTags.contains($0) } ?? true
         }
         var chainsByDefinition: [UUID: [Chain]] = [:]
         var existingKeys = Set<String>()
@@ -3151,7 +3312,7 @@ final class RemainingNotificationStore: ObservableObject {
             // today, not to its anchor day.
             let effectiveDay = card.effective.hasScheduledDate
                 ? card.occurrence.effectiveDay : logicalToday
-            guard tagMatches(card.effective.tag) else { continue }
+            guard tagMatches(card.effective.tags) else { continue }
             let start = card.effective.scheduledStartDate(
                     effectiveDay: effectiveDay, boundary: boundary)
                 ?? card.occurrence.startedAt
@@ -3192,7 +3353,7 @@ final class RemainingNotificationStore: ObservableObject {
             if !occurrence.manuallyCreated {
                 existingKeys.insert(key)
             }
-            guard tagMatches(effective.tag) else { continue }
+            guard tagMatches(effective.tags) else { continue }
             guard effective.hasStartTime
                     || occurrence.startedAt != nil else { continue }
             chainsByDefinition[definition.id, default: []].append(
@@ -3216,7 +3377,7 @@ final class RemainingNotificationStore: ObservableObject {
         // left behind above.
         if let tomorrow = calendar.date(byAdding: .day, value: 1, to: logicalToday),
            let horizon = calendar.date(byAdding: .day, value: 400, to: logicalToday) {
-            for definition in context.taskDefinitions where tagMatches(definition.tag) && definition.generatesOccurrences {
+            for definition in context.taskDefinitions where tagMatches(definition.tags) && definition.generatesOccurrences {
                 // Judged once per definition, not once per
                 // assumed day: the answer cannot change
                 // within this pass.
@@ -3272,7 +3433,7 @@ final class RemainingNotificationStore: ObservableObject {
             let sortedChains = chains.sorted { $0.start < $1.start }
             let badgeChains = sortedChains
                 .filter { chain in
-                    covers(chain.effective.tag,
+                    covers(chain.effective.tags,
                            on: chain.effectiveDay)
                         && (tag.map {
                             isBadgeTargetTag(
@@ -3392,8 +3553,7 @@ final class RemainingNotificationStore: ObservableObject {
                         phase: "start",
                         entryID: entryID,
                         logicalDay: chain.effectiveDay,
-                        targetTags: chain.effective.tag.isEmpty
-                            ? [] : [chain.effective.tag],
+                        targetTags: chain.effective.tags,
                         into: &result
                     )
                 }
@@ -4390,11 +4550,12 @@ final class RemainingNotificationStore: ObservableObject {
             // counts here instead. A task-tag rule with 個別通知
             // off blocks the fallback without covering the task,
             // so it counts here too.
-            let coveredByTaskRule = taskTagHasIndividualCoverage(
-                    card.effective.tag,
+            let coveredByTaskRule = taskTagsHaveIndividualCoverage(
+                    card.effective.tags,
                     tagsWithEnabledRule: tagsWithEnabledRule,
                     tagsWithIndividualRule: tagsWithIndividualRule,
-                    hasOverallRule: hasOverallRule)
+                    hasOverallRule: hasOverallRule,
+                    context: context)
                 && (card.effective.hasStartTime
                     || card.occurrence.startedAt != nil)
             guard card.isRemainingToday,
@@ -4406,7 +4567,7 @@ final class RemainingNotificationStore: ObservableObject {
                     || card.occurrence.effectiveDay <= through
             else { return false }
             if rule.scope == .todayTarget {
-                return badgeTags.includes(tag: card.effective.tag)
+                return badgeTags.includes(tags: card.effective.tags)
             }
             return true
         }
@@ -4447,7 +4608,7 @@ final class RemainingNotificationStore: ObservableObject {
                    else { return false }
                    if rule.scope == .todayTarget {
                        return futureBadgeTags.includes(
-                           tag: effective.tag)
+                           tags: effective.tags)
                    }
                    return true
                }) {
@@ -4467,11 +4628,12 @@ final class RemainingNotificationStore: ObservableObject {
             return context.taskDefinitions.contains { definition in
                 guard definition.repeatKind != .once,
                       definition.generatesOccurrences,
-                      !(taskTagHasIndividualCoverage(
-                            definition.tag,
+                      !(taskTagsHaveIndividualCoverage(
+                            definition.tags,
                             tagsWithEnabledRule: tagsWithEnabledRule,
                             tagsWithIndividualRule: tagsWithIndividualRule,
-                            hasOverallRule: hasOverallRule)
+                            hasOverallRule: hasOverallRule,
+                            context: context)
                         && definition.hasStartTimeValue) else { return false }
                 if (definition.skippedScheduledDays ?? []).contains(where: {
                     Calendar.current.startOfDay(for: $0) == logicalDay
@@ -4483,7 +4645,7 @@ final class RemainingNotificationStore: ObservableObject {
                     return false
                 }
                 if rule.scope == .todayTarget,
-                   !badgeTags.includes(tag: definition.tag) {
+                   !badgeTags.includes(tags: definition.tags) {
                     return false
                 }
                 // A real pending occurrence that day was already
@@ -4512,7 +4674,7 @@ final class RemainingNotificationStore: ObservableObject {
         if isTaskRule(rule, context: context), let tag = rule.tag {
             return context.taskCards.contains { card in
                 card.isRemainingToday
-                    && card.effective.tag == tag
+                    && card.effective.tags.contains(tag)
                     && (!card.effective.hasScheduledDate
                         || card.occurrence.effectiveDay <= logicalToday)
             }
@@ -5244,10 +5406,6 @@ enum RemainingNotificationActionHandler {
 
 struct RemainingNotificationRuleRow: View {
     let rule: RemainingNotificationRule
-    /// Label for the overall rule individual notifications
-    /// use (plain, or naming the one kind of day it is
-    /// chosen for); nil for every other rule.
-    var individualOverallLabel: String? = nil
     let onEdit: () -> Void
     let onEnabledChanged: (Bool) -> Void
     var taskTags: Set<String> = []
@@ -5261,11 +5419,6 @@ struct RemainingNotificationRuleRow: View {
                          : "\(rule.targetLabel)：\(rule.memo)")
                         .foregroundStyle(.primary)
                         .lineLimit(2)
-                    if let individualOverallLabel {
-                        Text(individualOverallLabel)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                    }
                     Text(rule.summaryText(isTask: rule.tag.map { taskTags.contains($0) } ?? false))
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -5313,6 +5466,11 @@ struct RemainingNotificationRuleEditView: View {
     @State private var endDate: Date
     @State private var errorMessage: String?
 
+    /// Picker value standing for 「全体」 (a nil tag),
+    /// shared by the 対象 picker and every 事前通知
+    /// combination picker in this editor.
+    private static let overallValue = "__overall__"
+
     init(
         rule: RemainingNotificationRule?,
         categories: [String],
@@ -5332,7 +5490,7 @@ struct RemainingNotificationRuleEditView: View {
         _aggregateEnabled = State(initialValue: rule?.aggregateEnabled ?? true)
         _individualEnabled = State(initialValue: rule?.individualEnabled ?? true)
         _memo = State(initialValue: rule?.memo ?? "")
-        _target = State(initialValue: rule?.tag ?? "__overall__")
+        _target = State(initialValue: rule?.tag ?? Self.overallValue)
         _targetDay = State(initialValue: rule?.targetDay ?? .unspecified)
         _startTime = State(initialValue: calendar.date(bySettingHour: rule?.hour ?? 20, minute: rule?.minute ?? 0, second: 0, of: now) ?? now)
         _scope = State(initialValue: rule?.scope ?? .todayTarget)
@@ -5354,36 +5512,54 @@ struct RemainingNotificationRuleEditView: View {
     }
 
     private var isTaskTarget: Bool {
-        target != "__overall__" && taskTags.contains(target)
+        target != Self.overallValue && taskTags.contains(target)
     }
 
-    /// Tags a 事前通知 combination may name in this
-    /// rule: a task-tag rule only its own tag (a task
-    /// carries one tag, so another tag could never
-    /// match), a normal-tag rule only normal tags, the
-    /// overall rule both. 「なし」 and 「すべて」 are
-    /// never combination tags. Combinations already
-    /// registered stay listed (and deletable) even when
-    /// the rule's target has since changed away from
-    /// them.
-    private var preNotificationTagOptions: [String] {
-        let all = categories.filter {
-            $0 != "なし" && $0 != "すべて"
+    /// The one list both the rule's 対象 and each
+    /// 事前通知 combination choose from, in the same
+    /// order: 「全体」, every tag (normal and task tags
+    /// alike), then 「なし」. The value is the stored
+    /// form with 「全体」 as "__overall__", the same
+    /// stand-in the 対象 picker has always used, so a
+    /// combination's nil tag and the rule's nil tag
+    /// read as the same choice. A combination naming
+    /// something outside this list (a hand-edited
+    /// backup) stays listed after 「なし」, as before,
+    /// so it can still be seen and deleted.
+    private var targetOptions:
+        [(value: String, label: String)] {
+        var options: [(value: String, label: String)] = [
+            (value: Self.overallValue, label: "全体")
+        ]
+        options += categories.map {
+            (value: $0, label: $0)
         }
-        if target == "__overall__" { return all }
-        if taskTags.contains(target) { return [target] }
-        if target == "なし" { return [] }
-        return all.filter { !taskTags.contains($0) }
+        options.append((value: "なし", label: "なし"))
+        return options
+    }
+
+    private func preNotificationOptions(
+        for combination: RemainingPreNotification
+    ) -> [(value: String, label: String)] {
+        let current = combination.tag ?? Self.overallValue
+        guard !targetOptions.contains(
+            where: { $0.value == current })
+        else { return targetOptions }
+        return targetOptions
+            + [(value: current, label: current)]
     }
 
     private func preNotificationTagBinding(
         _ index: Int
     ) -> Binding<String> {
         Binding(
-            get: { preNotifications[index].tag },
-            set: { tag in
+            get: {
+                preNotifications[index].tag ?? Self.overallValue
+            },
+            set: { value in
                 var updated = preNotifications[index]
-                updated.tag = tag
+                updated.tag = value == Self.overallValue
+                    ? nil : value
                 // The same tag and minutes twice in one
                 // rule is not registered.
                 guard !preNotifications.enumerated().contains(
@@ -5410,12 +5586,19 @@ struct RemainingNotificationRuleEditView: View {
             })
     }
 
+    /// The combination 「事前通知を追加」 starts from:
+    /// the first choice in list order (「全体」, then
+    /// the tags, then 「なし」) and the smallest minutes
+    /// not already registered for it, so a fresh row
+    /// starts as 「全体・5分前」.
     private var nextPreNotification:
         RemainingPreNotification? {
-        for tag in preNotificationTagOptions {
+        for option in targetOptions {
             for minutes in RemainingPreNotification.choices {
                 let candidate = RemainingPreNotification(
-                    tag: tag, minutesBefore: minutes)
+                    tag: option.value == Self.overallValue
+                        ? nil : option.value,
+                    minutesBefore: minutes)
                 if !preNotifications.contains(candidate) {
                     return candidate
                 }
@@ -5430,16 +5613,16 @@ struct RemainingNotificationRuleEditView: View {
                 Section {
                     Toggle("通知する", isOn: $isEnabled)
                     Picker("対象", selection: $target) {
-                        Text("全体").tag("__overall__")
-                        ForEach(categories, id: \.self) { tag in
-                            Text(tag).tag(tag)
+                        ForEach(targetOptions, id: \.value) {
+                            option in
+                            Text(option.label).tag(option.value)
                         }
-                        Text("なし").tag("なし")
                     }
                     .tint(.primary)
                     Picker("過ごし方", selection: $targetDay) {
-                        ForEach(RemainingNotificationTargetDay.allCases) { value in
-                            Text(value.label).tag(value)
+                        ForEach(RemainingNotificationTargetDay
+                            .editorCases(current: targetDay)) { value in
+                            Text(value.editorLabel).tag(value)
                         }
                     }
                     .tint(.primary)
@@ -5471,18 +5654,17 @@ struct RemainingNotificationRuleEditView: View {
                     ) { index, combination in
                         HStack(spacing: 8) {
                             Picker(
-                                "タグ",
+                                "対象",
                                 selection:
                                     preNotificationTagBinding(index)
                             ) {
                                 ForEach(
-                                    Array(Set(
-                                        preNotificationTagOptions
-                                            + [combination.tag]))
-                                        .sorted(),
-                                    id: \.self
-                                ) { tag in
-                                    Text(tag).tag(tag)
+                                    preNotificationOptions(
+                                        for: combination),
+                                    id: \.value
+                                ) { option in
+                                    Text(option.label)
+                                        .tag(option.value)
                                 }
                             }
                             .labelsHidden()
@@ -5512,12 +5694,20 @@ struct RemainingNotificationRuleEditView: View {
                             .tint(.primary)
                             .fixedSize()
                             Spacer(minLength: 0)
+                            // Borderless, like the other
+                            // icon buttons inside list rows:
+                            // without it the row's pickers
+                            // take the tap and the trash
+                            // never receives it, so the row
+                            // could not be deleted before
+                            // saving either.
                             Button(role: .destructive) {
                                 preNotifications.remove(
                                     at: index)
                             } label: {
                                 Image(systemName: "trash")
                             }
+                            .buttonStyle(.borderless)
                             .accessibilityLabel(
                                 "事前通知の組み合わせを削除")
                         }
@@ -5676,7 +5866,7 @@ struct RemainingNotificationRuleEditView: View {
         }
 
         var rule = original ?? RemainingNotificationRule()
-        rule.tag = target == "__overall__" ? nil : target
+        rule.tag = target == Self.overallValue ? nil : target
         rule.targetDay = targetDay
         rule.isEnabled = isEnabled
         rule.aggregateEnabled = aggregateEnabled

@@ -77,6 +77,7 @@ enum AppSettingID: String, CaseIterable {
     case diagnosticEnabled
     case backgroundDiagnosticEnabled
     case backgroundDiagnosticIncludeInBackup
+    case pageDataBreakdownDiagnosticEnabled
     // Structured groups (fields owned by their types)
     case pomodoroSettings, novelSettings, healthSteps
     case weatherTasks, timeoutSettings, themeSettings
@@ -950,7 +951,25 @@ enum AppSettings {
               defaultsKey:
                 "pocketLink.backgroundDiagnostic.includeInBackup",
               defaultValue: .bool(true), backup: .included,
-              note: "既定値はオン。全体と裏処理の記録が両方オンのときだけ表示")
+              note: "既定値はオン。全体と裏処理の記録が両方オンのときだけ表示"),
+        // Temporary measurement for the page-data
+        // size investigation: off unless switched
+        // on in the diagnostic section, and it
+        // measures nothing while the overall
+        // diagnostic switch is off. Whether it
+        // travels in a backup and whether a
+        // settings reset turns it off are not
+        // decided yet (to be confirmed before the
+        // build); until then it is not in a backup
+        // and a reset leaves it as it is, which is
+        // what the two fields below record.
+        .init(id: .pageDataBreakdownDiagnosticEnabled,
+              label: "ページデータの内訳を測る",
+              defaultsKey:
+                "pocketLink.diagnostic.pageDataBreakdown.enabled",
+              defaultValue: .bool(false),
+              backup: .notIncluded, reset: .keep,
+              note: "既定値はオフ。今だけ使う計測。全体の診断がオフのときは測らない。初期化とバックアップの扱いは未決定")
 
     ]
 

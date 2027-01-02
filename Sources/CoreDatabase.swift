@@ -29,10 +29,17 @@ struct CoreTagRecord: Codable, Equatable, Identifiable {
 struct TaskDefinitionVersion: Codable, Equatable, Identifiable {
     var id: UUID
     var definitionID: UUID
-    /// The tag name at the moment the version was frozen. This is
-    /// deliberately a name snapshot, not only a tag ID: renaming
-    /// or deleting the tag later must not rewrite the past.
-    var tagName: String
+    /// Every tag name at the moment the version was
+    /// frozen. Deliberately a name snapshot, not only
+    /// tag IDs: renaming or deleting a tag later must
+    /// not rewrite the past.
+    var tagNames: [String]
+    /// The first frozen tag name, as older versions
+    /// read it.
+    var tagName: String {
+        get { tagNames.first ?? "" }
+        set { tagNames = TaskTags.normalized(newValue) }
+    }
     var definition: TaskDefinition
     var createdAt: Date
 
@@ -40,9 +47,45 @@ struct TaskDefinitionVersion: Codable, Equatable, Identifiable {
          createdAt: Date = Date()) {
         self.id = id
         self.definitionID = definition.id
-        self.tagName = definition.tag
+        self.tagNames = definition.tags
         self.definition = definition
         self.createdAt = createdAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, definitionID, tagName, tagNames
+        case definition, createdAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(
+            keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        definitionID = try container.decode(
+            UUID.self, forKey: .definitionID)
+        definition = try container.decode(
+            TaskDefinition.self, forKey: .definition)
+        if let decoded = try container.decodeIfPresent(
+            [String].self, forKey: .tagNames) {
+            tagNames = TaskTags.normalized(decoded)
+        } else if let single = try container.decodeIfPresent(
+            String.self, forKey: .tagName) {
+            tagNames = TaskTags.normalized(single)
+        } else {
+            tagNames = definition.tags
+        }
+        createdAt = try container.decode(
+            Date.self, forKey: .createdAt)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(definitionID, forKey: .definitionID)
+        try container.encode(tagName, forKey: .tagName)
+        try container.encode(tagNames, forKey: .tagNames)
+        try container.encode(definition, forKey: .definition)
+        try container.encode(createdAt, forKey: .createdAt)
     }
 }
 
@@ -3497,6 +3540,15 @@ extension CoreDatabase {
             var stored = definition
             let deletedAt = stored.deletedAt
             stored.deletedAt = nil
+            // The tag_id / tag_name columns carry the
+            // first (topmost) tag, as older versions
+            // read them; the payload carries the whole
+            // combination. Every named tag still gets
+            // its row resolved, so no tag in the
+            // combination is missing from the tag table.
+            for name in definition.tags {
+                _ = try resolveTagID(named: name)
+            }
             let resolvedTagID = try resolveTagID(
                 named: definition.tag)
             desiredDefinitions.append((
@@ -3561,6 +3613,9 @@ extension CoreDatabase {
             [(version: TaskDefinitionVersion,
               values: [CoreDatabaseValue])] = []
         for version in normalized.versions {
+            for name in version.tagNames {
+                _ = try resolveTagID(named: name)
+            }
             let resolvedTagID = try resolveTagID(
                 named: version.tagName)
             desiredVersions.append((version, [
@@ -3619,7 +3674,7 @@ extension CoreDatabase {
             let hash = try CoreDataSnapshotNormalizer
                 .contentHash(
                     desired.version.definition,
-                    tagName: desired.version.tagName)
+                    tagNames: desired.version.tagNames)
             if existingVersions[id] == nil,
                unreadableVersionHashes.contains(hash) {
                 blockedVersionIDs.insert(id)
@@ -3695,6 +3750,9 @@ extension CoreDatabase {
             [(id: String, values: [CoreDatabaseValue])] = []
         for (index, template)
             in normalized.templates.enumerated() {
+            for name in template.tags {
+                _ = try resolveTagID(named: name)
+            }
             let resolvedTagID = try resolveTagID(
                 named: template.tag)
             desiredTemplates.append((

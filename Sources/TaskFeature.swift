@@ -82,6 +82,71 @@ enum TagKind: String, Codable, CaseIterable, Equatable {
 }
 
 
+/// The one handling of a task's tag combination: a task
+/// carries any number of task tags (none included), kept
+/// trimmed, de-duplicated and, wherever the tag list order
+/// is known, in tag-list order. The first entry is the one
+/// older versions read through the single `tag` field, so
+/// ordering by the tag list is what makes an older version
+/// keep the topmost tag of the combination.
+enum TaskTags {
+    static func normalized(_ tags: [String]) -> [String] {
+        var result: [String] = []
+        for raw in tags {
+            let name = raw.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            if !name.isEmpty, name != "すべて", name != "なし",
+               !result.contains(name) {
+                result.append(name)
+            }
+        }
+        return result
+    }
+
+    static func normalized(_ tag: String) -> [String] {
+        normalized([tag])
+    }
+
+    /// The combination in tag-list order; names the list
+    /// does not know (a deleted tag kept on a past task)
+    /// keep their relative order behind the known ones.
+    static func ordered(
+        _ tags: [String], by order: [String]
+    ) -> [String] {
+        let rank = Dictionary(
+            order.enumerated().map { ($0.element, $0.offset) },
+            uniquingKeysWith: { first, _ in first })
+        return normalized(tags).enumerated().sorted {
+            let left = rank[$0.element] ?? Int.max
+            let right = rank[$1.element] ?? Int.max
+            if left != right { return left < right }
+            return $0.offset < $1.offset
+        }.map(\.element)
+    }
+
+    /// Whether two combinations name the same set of tags,
+    /// whatever order each is stored in.
+    static func sameCombination(
+        _ lhs: [String], _ rhs: [String]
+    ) -> Bool {
+        Set(normalized(lhs)) == Set(normalized(rhs))
+    }
+
+    /// One tag renamed inside a combination; merging into
+    /// a tag already present leaves it once.
+    static func replacing(
+        _ old: String, with new: String, in tags: [String]
+    ) -> [String] {
+        normalized(tags.map { $0 == old ? new : $0 })
+    }
+
+    static func removing(
+        _ removed: Set<String>, from tags: [String]
+    ) -> [String] {
+        normalized(tags).filter { !removed.contains($0) }
+    }
+}
+
 // MARK: - Bounded photo cache
 
 /// The one bounded in-memory cache shape for photo
@@ -481,9 +546,13 @@ enum TaskRepeatKind: String, Codable, CaseIterable, Identifiable, Equatable {
     case normalDays
     case restDays
     /// The days of one registered 過ごし方, named by
-    /// `RepeatSchedule.styleID`. 通常の日／休みの日 keep
-    /// their own kinds above; this kind is for the styles
-    /// added beyond those two.
+    /// `RepeatSchedule.styleID`: 通常の日, 休みの日 and
+    /// every added style are all held this one way. The
+    /// dedicated `normalDays` / `restDays` kinds above are
+    /// the older form, kept only so a value saved by an
+    /// older version (or an older backup) still decodes;
+    /// reading one converts it to this kind naming
+    /// 通常の日 / 休みの日.
     case dayStyle
     case weekdays
     case weekends
@@ -494,7 +563,11 @@ enum TaskRepeatKind: String, Codable, CaseIterable, Identifiable, Equatable {
     case monthlyLastNormalDay
     /// The nth day of one registered 過ごし方 in the month,
     /// and that style's last day of the month, named by
-    /// `RepeatSchedule.styleID` like `.dayStyle`.
+    /// `RepeatSchedule.styleID` like `.dayStyle`, for
+    /// 通常の日 and 休みの日 as well as added styles.
+    /// `monthlyNormalDay` / `monthlyLastNormalDay` above
+    /// are the older dedicated form, decoded the same way
+    /// as `normalDays` / `restDays`.
     case monthlyDayStyle
     case monthlyLastDayStyle
     case monthlyLastDay
@@ -528,7 +601,8 @@ enum TaskRepeatKind: String, Codable, CaseIterable, Identifiable, Equatable {
     }
 
     /// Kinds that name one registered 過ごし方 through
-    /// `RepeatSchedule.styleID`, beyond 通常の日／休みの日.
+    /// `RepeatSchedule.styleID`, 通常の日 and 休みの日
+    /// included.
     var isDayStyleKind: Bool {
         switch self {
         case .dayStyle, .monthlyDayStyle, .monthlyLastDayStyle:
@@ -567,6 +641,45 @@ enum TaskRepeatKind: String, Codable, CaseIterable, Identifiable, Equatable {
         default:
             return false
         }
+    }
+    /// The one conversion from the older dedicated
+    /// 通常の日 / 休みの日 kinds to the unified named-
+    /// 過ごし方 kinds, carrying the style id the
+    /// dedicated kind already meant. Every other kind
+    /// keeps its style id as it is (kept, like the
+    /// weekdays of a non-weekly kind, so switching back
+    /// restores the earlier choice). The days matched do
+    /// not change.
+    func unified(
+        styleID: String?
+    ) -> (kind: TaskRepeatKind, styleID: String?) {
+        switch self {
+        case .normalDays:
+            return (.dayStyle, DayKind.normal.rawValue)
+        case .restDays:
+            return (.dayStyle, DayKind.rest.rawValue)
+        case .monthlyNormalDay:
+            return (.monthlyDayStyle,
+                    DayKind.normal.rawValue)
+        case .monthlyLastNormalDay:
+            return (.monthlyLastDayStyle,
+                    DayKind.normal.rawValue)
+        default:
+            return (self, normalizedRepeatStyleID(styleID))
+        }
+    }
+
+    /// Whether this repeat names a 過ごし方 whose id is
+    /// this device's own (an added style, a deleted one,
+    /// or none chosen): such a repeat cannot be sent to
+    /// another device, whose ids differ. 通常の日 and
+    /// 休みの日 carry the same ids everywhere, so they
+    /// travel like any other repeat.
+    func namesDeviceLocalDayStyle(styleID: String?) -> Bool {
+        guard isDayStyleKind else { return false }
+        let styleID = normalizedRepeatStyleID(styleID)
+        return styleID != DayKind.normal.rawValue
+            && styleID != DayKind.rest.rawValue
     }
 }
 
@@ -737,8 +850,9 @@ func taskDayStyleName(styleID: String?) -> String? {
 
 /// One repeat choice, shared by the in-app repeat editor,
 /// the task import file and the Shortcuts action. The
-/// day-style kinds appear once per added 過ごし方, named by
-/// that style; every other kind appears once. Rows are the
+/// day-style kinds appear once per active 過ごし方
+/// (通常の日 and 休みの日 included), named by that style;
+/// every other kind appears once. Rows are the
 /// same choice when kind and style match, whatever label
 /// they were built with.
 struct TaskRepeatOption: Identifiable, Hashable {
@@ -773,68 +887,61 @@ struct TaskRepeatOption: Identifiable, Hashable {
         }
     }
 
-    /// The choices in the long-standing kind order, with
-    /// each added 過ごし方 (beyond 通常の日／休みの日,
-    /// which keep their own rows) placed after 休みの日
-    /// and its monthly rows after 通常の日の最後の日.
-    /// With no added style the rows are exactly the old
-    /// ones. A `current` choice naming a deleted, unknown
-    /// or built-in style keeps its own row, so an editor
+    /// The choices in the long-standing kind order. Every
+    /// active 過ごし方 -- 通常の日, 休みの日 and the added
+    /// styles alike -- appears in the same named-style
+    /// form: its own row after 毎日, and its ○日目 /
+    /// 最後の日 rows grouped by style in registration
+    /// order, which keeps the rows that already existed
+    /// in their relative order and puts 休みの日's new
+    /// monthly rows between 通常の日's and the added
+    /// styles'. A `current` choice naming a deleted or
+    /// unknown style keeps its own row, so an editor
     /// opening on it shows it as it is instead of
     /// rewriting it; outside routes pass no current row,
     /// so only choices that can be saved are offered.
     static func options(
         current: TaskRepeatOption? = nil
     ) -> [TaskRepeatOption] {
-        let addedStyles = DayStyleStore.activeAddedStyles()
-        var options: [TaskRepeatOption] = []
-        for kind in TaskRepeatKind.allCases
-        where !kind.isDayStyleKind {
+        let styles = DayStyleStore.activeStyles()
+        func styleOption(
+            _ kind: TaskRepeatKind, _ style: DayStyle
+        ) -> TaskRepeatOption {
+            TaskRepeatOption(
+                kind: kind, styleID: style.id,
+                label: label(kind: kind,
+                             styleName: style.name))
+        }
+        var options: [TaskRepeatOption] = [
+            TaskRepeatOption(kind: .once, styleID: nil,
+                             label: TaskRepeatKind.once.label),
+            TaskRepeatOption(kind: .daily, styleID: nil,
+                             label: TaskRepeatKind.daily.label)
+        ]
+        options += styles.map { styleOption(.dayStyle, $0) }
+        for kind in [TaskRepeatKind.weekdays, .weekends,
+                     .weekly, .monthly, .monthlyWeekday] {
             options.append(TaskRepeatOption(
                 kind: kind, styleID: nil, label: kind.label))
-            if kind == .restDays {
-                options += addedStyles.map { style in
-                    TaskRepeatOption(
-                        kind: .dayStyle, styleID: style.id,
-                        label: label(kind: .dayStyle,
-                                     styleName: style.name))
-                }
-            }
-            if kind == .monthlyLastNormalDay {
-                options += addedStyles.map { style in
-                    TaskRepeatOption(
-                        kind: .monthlyDayStyle,
-                        styleID: style.id,
-                        label: label(
-                            kind: .monthlyDayStyle,
-                            styleName: style.name))
-                }
-                options += addedStyles.map { style in
-                    TaskRepeatOption(
-                        kind: .monthlyLastDayStyle,
-                        styleID: style.id,
-                        label: label(
-                            kind: .monthlyLastDayStyle,
-                            styleName: style.name))
-                }
-            }
+        }
+        for style in styles {
+            options.append(
+                styleOption(.monthlyDayStyle, style))
+            options.append(
+                styleOption(.monthlyLastDayStyle, style))
+        }
+        for kind in [TaskRepeatKind.monthlyLastDay, .yearly,
+                     .everyDays, .everyWeeks] {
+            options.append(TaskRepeatOption(
+                kind: kind, styleID: nil, label: kind.label))
         }
         if let current, current.kind.isDayStyleKind,
            !options.contains(current) {
-            let anchorKinds: [TaskRepeatKind]
-            switch current.kind {
-            case .dayStyle:
-                anchorKinds = [.restDays, .dayStyle]
-            case .monthlyDayStyle:
-                anchorKinds = [.monthlyLastNormalDay,
-                               .monthlyDayStyle]
-            default:
-                anchorKinds = [.monthlyLastNormalDay,
-                               .monthlyDayStyle,
-                               .monthlyLastDayStyle]
-            }
+            // Keep the current row beside its own kind's
+            // rows, after the active styles' rows of that
+            // kind.
             let insertIndex = options.lastIndex {
-                anchorKinds.contains($0.kind)
+                $0.kind == current.kind
             }.map { $0 + 1 } ?? options.count
             options.insert(current, at: insertIndex)
         }
@@ -950,14 +1057,17 @@ struct RepeatSchedule: Codable, Equatable {
          startDay: Date = DayBoundary.current.logicalDate(for: Date()),
          hasScheduledDate: Bool? = nil,
          endDay: Date? = nil) {
-        self.kind = kind
+        // An older dedicated 通常の日 / 休みの日 kind
+        // reads as the unified named-過ごし方 form.
+        let unified = kind.unified(styleID: styleID)
+        self.kind = unified.kind
         self.weekdays = Array(Set(weekdays.filter {
             (1...7).contains($0)
         })).sorted()
         self.monthDay = min(max(monthDay, 1), 31)
         self.intervalValue = max(intervalValue, 1)
         self.yearMonth = yearMonth.map { min(max($0, 1), 12) }
-        self.styleID = normalizedRepeatStyleID(styleID)
+        self.styleID = unified.styleID
         self.normalDayShiftRaw = normalDayShift == .none
             ? nil : normalDayShift.rawValue
         self.startDay = Calendar.current.startOfDay(for: startDay)
@@ -997,6 +1107,9 @@ struct RepeatSchedule: Codable, Equatable {
         styleID = normalizedRepeatStyleID(container.tolerantOptional(
             String.self, forKey: .styleID,
             label: "繰り返しの過ごし方", recordMissing: false))
+        // An older save or backup in the dedicated
+        // 通常の日 / 休みの日 form reads unified.
+        (kind, styleID) = kind.unified(styleID: styleID)
         normalDayShiftRaw = container.tolerantOptional(
             String.self, forKey: .normalDayShiftRaw,
             label: "繰り返しの通常の日へのずらし",
@@ -1103,7 +1216,18 @@ struct RepeatSchedule: Codable, Equatable {
 
 struct TaskDefinition: Identifiable, Codable, Equatable {
     var id: UUID
-    var tag: String
+    /// Every task tag on this task, in tag-list order
+    /// wherever that order was known when they were set.
+    /// Empty means タグなし.
+    var tags: [String]
+    /// The first tag, as older versions and the single-tag
+    /// entrances (a Shortcut / link naming one tag) read
+    /// and write it. Setting it replaces the combination
+    /// with that one tag (or none).
+    var tag: String {
+        get { tags.first ?? "" }
+        set { tags = TaskTags.normalized(newValue) }
+    }
     var text: String
     var memo: String
     /// Notification start time within the logical day.
@@ -1196,7 +1320,8 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
     var deletedAt: Date? = nil
 
     init(id: UUID = UUID(),
-         tag: String,
+         tag: String = "",
+         tags: [String]? = nil,
          text: String,
          memo: String = "",
          hour: Int = 9,
@@ -1227,19 +1352,21 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
          shortcutName: String? = nil,
          deletedAt: Date? = nil) {
         self.id = id
-        self.tag = tag
+        self.tags = TaskTags.normalized(tags ?? [tag])
         self.text = text
         self.memo = memo
         self.hour = min(max(hour, 0), 23)
         self.minute = min(max(minute, 0), 59)
-        self.repeatKind = repeatKind
+        let unified = repeatKind.unified(
+            styleID: repeatStyleID)
+        self.repeatKind = unified.kind
         self.weekdays = Array(Set(weekdays.filter { (1...7).contains($0) })).sorted()
         self.monthDay = min(max(monthDay, 1), 31)
         self.intervalValue = max(intervalValue, 1)
         self.yearMonth = yearMonth.map { min(max($0, 1), 12) }
         self.normalDayShiftRaw = normalDayShift == .none
             ? nil : normalDayShift.rawValue
-        self.repeatStyleID = normalizedRepeatStyleID(repeatStyleID)
+        self.repeatStyleID = unified.styleID
         self.startDay = Calendar.current.startOfDay(for: startDay)
         self.hasScheduledDate = hasScheduledDate
         self.endDay = endDay.map { Calendar.current.startOfDay(for: $0) }
@@ -1266,7 +1393,7 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, tag, text, memo, hour, minute, repeatKind, weekdays
+        case id, tag, tags, text, memo, hour, minute, repeatKind, weekdays
         case monthDay, intervalValue, yearMonth, normalDayShiftRaw
         case repeatStyleID
         case startDay, hasScheduledDate, endDay, isEnabled, createdAt
@@ -1285,8 +1412,19 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = container.tolerant(UUID.self, forKey: .id,
                                 default: UUID(), label: "タスク定義のID")
-        tag = container.tolerant(String.self, forKey: .tag,
-                                 default: "", label: "タスク定義のタグ")
+        // `tags` is the combination; older data and older
+        // backups carry only the single `tag`, read as a
+        // one-tag combination. A recorded empty `tags`
+        // means タグなし even if a stale `tag` rides along.
+        if let decoded = container.tolerantOptionalArray(
+            String.self, forKey: .tags,
+            label: "タスク定義のタグ", recordMissing: false) {
+            tags = TaskTags.normalized(decoded)
+        } else {
+            tags = TaskTags.normalized(container.tolerant(
+                String.self, forKey: .tag,
+                default: "", label: "タスク定義のタグ"))
+        }
         text = container.tolerant(String.self, forKey: .text,
                                   default: "", label: "タスク定義の名前")
         memo = container.tolerant(String.self, forKey: .memo,
@@ -1319,6 +1457,8 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
                 String.self, forKey: .repeatStyleID,
                 label: "タスク定義の繰り返しの過ごし方",
                 recordMissing: false))
+        (repeatKind, repeatStyleID) = repeatKind.unified(
+            styleID: repeatStyleID)
         startDay = Calendar.current.startOfDay(for: container.tolerant(
             Date.self, forKey: .startDay, default: Date(), label: "タスク定義の開始日"))
         hasScheduledDate = container.tolerantOptional(
@@ -1374,6 +1514,62 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
         deletedAt = container.tolerantOptional(
             Date.self, forKey: .deletedAt,
             label: "タスク定義の削除日時", recordMissing: false)
+    }
+
+    /// Writes the combination as `tags` and its first
+    /// entry as the single `tag`, so a backup or payload
+    /// written here still reads in an older version as
+    /// that one tag (the topmost, where the order was
+    /// kept) instead of failing to read.
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(tag, forKey: .tag)
+        try container.encode(tags, forKey: .tags)
+        try container.encode(text, forKey: .text)
+        try container.encode(memo, forKey: .memo)
+        try container.encode(hour, forKey: .hour)
+        try container.encode(minute, forKey: .minute)
+        try container.encode(repeatKind, forKey: .repeatKind)
+        try container.encode(weekdays, forKey: .weekdays)
+        try container.encode(monthDay, forKey: .monthDay)
+        try container.encode(intervalValue, forKey: .intervalValue)
+        try container.encodeIfPresent(yearMonth, forKey: .yearMonth)
+        try container.encodeIfPresent(
+            normalDayShiftRaw, forKey: .normalDayShiftRaw)
+        try container.encodeIfPresent(
+            repeatStyleID, forKey: .repeatStyleID)
+        try container.encode(startDay, forKey: .startDay)
+        try container.encodeIfPresent(
+            hasScheduledDate, forKey: .hasScheduledDate)
+        try container.encodeIfPresent(endDay, forKey: .endDay)
+        try container.encode(isEnabled, forKey: .isEnabled)
+        try container.encode(createdAt, forKey: .createdAt)
+        try container.encodeIfPresent(
+            estimateMinutes, forKey: .estimateMinutes)
+        try container.encodeIfPresent(
+            lastActualSeconds, forKey: .lastActualSeconds)
+        try container.encodeIfPresent(
+            skipNextIfPendingExists,
+            forKey: .skipNextIfPendingExists)
+        try container.encodeIfPresent(
+            originDefinitionID, forKey: .originDefinitionID)
+        try container.encodeIfPresent(
+            skippedScheduledDays, forKey: .skippedScheduledDays)
+        try container.encodeIfPresent(
+            hasStartTime, forKey: .hasStartTime)
+        try container.encodeIfPresent(
+            deadlineKindRaw, forKey: .deadlineKindRaw)
+        try container.encodeIfPresent(
+            deadlineHour, forKey: .deadlineHour)
+        try container.encodeIfPresent(
+            deadlineMinute, forKey: .deadlineMinute)
+        try container.encodeIfPresent(autoExpire, forKey: .autoExpire)
+        try container.encodeIfPresent(
+            photoFileName, forKey: .photoFileName)
+        try container.encodeIfPresent(
+            shortcutName, forKey: .shortcutName)
+        try container.encodeIfPresent(deletedAt, forKey: .deletedAt)
     }
 
     /// Existing definitions without the stored setting default to on.
@@ -1613,7 +1809,24 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
     /// backups) decode as following the definition. A nil override
     /// means "use the definition value" for that item.
     var overrideText: String?
-    var overrideTag: String?
+    /// This occurrence's own tag combination, when it
+    /// differs from the definition's. Nil follows the
+    /// definition; an empty array is a real override
+    /// (タグなし this time).
+    var overrideTags: [String]?
+    /// The first overridden tag, as older versions read
+    /// it: nil follows the definition, "" is タグなし.
+    var overrideTag: String? {
+        get {
+            guard let overrideTags else { return nil }
+            return overrideTags.first ?? ""
+        }
+        set {
+            overrideTags = newValue.map {
+                TaskTags.normalized($0)
+            }
+        }
+    }
     var overrideHasStartTime: Bool?
     var overrideHour: Int?
     var overrideMinute: Int?
@@ -1710,6 +1923,7 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
          postponedToDay: Date? = nil,
          overrideText: String? = nil,
          overrideTag: String? = nil,
+         overrideTags: [String]? = nil,
          overrideHasStartTime: Bool? = nil,
          overrideHour: Int? = nil,
          overrideMinute: Int? = nil,
@@ -1746,7 +1960,9 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
             Calendar.current.startOfDay(for: $0)
         }
         self.overrideText = overrideText
-        self.overrideTag = overrideTag
+        self.overrideTags = overrideTags.map {
+            TaskTags.normalized($0)
+        } ?? overrideTag.map { TaskTags.normalized($0) }
         self.overrideHasStartTime = overrideHasStartTime
         self.overrideHour = overrideHour.map { min(max($0, 0), 23) }
         self.overrideMinute = overrideMinute.map { min(max($0, 0), 59) }
@@ -1779,7 +1995,7 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
 
     /// Whether any per-occurrence override is stored.
     var hasOverrides: Bool {
-        overrideText != nil || overrideTag != nil
+        overrideText != nil || overrideTags != nil
             || overrideHasStartTime != nil || overrideHour != nil
             || overrideMinute != nil || overrideEstimateSet != nil
             || overrideEstimateMinutes != nil || overrideDeadlineSet != nil
@@ -1793,7 +2009,7 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
     /// Drops every per-occurrence override, back to the definition.
     mutating func clearOverrides() {
         overrideText = nil
-        overrideTag = nil
+        overrideTags = nil
         overrideHasStartTime = nil
         overrideHour = nil
         overrideMinute = nil
@@ -1816,7 +2032,7 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         case completedAt, skippedAt, startedAt, actualSeconds
         case actualStartedAt
         case expiredAt, postponedToDay
-        case overrideText, overrideTag, overrideHasStartTime
+        case overrideText, overrideTag, overrideTags, overrideHasStartTime
         case overrideHour, overrideMinute, overrideEstimateSet
         case overrideEstimateMinutes, overrideDeadlineSet
         case overrideDeadlineKindRaw, overrideDeadlineHour
@@ -1871,9 +2087,18 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         overrideText = container.tolerantOptional(
             String.self, forKey: .overrideText, label: "タスク回の今回分の名前",
             recordMissing: false)
-        overrideTag = container.tolerantOptional(
-            String.self, forKey: .overrideTag, label: "タスク回の今回分のタグ",
-            recordMissing: false)
+        if let decoded = container.tolerantOptionalArray(
+            String.self, forKey: .overrideTags,
+            label: "タスク回の今回分のタグ", recordMissing: false) {
+            overrideTags = TaskTags.normalized(decoded)
+        } else {
+            overrideTags = container.tolerantOptional(
+                String.self, forKey: .overrideTag,
+                label: "タスク回の今回分のタグ",
+                recordMissing: false).map {
+                    TaskTags.normalized($0)
+                }
+        }
         overrideHasStartTime = container.tolerantOptional(
             Bool.self, forKey: .overrideHasStartTime,
             label: "タスク回の今回分の開始時間の有無", recordMissing: false)
@@ -1940,6 +2165,76 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         overrideHasScheduledDate = container.tolerantOptional(
             Bool.self, forKey: .overrideHasScheduledDate,
             label: "タスク回の日付の有無", recordMissing: false)
+    }
+
+    /// Writes the overridden combination as
+    /// `overrideTags` and its first entry as the single
+    /// `overrideTag` older versions read ("" for a
+    /// タグなし override, absent when following the
+    /// definition).
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(definitionID, forKey: .definitionID)
+        try container.encode(scheduledDay, forKey: .scheduledDay)
+        try container.encode(status, forKey: .status)
+        try container.encode(extraMemo, forKey: .extraMemo)
+        try container.encodeIfPresent(completedAt, forKey: .completedAt)
+        try container.encodeIfPresent(skippedAt, forKey: .skippedAt)
+        try container.encodeIfPresent(startedAt, forKey: .startedAt)
+        try container.encodeIfPresent(
+            actualSeconds, forKey: .actualSeconds)
+        try container.encodeIfPresent(
+            actualStartedAt, forKey: .actualStartedAt)
+        try container.encodeIfPresent(expiredAt, forKey: .expiredAt)
+        try container.encodeIfPresent(
+            postponedToDay, forKey: .postponedToDay)
+        try container.encodeIfPresent(
+            overrideText, forKey: .overrideText)
+        try container.encodeIfPresent(overrideTag, forKey: .overrideTag)
+        try container.encodeIfPresent(
+            overrideTags, forKey: .overrideTags)
+        try container.encodeIfPresent(
+            overrideHasStartTime, forKey: .overrideHasStartTime)
+        try container.encodeIfPresent(overrideHour, forKey: .overrideHour)
+        try container.encodeIfPresent(
+            overrideMinute, forKey: .overrideMinute)
+        try container.encodeIfPresent(
+            overrideEstimateSet, forKey: .overrideEstimateSet)
+        try container.encodeIfPresent(
+            overrideEstimateMinutes, forKey: .overrideEstimateMinutes)
+        try container.encodeIfPresent(
+            overrideDeadlineSet, forKey: .overrideDeadlineSet)
+        try container.encodeIfPresent(
+            overrideDeadlineKindRaw, forKey: .overrideDeadlineKindRaw)
+        try container.encodeIfPresent(
+            overrideDeadlineHour, forKey: .overrideDeadlineHour)
+        try container.encodeIfPresent(
+            overrideDeadlineMinute, forKey: .overrideDeadlineMinute)
+        try container.encodeIfPresent(
+            overrideAutoExpire, forKey: .overrideAutoExpire)
+        try container.encodeIfPresent(
+            isManuallyCreated, forKey: .isManuallyCreated)
+        try container.encodeIfPresent(
+            actualCalendarDay, forKey: .actualCalendarDay)
+        try container.encodeIfPresent(
+            finishedLogicalDay, forKey: .finishedLogicalDay)
+        try container.encodeIfPresent(
+            overrideMemo, forKey: .overrideMemo)
+        try container.encodeIfPresent(
+            overrideShortcutName, forKey: .overrideShortcutName)
+        try container.encodeIfPresent(
+            frozenVersionID, forKey: .frozenVersionID)
+        try container.encodeIfPresent(
+            overridePhotoSet, forKey: .overridePhotoSet)
+        try container.encodeIfPresent(
+            overridePhotoFileName, forKey: .overridePhotoFileName)
+        try container.encodeIfPresent(
+            hasFinishedBefore, forKey: .hasFinishedBefore)
+        try container.encodeIfPresent(
+            pausedCompletion, forKey: .pausedCompletion)
+        try container.encodeIfPresent(
+            overrideHasScheduledDate, forKey: .overrideHasScheduledDate)
     }
 
     /// Whether this occurrence has a date, judged with the
@@ -2046,7 +2341,13 @@ struct EffectiveTaskValues: Equatable {
     var storedDeadlineMinute: Int?
     var storedAutoExpires: Bool
     var text: String
-    var tag: String
+    /// Every task tag this occurrence carries; empty is
+    /// タグなし. The one combination list, counts,
+    /// notifications, badge and every other surface judge.
+    var tags: [String]
+    /// The first tag, for the places that show or hand
+    /// over a single name.
+    var tag: String { tags.first ?? "" }
     var memo: String
     var hasStartTime: Bool
     var hour: Int
@@ -2065,7 +2366,7 @@ struct EffectiveTaskValues: Equatable {
         hasScheduledDate = occurrence?.hasScheduledDate(
             definition: definition) ?? !definition.isDatelessOneOff
         text = occurrence?.overrideText ?? definition.text
-        tag = occurrence?.overrideTag ?? definition.tag
+        tags = occurrence?.overrideTags ?? definition.tags
         if let overrideMemo = occurrence?.overrideMemo {
             // An empty override memo is a real value (no memo).
             memo = overrideMemo
@@ -2178,7 +2479,7 @@ struct EffectiveTaskValues: Equatable {
 /// deadline kind and time, automatic expiry, memo, shortcut
 /// name / URL, and the day the occurrence belongs to.
 typealias TaskOccurrenceEditValues = (
-    text: String, tag: String, hasStartTime: Bool,
+    text: String, tags: [String], hasStartTime: Bool,
     hour: Int, minute: Int, estimateMinutes: Int?,
     deadlineKind: TaskDeadlineKind, deadlineHour: Int?,
     deadlineMinute: Int?, autoExpire: Bool, memo: String,
@@ -2245,7 +2546,9 @@ struct TaskCardData: Identifiable, Equatable {
         let values = effective
         var copy = definition
         copy.text = values.text
-        copy.tag = validTags.contains(values.tag) ? values.tag : ""
+        copy.tags = TaskTags.ordered(
+            values.tags.filter { validTags.contains($0) },
+            by: validTags)
         copy.memo = values.memo
         // The stored start time / deadline travel even while
         // dateless, so they come back when a date is entered.
@@ -2354,7 +2657,14 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
     var id: UUID
     /// Name shown in the template list. Defaults to the task text.
     var name: String
-    var tag: String
+    /// Every task tag a task made from this template
+    /// starts with; empty is タグなし.
+    var tags: [String]
+    /// The first tag, as older versions read it.
+    var tag: String {
+        get { tags.first ?? "" }
+        set { tags = TaskTags.normalized(newValue) }
+    }
     /// Default task text filled in when the template is picked.
     var text: String
     var memo: String
@@ -2398,7 +2708,8 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
 
     init(id: UUID = UUID(),
          name: String,
-         tag: String,
+         tag: String = "",
+         tags: [String]? = nil,
          text: String,
          memo: String = "",
          hour: Int = 9,
@@ -2423,19 +2734,21 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
          hasScheduledDate: Bool? = nil) {
         self.id = id
         self.name = name
-        self.tag = tag
+        self.tags = TaskTags.normalized(tags ?? [tag])
         self.text = text
         self.memo = memo
         self.hour = min(max(hour, 0), 23)
         self.minute = min(max(minute, 0), 59)
-        self.repeatKind = repeatKind
+        let unified = repeatKind.unified(
+            styleID: repeatStyleID)
+        self.repeatKind = unified.kind
         self.weekdays = Array(Set(weekdays.filter { (1...7).contains($0) })).sorted()
         self.monthDay = min(max(monthDay, 1), 31)
         self.intervalValue = max(intervalValue, 1)
         self.yearMonth = yearMonth.map { min(max($0, 1), 12) }
         self.normalDayShiftRaw = normalDayShift == .none
             ? nil : normalDayShift.rawValue
-        self.repeatStyleID = normalizedRepeatStyleID(repeatStyleID)
+        self.repeatStyleID = unified.styleID
         self.estimateMinutes = estimateMinutes.map { min(max($0, 0), 1440) }
         self.skipNextIfPendingExists = skipNextIfPendingExists
         self.photoFileName = photoFileName
@@ -2455,7 +2768,7 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
     init(name: String, from definition: TaskDefinition) {
         self.init(
             name: name,
-            tag: definition.tag,
+            tags: definition.tags,
             text: definition.text,
             memo: definition.memo,
             hour: definition.hour,
@@ -2481,7 +2794,7 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, tag, text, memo, hour, minute, repeatKind
+        case id, name, tag, tags, text, memo, hour, minute, repeatKind
         case weekdays, monthDay, intervalValue, yearMonth, normalDayShiftRaw
         case repeatStyleID, estimateMinutes
         case skipNextIfPendingExists, hasStartTime, deadlineKindRaw
@@ -2500,8 +2813,15 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
                                 default: UUID(), label: "テンプレートのID")
         name = container.tolerant(String.self, forKey: .name,
                                   default: "", label: "テンプレートの名前")
-        tag = container.tolerant(String.self, forKey: .tag,
-                                 default: "", label: "テンプレートのタグ")
+        if let decoded = container.tolerantOptionalArray(
+            String.self, forKey: .tags,
+            label: "テンプレートのタグ", recordMissing: false) {
+            tags = TaskTags.normalized(decoded)
+        } else {
+            tags = TaskTags.normalized(container.tolerant(
+                String.self, forKey: .tag,
+                default: "", label: "テンプレートのタグ"))
+        }
         text = container.tolerant(String.self, forKey: .text,
                                   default: "", label: "テンプレートのタスク名")
         memo = container.tolerant(String.self, forKey: .memo,
@@ -2534,6 +2854,8 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
                 String.self, forKey: .repeatStyleID,
                 label: "テンプレートの繰り返しの過ごし方",
                 recordMissing: false))
+        (repeatKind, repeatStyleID) = repeatKind.unified(
+            styleID: repeatStyleID)
         estimateMinutes = container.tolerantOptionalInt(
             forKey: .estimateMinutes, label: "テンプレートの目安時間",
             range: 0...1440)
@@ -2570,6 +2892,50 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
                                        default: Date(), label: "テンプレートの作成日時")
     }
 
+    /// Writes the combination as `tags` and its first
+    /// entry as the single `tag` older versions read.
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(name, forKey: .name)
+        try container.encode(tag, forKey: .tag)
+        try container.encode(tags, forKey: .tags)
+        try container.encode(text, forKey: .text)
+        try container.encode(memo, forKey: .memo)
+        try container.encode(hour, forKey: .hour)
+        try container.encode(minute, forKey: .minute)
+        try container.encode(repeatKind, forKey: .repeatKind)
+        try container.encode(weekdays, forKey: .weekdays)
+        try container.encode(monthDay, forKey: .monthDay)
+        try container.encode(intervalValue, forKey: .intervalValue)
+        try container.encodeIfPresent(yearMonth, forKey: .yearMonth)
+        try container.encodeIfPresent(
+            normalDayShiftRaw, forKey: .normalDayShiftRaw)
+        try container.encodeIfPresent(
+            repeatStyleID, forKey: .repeatStyleID)
+        try container.encodeIfPresent(
+            estimateMinutes, forKey: .estimateMinutes)
+        try container.encodeIfPresent(
+            skipNextIfPendingExists,
+            forKey: .skipNextIfPendingExists)
+        try container.encodeIfPresent(
+            hasStartTime, forKey: .hasStartTime)
+        try container.encodeIfPresent(
+            deadlineKindRaw, forKey: .deadlineKindRaw)
+        try container.encodeIfPresent(
+            deadlineHour, forKey: .deadlineHour)
+        try container.encodeIfPresent(
+            deadlineMinute, forKey: .deadlineMinute)
+        try container.encodeIfPresent(autoExpire, forKey: .autoExpire)
+        try container.encodeIfPresent(
+            photoFileName, forKey: .photoFileName)
+        try container.encodeIfPresent(
+            shortcutName, forKey: .shortcutName)
+        try container.encodeIfPresent(
+            hasScheduledDate, forKey: .hasScheduledDate)
+        try container.encode(createdAt, forKey: .createdAt)
+    }
+
     var skipsNextIfPendingExists: Bool { skipNextIfPendingExists ?? true }
 
     var hasStartTimeValue: Bool { hasStartTime ?? true }
@@ -2604,7 +2970,7 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
 
     /// One-line summary for the template list, e.g. "仕事・平日 9:00・目安30分".
     var summaryText: String {
-        var parts = [tag, repeatText]
+        var parts = [tags.joined(separator: "・"), repeatText]
         let datelessOneOff = repeatKind == .once && !hasScheduledDateValue
         if hasStartTimeValue, !datelessOneOff { parts.append(timeText) }
         switch datelessOneOff ? .none : deadlineKind {
@@ -2654,11 +3020,20 @@ struct TaskAddParameters {
     /// (the receipt day stays as its anchor). This replaces
     /// the old "omitted means today" reading.
     var scheduledDay: Date?
-    /// Tag name as specified. Nil means unspecified, which uses the
-    /// first task tag like the ordinary add screen. A specified tag
-    /// that does not exist as a task tag is ignored and the task is
-    /// added with no tag; no new tag is created.
+    /// One tag name as specified (a Shortcut, or the
+    /// single `tag` of a link). Nil means unspecified,
+    /// which adds the task with no tag, like the
+    /// ordinary add screen. A specified tag that does
+    /// not exist as a task tag is ignored and the task
+    /// is added with no tag; no new tag is created.
     var tag: String?
+    /// The whole tag combination a send link carries.
+    /// When present it decides the tags (each name the
+    /// receiving side does not hold as a task tag is
+    /// dropped, and no new tag is created); the single
+    /// `tag` beside it is the first of the combination,
+    /// for an older version reading the same link.
+    var tags: [String]?
     var deadlineKind: TaskDeadlineKind = .none
     var deadlineHour: Int?
     var deadlineMinute: Int?
@@ -2673,9 +3048,10 @@ struct TaskAddParameters {
     /// scheduled day's month is used.
     var yearMonth: Int?
     var normalDayShift: TaskNormalDayShift = .none
-    /// The 過ごし方 id for a day-style repeat. Nil means
-    /// unspecified, so such a repeat names no style and
-    /// lands on no day, like one saved without a choice.
+    /// The 過ごし方 id for a day-style repeat, 通常の日
+    /// and 休みの日 included. Nil means unspecified, so
+    /// such a repeat names no style and lands on no day,
+    /// like one saved without a choice.
     var repeatStyleID: String?
     var endDay: Date?
     /// Start time within the scheduled day. Nil means no start time.
@@ -2712,6 +3088,9 @@ struct TaskAddParameters {
         estimateMinutes = values["estimate"].flatMap(Int.init)
         scheduledDay = values["date"].flatMap(Self.parseDay)
         tag = values["tag"]
+        let tagItems = items.filter { $0.name == "tags" }
+            .compactMap(\.value)
+        tags = tagItems.isEmpty ? nil : tagItems
         if let deadline = values["deadline"] {
             switch deadline {
             case "none", "":
@@ -2751,6 +3130,10 @@ struct TaskAddParameters {
         }
         skipNextIfPendingExists =
             Self.parseBool(values["skipNextIfPending"]) ?? true
+        // An older link naming 通常の日 / 休みの日 by its
+        // dedicated kind reads as the unified form.
+        (repeatKind, repeatStyleID) = repeatKind.unified(
+            styleID: repeatStyleID)
     }
 
     init() {}
@@ -2759,12 +3142,13 @@ struct TaskAddParameters {
     /// inverse of `init?(url:)` above: the same keys, with
     /// a value left out only where the parser's default
     /// already means the same thing. A specified empty tag
-    /// is written as `tag=` so it stays "no tag" instead
-    /// of becoming the first task tag. The 過ごし方 id is
-    /// never written:
-    /// it names a style on this device only, so a link
-    /// carrying it would land on no day elsewhere (the
-    /// sending screen refuses day-style repeats instead).
+    /// is written as `tag=` so it stays "no tag" on the
+    /// receiving side too. The 過ごし方 id is written
+    /// only for 通常の日 / 休みの日, whose ids are the
+    /// same on every device; an added style's id names a
+    /// style on this device only, so a link carrying it
+    /// would land on no day elsewhere (the sending screen
+    /// refuses those repeats instead).
     func linkURL() -> URL? {
         var items: [URLQueryItem] = [
             URLQueryItem(name: "title", value: title)
@@ -2782,6 +3166,13 @@ struct TaskAddParameters {
         }
         if let tag {
             items.append(URLQueryItem(name: "tag", value: tag))
+        }
+        // The whole combination, one `tags` item each,
+        // beside the single `tag` above: a version that
+        // knows combinations reads these, an older one
+        // ignores them and keeps the single first tag.
+        for name in tags ?? [] {
+            items.append(URLQueryItem(name: "tags", value: name))
         }
         switch deadlineKind {
         case .none:
@@ -2802,6 +3193,13 @@ struct TaskAddParameters {
         if repeatKind != .once {
             items.append(URLQueryItem(
                 name: "repeat", value: repeatKind.rawValue))
+        }
+        if repeatKind.isDayStyleKind,
+           let repeatStyleID,
+           repeatStyleID == DayKind.normal.rawValue
+            || repeatStyleID == DayKind.rest.rawValue {
+            items.append(URLQueryItem(
+                name: "styleID", value: repeatStyleID))
         }
         if !weekdays.isEmpty {
             items.append(URLQueryItem(
@@ -2884,18 +3282,21 @@ struct TaskAddParameters {
         }
     }
 
-    /// Builds the definition, resolving the tag against the
-    /// existing task tags in category order.
+    /// Builds the definition, resolving the tags against
+    /// the existing task tags in category order. Only
+    /// names held as task tags here are attached, in
+    /// this side's tag-list order; a missing or normal
+    /// tag is dropped and no new tag is created.
+    /// Unspecified tags mean タグなし.
     func makeDefinition(taskTagsInOrder: [String], now: Date = Date()) -> TaskDefinition {
-        let resolvedTag: String
-        if let tag {
-            let name = tag.trimmingCharacters(in: .whitespacesAndNewlines)
-            // A specified tag that is not an existing task tag is
-            // ignored: no tag, and no new tag is created.
-            resolvedTag = taskTagsInOrder.contains(name) ? name : ""
-        } else {
-            resolvedTag = taskTagsInOrder.first ?? ""
-        }
+        let specified = tags ?? tag.map { [$0] } ?? []
+        let resolvedTags = TaskTags.ordered(
+            specified.filter {
+                taskTagsInOrder.contains(
+                    $0.trimmingCharacters(
+                        in: .whitespacesAndNewlines))
+            },
+            by: taskTagsInOrder)
         // Outside parameters are validated before they become a
         // task: lengths are capped, numbers are clamped to sane
         // ranges, and dates are kept within ten years either way.
@@ -2931,7 +3332,7 @@ struct TaskAddParameters {
         }
         let resolvedMonthDay = monthDay ?? calendar.component(.day, from: today)
         return TaskDefinition(
-            tag: resolvedTag,
+            tags: resolvedTags,
             text: String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200)),
             memo: String(memo.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2000)),
             hour: startHour.map { min(max($0, 0), 23) }
@@ -2968,9 +3369,11 @@ struct TaskAddParameters {
 /// the same from the repeating list's long-press menu.
 /// The link carries the definition's own values; the
 /// occurrence entrance then overwrites the fields this
-/// occurrence changed. A day-style repeat cannot be
-/// sent: its 過ごし方 id names a style on this device
-/// only, so the reason is shown instead. The photo and
+/// occurrence changed. A repeat naming an added
+/// 過ごし方 cannot be sent: its id names a style on this
+/// device only, so the reason is shown instead. 通常の日
+/// and 休みの日 repeats travel in the same named-style
+/// form, their ids being the same everywhere. The photo and
 /// the shortcut name never travel. An end day already
 /// past is left out, so the repeat starts usable on the
 /// other side instead of already ended; the start day
@@ -2979,6 +3382,7 @@ struct TaskAddParameters {
 enum TaskSendLink {
     static func parameters(
         for definition: TaskDefinition,
+        tagOrder: [String] = [],
         now: Date = Date()
     ) -> TaskAddParameters {
         var parameters = TaskAddParameters()
@@ -2988,9 +3392,16 @@ enum TaskSendLink {
         parameters.estimateMinutes = definition.estimateMinutes
         parameters.scheduledDay = definition.hasScheduledDateValue
             ? definition.startDay : nil
-        // Specified even when empty, so a tagless task
-        // stays tagless instead of taking the first tag.
-        parameters.tag = definition.tag
+        // The whole combination travels, in tag-list
+        // order where the caller knows it, so the single
+        // `tag` an older version reads is the topmost
+        // one. Specified even when empty, so a tagless
+        // task stays tagless.
+        let orderedTags = tagOrder.isEmpty
+            ? definition.tags
+            : TaskTags.ordered(definition.tags, by: tagOrder)
+        parameters.tags = orderedTags
+        parameters.tag = orderedTags.first ?? ""
         parameters.deadlineKind = definition.deadlineKind
         if definition.deadlineKind == .time {
             parameters.deadlineHour = definition.deadlineHour
@@ -3000,6 +3411,7 @@ enum TaskSendLink {
             definition.deadlineKind != .none
             && definition.autoExpires
         parameters.repeatKind = definition.repeatKind
+        parameters.repeatStyleID = definition.repeatStyleID
         parameters.weekdays = definition.weekdays
         parameters.monthDay = definition.monthDay
         parameters.intervalValue = definition.intervalValue
@@ -3020,14 +3432,18 @@ enum TaskSendLink {
     }
 
     /// The link text for a definition, or nil when this
-    /// repeat cannot be sent (a day-style repeat).
+    /// repeat cannot be sent (it names an added
+    /// 過ごし方, whose id is this device's own).
     static func linkText(
-        for definition: TaskDefinition
+        for definition: TaskDefinition,
+        tagOrder: [String] = []
     ) -> String? {
-        guard !definition.repeatKind.isDayStyleKind else {
+        guard !definition.repeatKind
+            .namesDeviceLocalDayStyle(
+                styleID: definition.repeatStyleID) else {
             return nil
         }
-        return parameters(for: definition)
+        return parameters(for: definition, tagOrder: tagOrder)
             .linkURL()?.absoluteString
     }
 }
@@ -3636,12 +4052,13 @@ final class TaskStore: ObservableObject {
             seenVersionIDs.insert($0.id).inserted
         }
         for index in state.versions.indices {
-            // The frozen tag name is the snapshot; the
-            // definition inside the version shows that name
-            // even if a later rename touched the copy, and
-            // deletion time is state, not version content.
-            state.versions[index].definition.tag =
-                state.versions[index].tagName
+            // The frozen tag names are the snapshot; the
+            // definition inside the version shows those
+            // names even if a later rename touched the
+            // copy, and deletion time is state, not
+            // version content.
+            state.versions[index].definition.tags =
+                state.versions[index].tagNames
             state.versions[index].definition.id =
                 state.versions[index].definitionID
             state.versions[index].definition.deletedAt = nil
@@ -3664,7 +4081,7 @@ final class TaskStore: ObservableObject {
             } else {
                 state.deletedDefinitions.append(TaskDefinition(
                     id: occurrence.definitionID,
-                    tag: occurrence.overrideTag ?? "",
+                    tags: occurrence.overrideTags ?? [],
                     text: occurrence.overrideText ?? "",
                     repeatKind: .once,
                     startDay: occurrence.scheduledDay,
@@ -3731,9 +4148,13 @@ final class TaskStore: ObservableObject {
         var content = definition
         content.deletedAt = nil
         if let existing = state.versions.first(where: {
-            $0.definitionID == content.id
-                && $0.tagName == content.tag
-                && $0.definition == content
+            guard $0.definitionID == content.id,
+                  TaskTags.sameCombination(
+                      $0.tagNames, content.tags)
+            else { return false }
+            var comparable = content
+            comparable.tags = $0.definition.tags
+            return $0.definition == comparable
         }) {
             return existing.id
         }
@@ -4050,8 +4471,8 @@ final class TaskStore: ObservableObject {
     }
 
     /// Task tags in category order, from the stored categories and
-    /// tag kinds. Used to resolve a parameter-specified tag and to
-    /// pick the first task tag when none is specified.
+    /// tag kinds. Used to resolve parameter-specified tags: only
+    /// ones that exist here as task tags are attached.
     private nonisolated static func storedTaskTags(state: State? = nil) -> [String] {
         // Categories live in SQLite now; the link data is the
         // same list the screens show, deleted tags excluded.
@@ -4078,8 +4499,8 @@ final class TaskStore: ObservableObject {
         let definition = parameters.makeDefinition(
             taskTagsInOrder: storedTaskTags(state: state), now: date)
         state.definitions.append(definition)
-        if !definition.tag.isEmpty {
-            state.tagKinds[definition.tag] = .task
+        for name in definition.tags {
+            state.tagKinds[name] = .task
         }
         _ = generateInState(&state, boundary: DayBoundary.current, now: date)
         saveState(state)
@@ -4118,12 +4539,35 @@ final class TaskStore: ObservableObject {
                 templatePhotoData[template.id.uuidString] = data
             }
         }
+        // Combinations travel in tag-list order, so the
+        // single `tag` an older version reads from this
+        // backup is the topmost tag of each combination.
+        let tagOrder = CoreDatabase.loadLinkData().categories
+        func ordered(_ definition: TaskDefinition)
+            -> TaskDefinition {
+            var copy = definition
+            copy.tags = TaskTags.ordered(
+                definition.tags, by: tagOrder)
+            return copy
+        }
         return TaskBackup(
             tagKinds: tagKinds,
-            definitions: definitions,
-            occurrences: occurrences,
+            definitions: definitions.map(ordered),
+            occurrences: occurrences.map { occurrence in
+                var copy = occurrence
+                if let override = copy.overrideTags {
+                    copy.overrideTags = TaskTags.ordered(
+                        override, by: tagOrder)
+                }
+                return copy
+            },
             photoDataByDefinitionID: photoData.isEmpty ? nil : photoData,
-            templates: templates.isEmpty ? nil : templates,
+            templates: templates.isEmpty ? nil : templates.map {
+                var copy = $0
+                copy.tags = TaskTags.ordered(
+                    $0.tags, by: tagOrder)
+                return copy
+            },
             templatePhotoDataByTemplateID: templatePhotoData.isEmpty ? nil : templatePhotoData,
             definitionArchive: exportDefinitionArchiveBackup()
         )
@@ -4150,9 +4594,21 @@ final class TaskStore: ObservableObject {
                 photoData[fileName] = data
             }
         }
+        let tagOrder = CoreDatabase.loadLinkData().categories
         return TaskDefinitionArchiveBackup(
-            deletedDefinitions: deletedDefinitions,
-            versions: definitionVersions,
+            deletedDefinitions: deletedDefinitions.map {
+                var copy = $0
+                copy.tags = TaskTags.ordered(
+                    $0.tags, by: tagOrder)
+                return copy
+            },
+            versions: definitionVersions.map {
+                var copy = $0
+                copy.tagNames = TaskTags.ordered(
+                    $0.tagNames, by: tagOrder)
+                copy.definition.tags = copy.tagNames
+                return copy
+            },
             photoDataByFileName: photoData.isEmpty
                 ? nil : photoData)
     }
@@ -4287,12 +4743,15 @@ final class TaskStore: ObservableObject {
                 copy.photoFileName = importedPhotoFileName(for: template, in: backup)
                 return copy
             }
-            for template in templates where !template.tag.isEmpty {
-                tagKinds[template.tag] = .task
+            for template in templates {
+                for name in template.tags {
+                    tagKinds[name] = .task
+                }
             }
-            for definition in deletedDefinitions
-            where !definition.tag.isEmpty {
-                tagKinds[definition.tag] = .task
+            for definition in deletedDefinitions {
+                for name in definition.tags {
+                    tagKinds[name] = .task
+                }
             }
             // 日替わり時刻 is a behaviour setting, not part
             // of the tasks: replacing tasks alone never
@@ -4321,8 +4780,8 @@ final class TaskStore: ObservableObject {
                 var copy = remapped(definition)
                 copy.photoFileName = importedPhotoFileName(for: definition, in: backup)
                 definitions.append(copy)
-                if !copy.tag.isEmpty {
-                    tagKinds[copy.tag] = .task
+                for name in copy.tags {
+                    tagKinds[name] = .task
                 }
             }
             for definition in deletedImported {
@@ -4332,8 +4791,8 @@ final class TaskStore: ObservableObject {
                     ?? importedPhotoFileName(
                         for: definition, in: backup)
                 deletedDefinitions.append(copy)
-                if !copy.tag.isEmpty {
-                    tagKinds[copy.tag] = .task
+                for name in copy.tags {
+                    tagKinds[name] = .task
                 }
             }
             for version in versionsImported {
@@ -4376,8 +4835,8 @@ final class TaskStore: ObservableObject {
                 copy.id = UUID()
                 copy.photoFileName = importedPhotoFileName(for: template, in: backup)
                 templates.append(copy)
-                if !copy.tag.isEmpty {
-                    tagKinds[copy.tag] = .task
+                for name in copy.tags {
+                    tagKinds[name] = .task
                 }
             }
         }
@@ -4425,14 +4884,14 @@ final class TaskStore: ObservableObject {
                 var definition = definition
                 definition.deletedAt = nil
                 definitions.append(definition)
-                if !definition.tag.isEmpty {
-                    tagKinds[definition.tag] = .task
+                for name in definition.tags {
+                    tagKinds[name] = .task
                 }
             }
             if let template = item.template {
                 templates.append(template)
-                if !template.tag.isEmpty {
-                    tagKinds[template.tag] = .task
+                for name in template.tags {
+                    tagKinds[name] = .task
                 }
             }
         }
@@ -4480,23 +4939,32 @@ final class TaskStore: ObservableObject {
             tagKinds[newName] = .task
         }
         tagKinds.removeValue(forKey: old)
-        for index in definitions.indices where definitions[index].tag == old {
-            definitions[index].tag = newName
+        // Only that one tag in each combination takes
+        // the new name; the rest stay, and merging into
+        // a tag already present leaves it once.
+        for index in definitions.indices {
+            definitions[index].tags = TaskTags.replacing(
+                old, with: newName,
+                in: definitions[index].tags)
         }
-        for index in deletedDefinitions.indices
-        where deletedDefinitions[index].tag == old {
-            deletedDefinitions[index].tag = newName
+        for index in deletedDefinitions.indices {
+            deletedDefinitions[index].tags = TaskTags.replacing(
+                old, with: newName,
+                in: deletedDefinitions[index].tags)
         }
-        for index in templates.indices where templates[index].tag == old {
-            templates[index].tag = newName
+        for index in templates.indices {
+            templates[index].tags = TaskTags.replacing(
+                old, with: newName,
+                in: templates[index].tags)
         }
         let state = currentState
         for index in occurrences.indices {
             let occurrence = occurrences[index]
             guard let shown = state.displayDefinition(for: occurrence)
             else { continue }
-            let effectiveTag = occurrence.overrideTag ?? shown.tag
-            guard effectiveTag == old else { continue }
+            let effectiveTags = occurrence.overrideTags
+                ?? shown.tags
+            guard effectiveTags.contains(old) else { continue }
             let isFinished = occurrence.status == .completed
                 || occurrence.status == .skipped
                 || occurrence.status == .expired
@@ -4512,21 +4980,29 @@ final class TaskStore: ObservableObject {
             } else {
                 continue
             }
-            occurrences[index].overrideTag =
-                newName == shown.tag ? nil : newName
+            let renamed = TaskTags.replacing(
+                old, with: newName, in: effectiveTags)
+            occurrences[index].overrideTags =
+                TaskTags.sameCombination(renamed, shown.tags)
+                    ? nil : renamed
         }
         save()
     }
 
-    /// 「過去分も新しいタグへ直す」 for one repeat whose tag
-    /// changed: finished occurrences of this definition
-    /// that showed the old tag now show the new one, via
-    /// their own override only. Occurrences changed to a
-    /// different tag for that occurrence only are untouched.
-    func rewriteFinishedTag(definitionID: UUID,
-                            from old: String, to new: String) {
-        let newName = new.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard old != newName else { return }
+    /// 「過去分も新しいタグへ直す」 for one repeat whose
+    /// tag combination changed: finished occurrences of
+    /// this definition that showed the old combination
+    /// now show the new one, via their own override
+    /// only. Occurrences changed to a different
+    /// combination for that occurrence only are
+    /// untouched.
+    func rewriteFinishedTags(definitionID: UUID,
+                             from old: [String],
+                             to new: [String]) {
+        let oldTags = TaskTags.normalized(old)
+        let newTags = TaskTags.normalized(new)
+        guard !TaskTags.sameCombination(oldTags, newTags)
+        else { return }
         let state = currentState
         var changed = false
         for index in occurrences.indices
@@ -4536,10 +5012,13 @@ final class TaskStore: ObservableObject {
                     || occurrence.status == .skipped
                     || occurrence.status == .expired,
                   let shown = state.displayDefinition(for: occurrence),
-                  (occurrence.overrideTag ?? shown.tag) == old
+                  TaskTags.sameCombination(
+                      occurrence.overrideTags ?? shown.tags,
+                      oldTags)
             else { continue }
-            occurrences[index].overrideTag =
-                newName == shown.tag ? nil : newName
+            occurrences[index].overrideTags =
+                TaskTags.sameCombination(newTags, shown.tags)
+                    ? nil : newTags
             changed = true
         }
         if changed { save() }
@@ -4573,7 +5052,7 @@ final class TaskStore: ObservableObject {
         }) else { return }
         var definition = definition
         definition.deletedAt = nil
-        definition.tag = definition.tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        definition.tags = TaskTags.normalized(definition.tags)
         definition.text = definition.text.trimmingCharacters(in: .whitespacesAndNewlines)
         definition.startDay = Calendar.current.startOfDay(for: definition.startDay)
         definition.endDay = definition.endDay.map { Calendar.current.startOfDay(for: $0) }
@@ -4621,8 +5100,8 @@ final class TaskStore: ObservableObject {
         } else {
             definitions.append(definition)
         }
-        if !definition.tag.isEmpty {
-            tagKinds[definition.tag] = .task
+        for name in definition.tags {
+            tagKinds[name] = .task
         }
         // A one-off task is one independent occurrence; its
         // definition date and the occurrence date are the same
@@ -4734,7 +5213,7 @@ final class TaskStore: ObservableObject {
         var template = template
         template.name = template.name.trimmingCharacters(in: .whitespacesAndNewlines)
         if template.name.isEmpty { template.name = template.text }
-        template.tag = template.tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        template.tags = TaskTags.normalized(template.tags)
         template.text = template.text.trimmingCharacters(in: .whitespacesAndNewlines)
         template.weekdays = Array(Set(template.weekdays.filter { (1...7).contains($0) })).sorted()
         template.monthDay = min(max(template.monthDay, 1), 31)
@@ -4753,18 +5232,20 @@ final class TaskStore: ObservableObject {
         } else {
             templates.append(template)
         }
-        if !template.tag.isEmpty {
-            tagKinds[template.tag] = .task
+        for name in template.tags {
+            tagKinds[name] = .task
         }
         save()
     }
 
-    /// A deleted tag leaves templates in place, tagless.
+    /// A deleted tag leaves templates in place, with
+    /// only that tag removed from each combination.
     func clearTemplateTag(_ tag: String) {
         var changed = false
         for index in templates.indices
-        where templates[index].tag == tag {
-            templates[index].tag = ""
+        where templates[index].tags.contains(tag) {
+            templates[index].tags = TaskTags.removing(
+                [tag], from: templates[index].tags)
             changed = true
         }
         if changed { save() }
@@ -4974,8 +5455,8 @@ final class TaskStore: ObservableObject {
                 else { break }
                 cursor = next
             }
-            if schedule.kind == .monthlyLastNormalDay
-                || schedule.kind == .monthlyLastDayStyle {
+            if schedule.kind == .monthlyLastDayStyle
+                || schedule.kind == .monthlyLastNormalDay {
                 return styleDays.last == day
             }
             let nth = max(schedule.monthDay, 1)
@@ -5902,6 +6383,62 @@ final class TaskStore: ObservableObject {
         }
     }
 
+    /// One-off tasks taken out of today's targets with
+    /// 「また今度」 today, for the 「また今度」 section
+    /// at the head of the future-task list. Only a
+    /// one-off (繰り返しではない) task belongs here:
+    /// a repeat occurrence ends when skipped, and a
+    /// dateless repeat occurrence, which also stays
+    /// pending, is left exactly as it was and never
+    /// enters this section. Sites never enter it
+    /// either. The mark itself is the existing
+    /// `skippedAt`: no new data is stored, the
+    /// scheduled day is not moved to tomorrow, and
+    /// after the day boundary the mark is no longer
+    /// today's, so the section empties and the task
+    /// is back in the normal list unfinished, as
+    /// before. A task whose day is still in the
+    /// future is already in the future list under
+    /// its own day, so it is not repeated here; a
+    /// dateless one-off has no day to be future by,
+    /// whatever its anchor day says.
+    func skippedTodayOneOffCards(
+        now: Date = Date()
+    ) -> [TaskCardData] {
+        let logicalToday = dayBoundary.logicalDate(for: now)
+        let state = currentState
+        let lookups = state.cardLookups()
+        let cards: [TaskCardData] =
+            occurrences.compactMap { occurrence in
+            guard occurrence.status == .pending,
+                  let skippedAt = occurrence.skippedAt,
+                  dayBoundary.isSameLogicalDay(
+                    skippedAt, now),
+                  let card = state.card(
+                    for: occurrence,
+                    definitionsByID: lookups.definitionsByID,
+                    versionsByID: lookups.versionsByID),
+                  card.definition.repeatKind == .once,
+                  !card.effective.hasScheduledDate
+                    || occurrence.effectiveDay
+                        <= logicalToday
+            else { return nil }
+            return card
+        }
+        let boundary = dayBoundary
+        return FutureTaskSortKey.sorted(cards) { card in
+            FutureTaskSortKey(
+                day: card.effective.hasScheduledDate
+                    ? Calendar.current.startOfDay(
+                        for: card.occurrence.effectiveDay)
+                    : logicalToday,
+                start: card.effective.scheduledStartDate(
+                    effectiveDay: card.occurrence.effectiveDay,
+                    boundary: boundary),
+                text: card.effective.text)
+        }
+    }
+
     /// The past-task list: occurrences actually finished
     /// before the logical today (completed, また今度
     /// or expired), newest finished day first and, within a
@@ -6041,7 +6578,7 @@ final class TaskStore: ObservableObject {
         occurrences.append(occurrence)
         save()
         applyOccurrenceEdit(
-            cardID: occurrence.id, text: values.text, tag: values.tag,
+            cardID: occurrence.id, text: values.text, tags: values.tags,
             hasStartTime: values.hasStartTime, hour: values.hour,
             minute: values.minute,
             estimateMinutes: values.estimateMinutes,
@@ -6335,7 +6872,7 @@ final class TaskStore: ObservableObject {
         // replaces it), and the new occurrence starts with no
         // extra memo, so nothing is joined twice.
         let remainingDefinition = TaskDefinition(
-            tag: effective.tag,
+            tags: effective.tags,
             text: effective.text,
             memo: effective.memo,
             hour: effective.hour,
@@ -6610,8 +7147,9 @@ final class TaskStore: ObservableObject {
 
         occurrence.overrideText =
             shown.text == latest.text ? nil : shown.text
-        occurrence.overrideTag =
-            shown.tag == latest.tag ? nil : shown.tag
+        occurrence.overrideTags =
+            TaskTags.sameCombination(shown.tags, latest.tags)
+                ? nil : shown.tags
 
         if shown.storedHasStartTime == latest.hasStartTimeValue,
            shown.hour == latest.hour,
@@ -6783,7 +7321,8 @@ final class TaskStore: ObservableObject {
     /// so an editor moving between tasks can show the saved
     /// values when it comes back instead of its opening copy.
     @discardableResult
-    func applyOccurrenceEdit(cardID: UUID, text: String, tag: String,
+    func applyOccurrenceEdit(cardID: UUID, text: String,
+                             tags: [String],
                              hasStartTime: Bool, hour: Int, minute: Int,
                              estimateMinutes: Int?,
                              deadlineKind: TaskDeadlineKind,
@@ -6804,8 +7343,13 @@ final class TaskStore: ObservableObject {
         let newText = trimmedText.isEmpty ? definition.text : trimmedText
         occurrence.overrideText = newText == definition.text ? nil : newText
 
-        let newTag = tag.trimmingCharacters(in: .whitespacesAndNewlines)
-        occurrence.overrideTag = newTag == definition.tag ? nil : newTag
+        let newTags = TaskTags.normalized(tags)
+        occurrence.overrideTags =
+            TaskTags.sameCombination(newTags, definition.tags)
+                ? nil : newTags
+        for name in newTags {
+            tagKinds[name] = .task
+        }
 
         let newHour = min(max(hour, 0), 23)
         let newMinute = min(max(minute, 0), 59)
@@ -7252,7 +7796,7 @@ struct TaskRow: View, Equatable {
                         .fixedSize()
                 }
                 HStack(spacing: 6) {
-                    TagNamesText(tags: values.tag.isEmpty ? [] : [values.tag], tagColors: tagColors)
+                    TagNamesText(tags: values.tags, tagColors: tagColors)
                     if let scheduleText = values.scheduleText {
                         Text(scheduleText)
                             .font(.caption)
@@ -7392,7 +7936,7 @@ struct TaskCard: View, Equatable {
                 .multilineTextAlignment(.leading)
                 .lineLimit(isLargerText ? nil : 3)
             Spacer(minLength: 0)
-            TagNamesText(tags: values.tag.isEmpty ? [] : [values.tag], tagColors: tagColors)
+            TagNamesText(tags: values.tags, tagColors: tagColors)
             if !values.displayMemo.isEmpty {
                 Text(values.displayMemo)
                     .font(.caption)
@@ -7476,7 +8020,7 @@ struct RepeatScheduleEditorView: View {
 
     /// The picker rows are the shared repeat choices,
     /// with the current choice kept as its own row when
-    /// it names a deleted, unknown or built-in style.
+    /// it names a deleted or unknown style.
     private var kindOptions: [TaskRepeatOption] {
         TaskRepeatOption.options(current: currentKindOption)
     }
@@ -7503,14 +8047,12 @@ struct RepeatScheduleEditorView: View {
             })
     }
 
-    /// The 過ごし方 name the monthly rows speak of:
-    /// 通常の日 for its own kind, the named style's
-    /// registered name for the day-style kind.
+    /// The 過ごし方 name the monthly rows speak of: the
+    /// named style's registered name, 通常の日 and
+    /// 休みの日 included.
     private var monthlyStyleName: String {
-        schedule.kind == .monthlyDayStyle
-            ? (taskDayStyleName(styleID: schedule.styleID)
-                ?? "過ごし方")
-            : "通常の日"
+        taskDayStyleName(styleID: schedule.styleID)
+            ?? "過ごし方"
     }
 
     private var yearMonthBinding: Binding<Int> {
@@ -7554,9 +8096,7 @@ struct RepeatScheduleEditorView: View {
                 schedule.normalizeAfterKindChange()
                 onKindChange?(kind)
             }
-            if schedule.kind == .normalDays
-                || schedule.kind == .restDays
-                || schedule.kind == .dayStyle {
+            if schedule.kind == .dayStyle {
                 Text("過ごし方は、土日・祝日と設定→動作→基本動作で登録した期間で決まります。平日・土日は曜日のみです。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -7580,8 +8120,7 @@ struct RepeatScheduleEditorView: View {
                 }
                 singleWeekdayPicker
             }
-            if schedule.kind == .monthlyNormalDay
-                || schedule.kind == .monthlyDayStyle {
+            if schedule.kind == .monthlyDayStyle {
                 Stepper(schedule.intervalValue > 1
                             ? "\(schedule.intervalValue)か月ごと\(monthlyStyleName)の\(schedule.monthDay)日目"
                             : "\(monthlyStyleName)の\(schedule.monthDay)日目",
@@ -7590,8 +8129,7 @@ struct RepeatScheduleEditorView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            if schedule.kind == .monthlyLastNormalDay
-                || schedule.kind == .monthlyLastDayStyle {
+            if schedule.kind == .monthlyLastDayStyle {
                 Text("過ごし方は、土日・祝日と設定→動作→基本動作で登録した期間で決まります。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -7816,6 +8354,116 @@ private enum TaskCombinationPreset: String, CaseIterable, Identifiable {
     var skipNextIfPendingExists: Bool { self != .createEveryTime }
 }
 
+/// The one tag-chip selection every editor shares
+/// (site, task definition, template, this-occurrence
+/// and umbrella-task settings): chips in at most two
+/// rows inside a horizontal scroll, filling the left
+/// column top to bottom before the next column, with
+/// a new-tag field under them. Nothing is fixed in
+/// height, so larger text grows the two rows instead
+/// of clipping them. Selecting nothing is タグなし.
+/// A name typed in the field but not yet added is
+/// the caller's to include on save, through
+/// `pendingTagName`.
+struct TagChipSelectionView: View {
+    /// Tag names offered, in tag-list order. Selected
+    /// names outside the list (a deleted tag still on
+    /// the entry, a name just added) follow in the
+    /// order they were selected.
+    let options: [String]
+    @Binding var selected: Set<String>
+    @Binding var newTag: String
+    /// Off where a brand-new tag cannot be registered
+    /// from that screen (the umbrella settings).
+    var showsNewTagField = true
+
+    static func pendingTagName(_ text: String) -> String? {
+        let name = text.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name != "すべて", name != "なし"
+        else { return nil }
+        return name
+    }
+
+    private var shownOptions: [String] {
+        var result: [String] = []
+        for name in options {
+            let trimmed = name.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !result.contains(trimmed) {
+                result.append(trimmed)
+            }
+        }
+        for name in selected.sorted()
+        where !result.contains(name) {
+            result.append(name)
+        }
+        return result
+    }
+
+    var body: some View {
+        if !shownOptions.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 8) {
+                    ForEach(
+                        Array(stride(
+                            from: 0, to: shownOptions.count,
+                            by: 2)),
+                        id: \.self
+                    ) { columnStart in
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(
+                                shownOptions[
+                                    columnStart..<min(
+                                        columnStart + 2,
+                                        shownOptions.count)],
+                                id: \.self
+                            ) { name in
+                                chip(name)
+                            }
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+        if showsNewTagField {
+        HStack {
+            TextField("新しいタグ", text: $newTag)
+            Button("追加") {
+                if let name = Self.pendingTagName(newTag) {
+                    selected.insert(name)
+                }
+                newTag = ""
+            }
+            .disabled(Self.pendingTagName(newTag) == nil)
+        }
+        }
+    }
+
+    private func chip(_ name: String) -> some View {
+        let isSelected = selected.contains(name)
+        return Button {
+            if isSelected {
+                selected.remove(name)
+            } else {
+                selected.insert(name)
+            }
+        } label: {
+            HStack(spacing: 4) {
+                if isSelected {
+                    Image(systemName: "checkmark")
+                }
+                Text(name)
+            }
+        }
+        .buttonStyle(.bordered)
+        .tint(isSelected ? .teal : .gray)
+        .accessibilityAddTraits(
+            isSelected ? [.isSelected] : [])
+    }
+}
+
 struct TaskDefinitionEditView: View {
     @Environment(\.dismiss) private var dismiss
 
@@ -7860,8 +8508,6 @@ struct TaskDefinitionEditView: View {
     /// keeps the draft's fresh ID.
     private let isNewDraft: Bool
 
-    private static let newTagValue = "\u{0}new-tag"
-
     /// Every editable screen value, for comparing the
     /// screen as opened with the screen now. Times keep
     /// only hour and minute, the parts saving reads.
@@ -7869,7 +8515,7 @@ struct TaskDefinitionEditView: View {
         var text: String
         var memo: String
         var shortcutName: String
-        var selectedTag: String
+        var selectedTags: Set<String>
         var newTag: String
         var hour: Int
         var minute: Int
@@ -7899,7 +8545,7 @@ struct TaskDefinitionEditView: View {
     @State private var text: String
     @State private var memo: String
     @State private var shortcutName: String
-    @State private var selectedTag: String
+    @State private var selectedTags: Set<String>
     @State private var newTag: String
     @State private var time: Date
     @State private var repeatKind: TaskRepeatKind
@@ -7955,7 +8601,6 @@ struct TaskDefinitionEditView: View {
 
     init(definition: TaskDefinition?,
          taskTags: [String],
-         initialTag: String?,
          templates: [TaskTemplate] = [],
          editingTemplate: TaskTemplate? = nil,
          onUpsertTemplate: ((TaskTemplate) -> Void)? = nil,
@@ -7983,7 +8628,7 @@ struct TaskDefinitionEditView: View {
         // throwaway definition built from the template.
         let definition = editingTemplate.map { template in
             TaskDefinition(
-                tag: template.tag,
+                tags: template.tags,
                 text: template.text,
                 memo: template.memo,
                 hour: template.hour,
@@ -8011,8 +8656,9 @@ struct TaskDefinitionEditView: View {
         self.definition = definition
 
         var options: [String] = []
-        for tag in taskTags + templates.map(\.tag)
-            + [definition?.tag, initialTag].compactMap({ $0 }) {
+        for tag in taskTags
+            + templates.flatMap(\.tags)
+            + (definition?.tags ?? []) {
             let name = tag.trimmingCharacters(in: .whitespacesAndNewlines)
             if !name.isEmpty, !options.contains(name) { options.append(name) }
         }
@@ -8032,15 +8678,14 @@ struct TaskDefinitionEditView: View {
         _text = State(initialValue: definition?.text ?? "")
         _memo = State(initialValue: definition?.memo ?? "")
         _shortcutName = State(initialValue: definition?.shortcutName ?? "")
-        let candidateTag = (definition?.tag ?? initialTag ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        // An existing / confirmation definition with no tag stays
-        // tagless instead of silently taking the first task tag.
-        _selectedTag = State(initialValue: options.contains(candidateTag)
-            ? candidateTag
-            : (definition != nil && candidateTag.isEmpty
-                ? ""
-                : (options.first ?? Self.newTagValue)))
+        // A brand-new task starts with no tag selected,
+        // whatever tag the list is showing; an existing
+        // task, a confirmation draft, a new-task draft
+        // and a template start from the tags they carry,
+        // and a tagless one stays tagless instead of
+        // silently taking the first task tag.
+        _selectedTags = State(
+            initialValue: Set(definition?.tags ?? []))
         _newTag = State(initialValue: "")
         _time = State(initialValue: calendar.date(bySettingHour: initialHour,
                                                   minute: initialMinute,
@@ -8107,11 +8752,7 @@ struct TaskDefinitionEditView: View {
                 text: definition?.text ?? "",
                 memo: definition?.memo ?? "",
                 shortcutName: definition?.shortcutName ?? "",
-                selectedTag: options.contains(candidateTag)
-                    ? candidateTag
-                    : (definition != nil && candidateTag.isEmpty
-                        ? ""
-                        : (options.first ?? Self.newTagValue)),
+                selectedTags: Set(definition?.tags ?? []),
                 newTag: "",
                 hour: initialHour,
                 minute: initialMinute,
@@ -8193,10 +8834,17 @@ struct TaskDefinitionEditView: View {
         return "今回分と過去分は消えません。新しい回は作られなくなります。"
     }
 
-    private var tagName: String {
-        selectedTag == Self.newTagValue
-            ? newTag.trimmingCharacters(in: .whitespacesAndNewlines)
-            : selectedTag
+    /// The combination as it will be saved: the
+    /// selected chips plus a new name typed but not
+    /// yet added, in tag-list order.
+    private var tagNames: [String] {
+        var names = selectedTags
+        if let pending = TagChipSelectionView
+            .pendingTagName(newTag) {
+            names.insert(pending)
+        }
+        return TaskTags.ordered(
+            Array(names), by: tagOptions)
     }
 
     /// The editor's repeat fields as the value shared with
@@ -8233,9 +8881,6 @@ struct TaskDefinitionEditView: View {
     private var validationMessage: String? {
         if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return "文言を入力してください。"
-        }
-        if selectedTag == Self.newTagValue, tagName.isEmpty {
-            return "新しいタグ名を入力してください。"
         }
         if let scheduleMessage = scheduleBinding.wrappedValue.validationMessage {
             return scheduleMessage
@@ -8355,20 +9000,10 @@ struct TaskDefinitionEditView: View {
                     }
                 }
                 Section("タグ") {
-                    if tagOptions.isEmpty {
-                        TextField("新しいタグ名", text: $newTag)
-                    } else {
-                        Picker("タグ", selection: $selectedTag) {
-                            ForEach(tagOptions, id: \.self) { tag in
-                                Text(tag).tag(tag)
-                            }
-                            Text("新しいタグ…").tag(Self.newTagValue)
-                            Text("タグなし").tag("")
-                        }
-                        if selectedTag == Self.newTagValue {
-                            TextField("新しいタグ名", text: $newTag)
-                        }
-                    }
+                    TagChipSelectionView(
+                        options: tagOptions,
+                        selected: $selectedTags,
+                        newTag: $newTag)
                 }
                 if repeatKind != .once {
                     Section("よく使う組み合わせ") {
@@ -8541,7 +9176,6 @@ struct TaskDefinitionEditView: View {
                 TaskDefinitionEditView(
                     definition: nil,
                     taskTags: tagOptions,
-                    initialTag: template.tag,
                     editingTemplate: template,
                     onUpsertTemplate: { updated in
                         upsertTemplate(updated)
@@ -8587,7 +9221,9 @@ struct TaskDefinitionEditView: View {
         guard !query.isEmpty else { return templates }
         return templates.filter { template in
             template.name.localizedCaseInsensitiveContains(query)
-                || template.tag.localizedCaseInsensitiveContains(query)
+                || template.tags.contains {
+                    $0.localizedCaseInsensitiveContains(query)
+                }
                 || template.summaryText
                     .localizedCaseInsensitiveContains(query)
         }
@@ -8708,12 +9344,8 @@ struct TaskDefinitionEditView: View {
         memo = template.memo
         shortcutName = template.shortcutName ?? ""
 
-        if tagOptions.contains(template.tag) {
-            selectedTag = template.tag
-        } else {
-            selectedTag = Self.newTagValue
-            newTag = template.tag
-        }
+        selectedTags = Set(template.tags)
+        newTag = ""
         time = calendar.date(bySettingHour: template.hour,
                              minute: template.minute,
                              second: 0,
@@ -8777,7 +9409,7 @@ struct TaskDefinitionEditView: View {
             text: text,
             memo: memo,
             shortcutName: shortcutName,
-            selectedTag: selectedTag,
+            selectedTags: selectedTags,
             newTag: newTag,
             hour: calendar.component(.hour, from: time),
             minute: calendar.component(.minute, from: time),
@@ -8820,7 +9452,8 @@ struct TaskDefinitionEditView: View {
     /// the reason instead, before anything is saved.
     /// The editor stays open under the share sheet.
     private func sendRepeat() {
-        guard !repeatKind.isDayStyleKind else {
+        guard !repeatKind.namesDeviceLocalDayStyle(
+            styleID: repeatStyleID) else {
             showingSendUnavailable = true
             return
         }
@@ -8828,7 +9461,7 @@ struct TaskDefinitionEditView: View {
         guard hasUnsavedChanges else {
             if let definition = lastSavedDefinition ?? definition {
                 shareLinkText = TaskSendLink.linkText(
-                    for: definition)
+                    for: definition, tagOrder: tagOptions)
                 if shareLinkText == nil {
                     showingSendUnavailable = true
                 }
@@ -8841,7 +9474,8 @@ struct TaskDefinitionEditView: View {
             lastSavedDefinition = result
             initialSnapshot = currentSnapshot
             photoChanged = false
-            shareLinkText = TaskSendLink.linkText(for: result)
+            shareLinkText = TaskSendLink.linkText(
+                for: result, tagOrder: tagOptions)
             if shareLinkText == nil {
                 showingSendUnavailable = true
             }
@@ -8887,7 +9521,7 @@ struct TaskDefinitionEditView: View {
         let savedTime = time
         let saved = TaskDefinition(
             id: definition?.id ?? UUID(),
-            tag: tagName,
+            tags: tagNames,
             text: text.trimmingCharacters(in: .whitespacesAndNewlines),
             memo: memo.trimmingCharacters(in: .whitespacesAndNewlines),
             hour: calendar.component(.hour, from: savedTime),
@@ -8946,7 +9580,7 @@ struct TaskDefinitionEditView: View {
         let saved = TaskTemplate(
             id: editingTemplate.id,
             name: trimmedName.isEmpty ? trimmedText : trimmedName,
-            tag: tagName,
+            tags: tagNames,
             text: trimmedText,
             memo: memo.trimmingCharacters(in: .whitespacesAndNewlines),
             hour: calendar.component(.hour, from: time),
@@ -9037,10 +9671,10 @@ struct TaskOccurrenceEditView: View {
     var canEditDefinition: Bool = false
     /// Existing task tags offered in the tag picker.
     var taskTags: [String] = []
-    /// (text, tag, hasStartTime, hour, minute, estimateMinutes,
+    /// (text, tags, hasStartTime, hour, minute, estimateMinutes,
     /// deadlineKind, deadlineHour, deadlineMinute, autoExpire,
     /// memo, shortcutName, effectiveDay)
-    var onSaveEdit: ((String, String, Bool, Int, Int, Int?,
+    var onSaveEdit: ((String, [String], Bool, Int, Int, Int?,
                       TaskDeadlineKind, Int?, Int?, Bool, String,
                       String, Date?) -> Void)? = nil
     /// 「繰り返し設定に戻す」: clears this occurrence's overrides.
@@ -9074,7 +9708,8 @@ struct TaskOccurrenceEditView: View {
     var opensDefinitionEditorInPlace: Bool = false
 
     @State private var text: String
-    @State private var selectedTag: String
+    @State private var selectedTags: Set<String>
+    @State private var newTag = ""
     @State private var hasStartTime: Bool
     @State private var startTime: Date
     @State private var hasEstimate: Bool
@@ -9116,7 +9751,8 @@ struct TaskOccurrenceEditView: View {
     /// opening value until the whole screen saves.
     private struct EditSnapshot: Equatable {
         var text: String
-        var selectedTag: String
+        var selectedTags: Set<String>
+        var newTag: String
         var hasStartTime: Bool
         var startHour: Int
         var startMinute: Int
@@ -9141,7 +9777,7 @@ struct TaskOccurrenceEditView: View {
          onEditDefinition: @escaping () -> Void,
          canEditDefinition: Bool = false,
          taskTags: [String] = [],
-         onSaveEdit: ((String, String, Bool, Int, Int, Int?,
+         onSaveEdit: ((String, [String], Bool, Int, Int, Int?,
                        TaskDeadlineKind, Int?, Int?, Bool, String,
                        String, Date?) -> Void)? = nil,
          onResetOverrides: (() -> Void)? = nil,
@@ -9179,7 +9815,7 @@ struct TaskOccurrenceEditView: View {
         let effective = card.effective
         let calendar = Calendar.current
         _text = State(initialValue: effective.text)
-        _selectedTag = State(initialValue: effective.tag)
+        _selectedTags = State(initialValue: Set(effective.tags))
         _hasStartTime = State(initialValue: effective.storedHasStartTime)
         _startTime = State(initialValue: calendar.date(
             bySettingHour: effective.hour,
@@ -9228,7 +9864,8 @@ struct TaskOccurrenceEditView: View {
             initialValue: anchorOccurrenceDay)
         _initialSnapshot = State(initialValue: EditSnapshot(
             text: effective.text,
-            selectedTag: effective.tag,
+            selectedTags: Set(effective.tags),
+            newTag: "",
             hasStartTime: effective.storedHasStartTime,
             startHour: effective.hour,
             startMinute: effective.minute,
@@ -9248,15 +9885,29 @@ struct TaskOccurrenceEditView: View {
         _pendingMoveDirection = State(initialValue: nil)
     }
 
-    /// Task tags for the picker, keeping the current tag selectable
-    /// even when the caller did not pass it.
+    /// Task tags for the chips, keeping the current
+    /// tags selectable even when the caller did not
+    /// pass them.
     private var tagOptions: [String] {
         var options: [String] = []
-        for tag in taskTags + [card.effective.tag] {
+        for tag in taskTags + card.effective.tags {
             let name = tag.trimmingCharacters(in: .whitespacesAndNewlines)
             if !name.isEmpty, !options.contains(name) { options.append(name) }
         }
         return options
+    }
+
+    /// The combination as it will be saved, in
+    /// tag-list order, a typed-but-not-added new name
+    /// included.
+    private var tagNames: [String] {
+        var names = selectedTags
+        if let pending = TagChipSelectionView
+            .pendingTagName(newTag) {
+            names.insert(pending)
+        }
+        return TaskTags.ordered(
+            Array(names), by: tagOptions)
     }
 
     private var deleteConfirmTitle: String {
@@ -9388,7 +10039,7 @@ struct TaskOccurrenceEditView: View {
             [.hour, .minute], from: deadlineTime)
         onSaveEdit?(
             text.trimmingCharacters(in: .whitespacesAndNewlines),
-            selectedTag,
+            tagNames,
             hasStartTime,
             startParts.hour ?? card.effective.hour,
             startParts.minute ?? card.effective.minute,
@@ -9419,7 +10070,8 @@ struct TaskOccurrenceEditView: View {
             [.hour, .minute], from: deadlineTime)
         return EditSnapshot(
             text: text,
-            selectedTag: selectedTag,
+            selectedTags: selectedTags,
+            newTag: newTag,
             hasStartTime: hasStartTime,
             startHour: startParts.hour ?? card.effective.hour,
             startMinute: startParts.minute ?? card.effective.minute,
@@ -9457,7 +10109,9 @@ struct TaskOccurrenceEditView: View {
     /// name never travel.
     private func sendTask() {
         let definition = card.definition
-        guard !definition.repeatKind.isDayStyleKind else {
+        guard !definition.repeatKind
+            .namesDeviceLocalDayStyle(
+                styleID: definition.repeatStyleID) else {
             showingSendUnavailable = true
             return
         }
@@ -9471,7 +10125,8 @@ struct TaskOccurrenceEditView: View {
         // The definition's values through the shared
         // builder, overwritten with this occurrence's
         // effective values on screen.
-        var parameters = TaskSendLink.parameters(for: definition)
+        var parameters = TaskSendLink.parameters(
+            for: definition, tagOrder: tagOptions)
         parameters.title = text
             .trimmingCharacters(in: .whitespacesAndNewlines)
         parameters.memo = memo
@@ -9493,7 +10148,8 @@ struct TaskOccurrenceEditView: View {
                     minute: startParts.minute ?? definition.minute)
             }
         }
-        parameters.tag = selectedTag
+        parameters.tags = tagNames
+        parameters.tag = tagNames.first ?? ""
         parameters.deadlineKind = deadlineKind
         parameters.deadlineHour = deadlineKind == .time
             ? deadlineParts.hour : nil
@@ -9691,12 +10347,10 @@ struct TaskOccurrenceEditView: View {
                 }
                 Section {
                     TextField("名前", text: $text)
-                    Picker("タグ", selection: $selectedTag) {
-                        Text("タグなし").tag("")
-                        ForEach(tagOptions, id: \.self) { tag in
-                            Text(tag).tag(tag)
-                        }
-                    }
+                    TagChipSelectionView(
+                        options: tagOptions,
+                        selected: $selectedTags,
+                        newTag: $newTag)
                     HStack {
                         TextField("ショートカット名・URL（任意）",
                                   text: $shortcutName)
@@ -9964,7 +10618,7 @@ struct TaskOccurrenceNavigationView: View {
     var onPostpone: ((TaskCardData) -> Void)? = nil
     let onEditDefinition: (TaskCardData) -> Void
     var canEditDefinition: (TaskCardData) -> Bool = { _ in false }
-    var onSaveEdit: ((TaskCardData, String, String, Bool, Int, Int,
+    var onSaveEdit: ((TaskCardData, String, [String], Bool, Int, Int,
                       Int?, TaskDeadlineKind, Int?, Int?, Bool,
                       String, String, Date?) -> TaskCardData?)? = nil
     var onResetOverrides: ((TaskCardData) -> Void)? = nil
@@ -10026,7 +10680,7 @@ struct TaskOccurrenceNavigationView: View {
          onPostpone: ((TaskCardData) -> Void)? = nil,
          onEditDefinition: @escaping (TaskCardData) -> Void,
          canEditDefinition: @escaping (TaskCardData) -> Bool = { _ in false },
-         onSaveEdit: ((TaskCardData, String, String, Bool, Int, Int,
+         onSaveEdit: ((TaskCardData, String, [String], Bool, Int, Int,
                        Int?, TaskDeadlineKind, Int?, Int?, Bool,
                        String, String, Date?) -> TaskCardData?)? = nil,
          onResetOverrides: ((TaskCardData) -> Void)? = nil,
@@ -10224,12 +10878,12 @@ struct TaskOccurrenceNavigationView: View {
                 canEditDefinition: canEditDefinition(card)
                     || innerEditableDefinition(for: card) != nil,
                 taskTags: taskTags,
-                onSaveEdit: { text, tag, hasStartTime, hour, minute,
+                onSaveEdit: { text, tags, hasStartTime, hour, minute,
                               estimateMinutes, deadlineKind,
                               deadlineHour, deadlineMinute, autoExpire,
                               memo, shortcutName, effectiveDay in
                     if let saved = onSaveEdit?(
-                        card, text, tag, hasStartTime, hour, minute,
+                        card, text, tags, hasStartTime, hour, minute,
                         estimateMinutes, deadlineKind, deadlineHour,
                         deadlineMinute, autoExpire, memo,
                         shortcutName, effectiveDay),
@@ -10352,8 +11006,9 @@ struct TaskManualCreationView: View {
             definitionID: definition.id,
             scheduledDay: today,
             overrideText: values.text,
-            overrideTag: taskTags.contains(values.tag)
-                ? values.tag : "",
+            overrideTags: TaskTags.ordered(
+                values.tags.filter { taskTags.contains($0) },
+                by: taskTags),
             overrideHasStartTime: values.hasStartTime,
             overrideHour: values.hour,
             overrideMinute: values.minute,
@@ -10379,12 +11034,12 @@ struct TaskManualCreationView: View {
             onSaveMemo: { _ in },
             onEditDefinition: {},
             taskTags: taskTags,
-            onSaveEdit: { text, tag, hasStartTime, hour, minute,
+            onSaveEdit: { text, tags, hasStartTime, hour, minute,
                           estimate, deadlineKind, deadlineHour,
                           deadlineMinute, autoExpire, memo,
                           shortcutName, day in
                 _ = onCreate((
-                    text: text, tag: tag, hasStartTime: hasStartTime,
+                    text: text, tags: tags, hasStartTime: hasStartTime,
                     hour: hour, minute: minute,
                     estimateMinutes: estimate,
                     deadlineKind: deadlineKind,
@@ -10449,7 +11104,6 @@ struct TaskCreateFromCardView: View {
             TaskDefinitionEditView(
                 definition: draft,
                 taskTags: taskTags,
-                initialTag: draft.tag,
                 onSave: onSaveDefinition,
                 isNewDraft: true)
         }
@@ -10543,6 +11197,10 @@ struct TaskDefinitionListView: View {
     var definitions: [TaskDefinition] = []
     /// Independent future occurrences (future list only).
     var futureCards: [TaskCardData] = []
+    /// One-off tasks taken out of today's targets with
+    /// 「また今度」 today (future list only), shown in
+    /// the 「また今度」 section at the head of the list.
+    var skippedTodayCards: [TaskCardData] = []
     /// Finished occurrences before the logical today
     /// (past list only), newest finished day first.
     var pastCards: [TaskCardData] = []
@@ -10571,6 +11229,10 @@ struct TaskDefinitionListView: View {
         ((TaskCardData, [TaskEditNavigationItem]) -> Void)? = nil
     /// Future list only: delete an independent future occurrence.
     var onDeleteOccurrence: ((TaskCardData) -> Void)? = nil
+    /// Future list only: 「今やる」 on a 「また今度」
+    /// section row, putting the task back into
+    /// today's targets.
+    var onUndoSkip: ((TaskCardData) -> Void)? = nil
     /// Future list only: scheduled repeat occurrences to
     /// preview, computed by the caller for the chosen days.
     var previewEntries: [TaskRepeatPreviewEntry] = []
@@ -10669,6 +11331,20 @@ struct TaskDefinitionListView: View {
                                 }
                             }
                         } else if kind == .future {
+                            if !skippedTodayCards.isEmpty {
+                                Section {
+                                    ForEach(skippedTodayCards) {
+                                        card in
+                                        skippedTodayRow(card)
+                                    }
+                                } header: {
+                                    ListSectionHeaderView(
+                                        title: SkipActionWording
+                                            .title,
+                                        count: skippedTodayCards
+                                            .count)
+                                }
+                            }
                             Section {
                                 Toggle("繰り返しの作成予定を表示",
                                        isOn: showPreview)
@@ -10697,7 +11373,8 @@ struct TaskDefinitionListView: View {
                                 }
                             }
                             if futureCards.isEmpty
-                                && visiblePreview.isEmpty {
+                                && visiblePreview.isEmpty
+                                && skippedTodayCards.isEmpty {
                                 Section {
                                     Text(kind.emptyText)
                                         .foregroundStyle(.secondary)
@@ -10755,7 +11432,6 @@ struct TaskDefinitionListView: View {
                 TaskDefinitionEditView(
                     definition: definition,
                     taskTags: taskTags,
-                    initialTag: definition.tag,
                     onSave: { updated in onSaveDefinition(updated) },
                     onDelete: { onDeleteDefinition(definition) },
                     onCreateTask: onCreateTaskOccurrence == nil
@@ -10822,8 +11498,14 @@ struct TaskDefinitionListView: View {
     private var pastTagOptions: [String] {
         var options: [String] = []
         for card in pastCardsInRange {
-            let tag = card.effective.tag
-            if !options.contains(tag) { options.append(tag) }
+            // Every tag on the past task is a choice,
+            // and a tagless past task offers 「タグなし」
+            // (the empty name) as its own choice.
+            let names = card.effective.tags.isEmpty
+                ? [""] : card.effective.tags
+            for tag in names where !options.contains(tag) {
+                options.append(tag)
+            }
         }
         return options
     }
@@ -10873,7 +11555,10 @@ struct TaskDefinitionListView: View {
         let threshold = pastEstimateOverrunThreshold
         return pastCardsInRange.filter { card in
             (pastTagFilter == nil
-             || card.effective.tag == pastTagFilter)
+             || (pastTagFilter == ""
+                 ? card.effective.tags.isEmpty
+                 : card.effective.tags.contains(
+                     pastTagFilter ?? "")))
             && (query.isEmpty
                 || card.effective.text
                     .localizedCaseInsensitiveContains(query))
@@ -11034,9 +11719,7 @@ struct TaskDefinitionListView: View {
         if let estimateActual = card.estimateActualText {
             parts.append(estimateActual)
         }
-        if !card.effective.tag.isEmpty {
-            parts.append(card.effective.tag)
-        }
+        parts += card.effective.tags
         if let finished = card.occurrence.finishedDay {
             let scheduled = Calendar.current.startOfDay(
                 for: card.occurrence.effectiveDay)
@@ -11181,39 +11864,20 @@ struct TaskDefinitionListView: View {
         ) { $0.sortKey(boundary: boundary) }
     }
 
+    /// The editor's previous/next sequence for this
+    /// list, in display order: the 「また今度」 section
+    /// first, then the future rows.
+    private var futureNavigationItems:
+        [TaskEditNavigationItem] {
+        skippedTodayCards.map { .card($0) }
+            + futureRows.map(\.navigationItem)
+    }
+
     @ViewBuilder
     private func futureRow(_ row: FutureRow) -> some View {
         switch row {
         case .card(let card):
-            Button {
-                openOccurrence(
-                    card, items: futureRows.map(\.navigationItem))
-            } label: {
-                ListRowContentView(text: card.effective.text,
-                           subtitle: futureCardSubtitle(card),
-                           isPreview: false)
-            }
-            .buttonStyle(.plain)
-            .contextMenu { futureCardMenu(card) }
-            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                Button {
-                    openOccurrence(
-                        card,
-                        items: futureRows.map(\.navigationItem))
-                } label: {
-                    Label("編集", systemImage: "pencil")
-                }
-                .tint(.blue)
-                Button(role: .destructive) {
-                    onDeleteOccurrence?(card)
-                } label: {
-                    Label(card.definition.repeatKind == .once
-                              ? "このタスクを削除" : "この回を削除",
-                          systemImage: "trash")
-                }
-            }
-            .listRowInsets(EdgeInsets(top: 4, leading: 16,
-                                      bottom: 4, trailing: 16))
+            futureCardRow(card, isSkippedToday: false)
         case .preview(let entry):
             Button {
                 editingDefinition = entry.definition
@@ -11228,6 +11892,57 @@ struct TaskDefinitionListView: View {
         }
     }
 
+    /// One 「また今度」 section row: the same row as a
+    /// future occurrence, with 「今やる」 added to its
+    /// long-press menu.
+    @ViewBuilder
+    private func skippedTodayRow(
+        _ card: TaskCardData
+    ) -> some View {
+        futureCardRow(card, isSkippedToday: true)
+    }
+
+    /// The one row for a real occurrence in this list,
+    /// shared by the future rows and the 「また今度」
+    /// section so editing, deletion and the subtitle
+    /// cannot drift apart between them.
+    @ViewBuilder
+    private func futureCardRow(
+        _ card: TaskCardData, isSkippedToday: Bool
+    ) -> some View {
+        Button {
+            openOccurrence(
+                card, items: futureNavigationItems)
+        } label: {
+            ListRowContentView(text: card.effective.text,
+                       subtitle: futureCardSubtitle(card),
+                       isPreview: false)
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            futureCardMenu(
+                card, isSkippedToday: isSkippedToday)
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+            Button {
+                openOccurrence(
+                    card, items: futureNavigationItems)
+            } label: {
+                Label("編集", systemImage: "pencil")
+            }
+            .tint(.blue)
+            Button(role: .destructive) {
+                onDeleteOccurrence?(card)
+            } label: {
+                Label(card.definition.repeatKind == .once
+                          ? "このタスクを削除" : "この回を削除",
+                      systemImage: "trash")
+            }
+        }
+        .listRowInsets(EdgeInsets(top: 4, leading: 16,
+                                  bottom: 4, trailing: 16))
+    }
+
     private func previewSubtitle(_ entry: TaskRepeatPreviewEntry) -> String {
         let definition = entry.definition
         var parts = [entry.day.formatted(
@@ -11236,9 +11951,7 @@ struct TaskDefinitionListView: View {
             parts.append(definition.timeText)
         }
         parts.append("繰り返し予定")
-        if !definition.tag.isEmpty {
-            parts.append("#\(definition.tag)")
-        }
+        parts += definition.tags.map { "#\($0)" }
         return parts.joined(separator: "・")
     }
 
@@ -11274,10 +11987,22 @@ struct TaskDefinitionListView: View {
             case .restDays:
                 return ("休みの日", [3, 0, 0])
             case .dayStyle:
+                // 通常の日 and 休みの日 keep the group
+                // positions their dedicated kinds had;
+                // added styles follow 休みの日.
+                let order: [Int]
+                switch definition.repeatStyleID {
+                case DayKind.normal.rawValue:
+                    order = [2, 0, 0]
+                case DayKind.rest.rawValue:
+                    order = [3, 0, 0]
+                default:
+                    order = [3, 0, 1]
+                }
                 return (taskDayStyleName(
                             styleID: definition.repeatStyleID)
                             ?? "過ごし方",
-                        [3, 0, 1])
+                        order)
             case .weekdays:
                 return ("週単位 平日", [4, 1, 0])
             case .weekends:
@@ -11317,7 +12042,10 @@ struct TaskDefinitionListView: View {
             case .monthlyLastNormalDay:
                 return [3, 0]
             case .monthlyLastDayStyle:
-                return [3, 1]
+                // 通常の日's last day keeps the position
+                // its dedicated kind had.
+                return [3, definition.repeatStyleID
+                    == DayKind.normal.rawValue ? 0 : 1]
             case .monthlyLastDay:
                 return [4, 0]
             case .yearly:
@@ -11391,28 +12119,44 @@ struct TaskDefinitionListView: View {
     private func futureCardSubtitle(_ card: TaskCardData) -> String {
         // The actual calendar date with the start time, so a
         // logical day and a start time before the day boundary
-        // never combine into a misleading date.
+        // never combine into a misleading date. A dateless
+        // task (only in the 「また今度」 section; future
+        // rows always have a date) says 「日付なし」
+        // instead of its anchor day, and a dated one
+        // keeps its original scheduled day, which
+        // 「また今度」 never moves.
         let calendarDay = card.occurrence.actualCalendarDay
             ?? DayBoundary.current.calendarDay(
                 logicalDay: card.occurrence.effectiveDay,
                 hasStartTime: card.effective.hasStartTime,
                 hour: card.effective.hour, minute: card.effective.minute)
-        var parts = [calendarDay.formatted(
-            .dateTime.year(.twoDigits).month(.twoDigits).day(.twoDigits))]
+        var parts = [card.effective.hasScheduledDate
+            ? calendarDay.formatted(
+                .dateTime.year(.twoDigits).month(.twoDigits).day(.twoDigits))
+            : "日付なし"]
         if card.effective.hasStartTime {
             parts.append(card.effective.timeText)
         }
-        if !card.effective.tag.isEmpty {
-            parts.append("#\(card.effective.tag)")
-        }
+        parts += card.effective.tags.map { "#\($0)" }
         return parts.joined(separator: "・")
     }
 
     @ViewBuilder
-    private func futureCardMenu(_ card: TaskCardData) -> some View {
+    private func futureCardMenu(
+        _ card: TaskCardData, isSkippedToday: Bool
+    ) -> some View {
+        if isSkippedToday, let onUndoSkip {
+            Button {
+                onUndoSkip(card)
+            } label: {
+                Label(SkipActionWording.undoTitle,
+                      systemImage: SkipActionWording
+                        .symbolName(isSkipped: true))
+            }
+        }
         Button {
             openOccurrence(
-                card, items: futureRows.map(\.navigationItem))
+                card, items: futureNavigationItems)
         } label: {
             Label("編集", systemImage: "pencil")
         }
@@ -11488,7 +12232,7 @@ struct TaskDefinitionListView: View {
         if kind == .repeating {
             Button {
                 if let link = TaskSendLink.linkText(
-                    for: definition) {
+                    for: definition, tagOrder: taskTags) {
                     shareLinkText = link
                 } else {
                     showingSendUnavailable = true

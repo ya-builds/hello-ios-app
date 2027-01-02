@@ -79,9 +79,10 @@ enum LegacyCoreDataReader {
         hidden.forEach(addTagName)
         snapshot.tagKinds.keys.forEach(addTagName)
         snapshot.items.flatMap(\.tagNames).forEach(addTagName)
-        snapshot.definitions.map(\.tag).forEach(addTagName)
-        snapshot.templates.map(\.tag).forEach(addTagName)
-        snapshot.occurrences.compactMap(\.overrideTag)
+        snapshot.definitions.flatMap(\.tags).forEach(addTagName)
+        snapshot.templates.flatMap(\.tags).forEach(addTagName)
+        snapshot.occurrences
+            .flatMap { $0.overrideTags ?? [] }
             .forEach(addTagName)
 
         // Compare trimmed names throughout: a category saved

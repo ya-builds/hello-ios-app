@@ -140,7 +140,14 @@ struct WeatherTaskState: Codable, Equatable {
     var startTimeEnabled: Bool = false
     var startHour: Int = 7
     var startMinute: Int = 0
-    /// Task tag for the created task. Nil means the first task tag.
+    /// Task tags for the created task, in tag-list
+    /// order; empty means タグなし. Nil only in a state
+    /// saved before multiple tags, where it meant
+    /// 「一番上のタスクタグ」: it is converted once, to
+    /// the first task tag at that moment, and never
+    /// follows later reordering. `taskTag` mirrors the
+    /// first tag for older versions.
+    var taskTags: [String]?
     var taskTag: String?
     /// Time bands whose rain probability counts. Never empty:
     /// the last selected band cannot be deselected, because
@@ -175,6 +182,7 @@ struct WeatherTaskState: Codable, Equatable {
     /// `normalised` never brings the current location back.
     static var initial: WeatherTaskState {
         var state = WeatherTaskState()
+        state.taskTags = []
         state.places = []
         state.source = .city
         state.locationListUnified = true
@@ -202,7 +210,24 @@ struct WeatherTaskState: Codable, Equatable {
         startMinute = container.tolerantInt(
             forKey: .startMinute, default: 0,
             label: "天気で作成するタスクの開始分", range: 0...59)
-        taskTag = try container.decodeIfPresent(String.self, forKey: .taskTag)
+        let legacyTaskTag = try container.decodeIfPresent(
+            String.self, forKey: .taskTag)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let decodedTags = try container.decodeIfPresent(
+            [String].self, forKey: .taskTags) {
+            taskTags = TaskTags.normalized(decodedTags)
+            taskTag = taskTags?.first
+        } else if let legacyTaskTag, !legacyTaskTag.isEmpty {
+            // A specific tag was chosen: that one tag,
+            // selected.
+            taskTags = [legacyTaskTag]
+            taskTag = legacyTaskTag
+        } else {
+            // 「一番上のタスクタグ」: converted once the
+            // current tag order is known.
+            taskTags = nil
+            taskTag = nil
+        }
         // A state or backup without this field starts from
         // the same initial selection as everyone else.
         targetTimeBands = try container.decodeIfPresent(
@@ -352,7 +377,9 @@ final class WeatherTaskStore: ObservableObject {
     var startTimeEnabled: Bool { state.startTimeEnabled }
     var startHour: Int { state.startHour }
     var startMinute: Int { state.startMinute }
-    var taskTag: String? { state.taskTag }
+    /// The chosen tags; empty before the one-time
+    /// legacy conversion has run and for タグなし.
+    var taskTags: [String] { state.taskTags ?? [] }
     var targetTimeBands: [WeatherTimeBand] { state.targetTimeBands }
     var rainProbabilityThreshold: Int {
         state.rainProbabilityThreshold
@@ -411,15 +438,70 @@ final class WeatherTaskStore: ObservableObject {
         save()
     }
 
-    /// Nil (or empty) means the first task tag.
-    func setTaskTag(_ tag: String?) {
-        let trimmed = tag?.trimmingCharacters(in: .whitespacesAndNewlines)
-        state.taskTag = (trimmed?.isEmpty ?? true) ? nil : trimmed
+    func setTaskTags(_ tags: [String]) {
+        state.taskTags = TaskTags.normalized(tags)
+        state.taskTag = state.taskTags?.first
+        save()
+    }
+
+    /// One-time conversion of the old 「一番上のタスク
+    /// タグ」 choice: the first task tag right now
+    /// becomes the one selected tag, keeping how the
+    /// created task came out; later reordering does not
+    /// change it. No task tag at all converts to
+    /// タグなし, without creating a tag.
+    func convertLegacyTaskTagIfNeeded(
+        taskTagsInOrder: [String]
+    ) {
+        guard state.taskTags == nil else { return }
+        state.taskTags = taskTagsInOrder.first.map { [$0] } ?? []
+        state.taskTag = state.taskTags?.first
+        save()
+    }
+
+    /// A tag deleted or turned into a normal tag comes
+    /// off the selection alone; the rest stay, and none
+    /// left means タグなし.
+    func removeTaskTag(_ tag: String) {
+        guard let tags = state.taskTags,
+              tags.contains(tag) else { return }
+        state.taskTags = TaskTags.removing([tag], from: tags)
+        state.taskTag = state.taskTags?.first
+        save()
+    }
+
+    /// Renaming (or merging) a tag follows in the
+    /// selection, without duplicates.
+    func renameTaskTag(_ old: String, to new: String) {
+        guard let tags = state.taskTags,
+              tags.contains(old) else { return }
+        state.taskTags = TaskTags.replacing(
+            old, with: new, in: tags)
+        state.taskTag = state.taskTags?.first
+        save()
+    }
+
+    /// After a restore, tags that are no longer task
+    /// tags there come off the selection alone.
+    func pruneTaskTags(keeping taskTagsInOrder: [String]) {
+        convertLegacyTaskTagIfNeeded(
+            taskTagsInOrder: taskTagsInOrder)
+        guard let tags = state.taskTags else { return }
+        let kept = TaskTags.ordered(
+            tags.filter { taskTagsInOrder.contains($0) },
+            by: taskTagsInOrder)
+        guard kept != tags else { return }
+        state.taskTags = kept
+        state.taskTag = kept.first
         save()
     }
 
     private static func normalised(_ input: WeatherTaskState) -> WeatherTaskState {
         var state = input
+        state.taskTags = state.taskTags.map {
+            TaskTags.normalized($0)
+        }
+        state.taskTag = state.taskTags?.first
         state.cityName = state.cityName.trimmingCharacters(in: .whitespacesAndNewlines)
         if state.cityLatitude == nil || state.cityLongitude == nil {
             state.cityLatitude = nil
@@ -1517,6 +1599,7 @@ struct WeatherTaskSettingsSection: View {
     var onPermission: () -> Void
 
     @State private var cityText = ""
+    @State private var newTagText = ""
 
     var body: some View {
         DisclosureGroup("天気", isExpanded: $isExpanded) {
@@ -1708,19 +1791,25 @@ struct WeatherTaskSettingsSection: View {
                     }
                 ), displayedComponents: .hourAndMinute)
             }
-            Picker("タグ", selection: Binding(
-                get: { store.taskTag ?? "" },
-                set: { store.setTaskTag($0.isEmpty ? nil : $0) }
-            )) {
-                Text("一番上のタスクタグ").tag("")
-                ForEach(taskTags, id: \.self) { tag in
-                    Text(tag).tag(tag)
-                }
-                if let selected = store.taskTag, !taskTags.contains(selected) {
-                    Text(selected).tag(selected)
-                }
-            }
-            .tint(.primary)
+            Text("タグ")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            // The same two-row chip selection as the
+            // task editors; all off means タグなし.
+            // New tags are made in the task editor, so
+            // no new-tag field here.
+            TagChipSelectionView(
+                options: taskTags,
+                selected: Binding(
+                    get: { Set(store.taskTags) },
+                    set: { selected in
+                        store.setTaskTags(
+                            TaskTags.ordered(
+                                Array(selected),
+                                by: taskTags))
+                    }),
+                newTag: $newTagText,
+                showsNewTagField: false)
             if store.enabled {
                 if store.locationPermissionNeeded {
                     Button("現在地の許可を確認") { onPermission() }
@@ -1734,6 +1823,13 @@ struct WeatherTaskSettingsSection: View {
                 }
             }
             SettingsExplanationView("傘タスク：予報を確認し、条件でその日だけ出します。朝にアプリを開いたときと、日替わり処理（裏）のときに、その日の予報を確認します。対象時刻範囲で選んだ時間帯の降水確率が\(store.rainProbabilityThreshold)%以上で「傘を持っていく」をその日だけ出し、選んだ時間帯の中で一番高い降水確率がタスク名に入ります。期限はその日の終わりで、過ぎたら自動で終了します。場所は複数登録でき、現在地も同じリストに入れられます。条件に当たった場所のうち一番上の場所がタスク名に入ります。現在地は確認のときだけ使い、取得できないときはその場所だけ飛ばします。天気予報：気象庁（取得できないときのみOpen-Meteo）")
+        }
+        .onAppear {
+            // Convert the old 「一番上のタスクタグ」
+            // choice once, with the tag order as it is
+            // when the settings are first shown.
+            store.convertLegacyTaskTagIfNeeded(
+                taskTagsInOrder: taskTags)
         }
     }
 

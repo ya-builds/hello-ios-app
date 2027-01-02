@@ -206,7 +206,7 @@ enum StartedEntryLiveActivityActionHandler {
             .filter {
                 $0.isRemainingToday
                     && isLiveActivityTarget(
-                        tags: [$0.effective.tag],
+                        tags: $0.effective.tags,
                         target: liveActivityTag,
                         linkStore: linkStore)
             }
@@ -331,7 +331,7 @@ enum StartedEntryLiveActivityActionHandler {
             .filter {
                 $0.isRemainingToday && $0.occurrence.startedAt != nil
                     && isLiveActivityTarget(
-                        tags: [$0.effective.tag],
+                        tags: $0.effective.tags,
                         target: liveActivityTag,
                         linkStore: linkStore)
             }
