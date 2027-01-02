@@ -6132,7 +6132,7 @@ struct ContentView: View {
     @State private var prefetchBodyFailureIDs: Set<UUID> = []
     @State private var didRestoreStartup = false
     /// The last site waiting to be opened at
-    /// startup (起動時=最後のサイト), held until
+    /// startup (起動時=最後に見たサイト), held until
     /// the list has appeared and every pending
     /// entrance (a notification tap and the like)
     /// has run, so a chosen destination wins over
@@ -8347,7 +8347,7 @@ struct ContentView: View {
                 refreshNotifications(firstLaunch: true, origin: .immediate)
             if !didRestoreStartup {
                 didRestoreStartup = true
-                // Why 最後のサイト did or did not
+                // Why 最後に見たサイト did or did not
                 // open, in the diagnostic record:
                 // the setting, how many opened
                 // sites are held, whether the last
@@ -12670,13 +12670,56 @@ struct ContentView: View {
 
     private var basicBehaviorGroup: some View {
             DisclosureGroup("基本動作", isExpanded: behaviorExpansion("basic")) {
-                Picker("起動時", selection: $startupModeRaw) {
-                    ForEach(AppSettings.choices(.startupMode),
-                            id: \.value) { choice in
-                        Text(choice.label).tag(choice.value)
+                // The choice names are long
+                // (一覧＋前回サイトなし and the
+                // like), and the plain Picker
+                // wrapped the chosen name onto
+                // a second line. This row keeps
+                // the chosen name on one line at
+                // its full width, like the theme
+                // and font menu rows; only this
+                // setting's row changes.
+                HStack(spacing: 8) {
+                    Text("起動時")
+                    Spacer()
+                    Menu {
+                        Picker("起動時",
+                               selection: $startupModeRaw) {
+                            ForEach(
+                                AppSettings.choices(
+                                    .startupMode),
+                                id: \.value) { choice in
+                                Text(choice.label)
+                                    .tag(choice.value)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Text(AppSettings.choices(
+                                    .startupMode)
+                                .first {
+                                    $0.value
+                                        == startupModeRaw
+                                }?.label
+                                ?? AppSettings.choices(
+                                    .startupMode)
+                                    .first?.label
+                                ?? "")
+                                .lineLimit(1)
+                                .fixedSize(
+                                    horizontal: true,
+                                    vertical: false)
+                                .foregroundStyle(.secondary)
+                            Image(systemName:
+                                "chevron.up.chevron.down")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .foregroundStyle(.primary)
                     }
+                    .tint(.primary)
+                    .accessibilityLabel("起動時")
                 }
-                .tint(.primary)
                 Toggle("スワイプ左右を入れ替え", isOn: $swipeSwapped)
                 Picker(AppSettings.label(.doneDisplayMode), selection: $doneDisplayModeRaw) {
                     ForEach(AppSettings.choices(.doneDisplayMode),
@@ -22901,6 +22944,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.157", ["設定の「起動時」の選択肢の名前を、上から「一覧＋前回サイトなし」「一覧＋前回サイトあり」「最後に見たサイト」にし、折り返さず1行で見えるようにしました。"]),
         ("7.156", ["予定一覧で、開始中の予定がなく次の予定まで空いているときに「次の予定までの時間」を表示するようにしました。"]),
         ("7.155", ["小説の保存ページで、スクリプトとCSSを話ごとに保存せず、ドメインに1つの共通部品として保存するようにし、保存データの容量を減らしました。", "サイト画面で上のタイトルを長押ししても、今までのタイトル全文などの表示が出なかった問題を直しました。", "設定の「起動時」の選択肢の並びと名前を、上から「一覧＋前回サイトなし」「前回サイト復元」「最後のサイト」になるようにしました。", "未来のタスク一覧で「また今度」区分の場所を、検索条件の下、明日の区分の上にしました。", "過去のタスク、未来のタスク、繰り返し、お掃除確認のプレビューの画面で「閉じる」の場所を右上から左上にしました。"]),
         ("7.154", ["一覧の「＋」メニューの並びを、上から「タスクを追加」「サイトを追加」「リンクで追加」になるように直しました。", "起動時に「最後のサイト」を開く設定で、最後に開いたサイトの記録が残っていないときも、開いたサイトの中で最終オープン日時が一番新しいサイトを開くようにし、記録の保存をまとめました。"]),
