@@ -102,7 +102,7 @@ jobs:
           ASSETS=(HelloApp.ipa icon/AppIcon-1024.png)
 
           cat > release-notes.md <<'NOTES'
-          - 小説画面のメニューから、今読んでいる話のWebページを別画面で見られるようにしました。
+          - 繰り返しではないタスクの「今日はやらない」を、終了させず今日だけ対象から外して明日また未完了で戻るようにしました。
           NOTES
 
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -147,13 +147,13 @@ jobs:
                       "bundleIdentifier": "com.example.helloapp",
                       "developerName": "ya-builds",
                       "subtitle": "毎日ちょっとずつでもやっていこう",
-                      "localizedDescription": "小説画面のメニューから、今読んでいる話のWebページを別画面で見られるようにしました。",
+                      "localizedDescription": "繰り返しではないタスクの「今日はやらない」を、終了させず今日だけ対象から外して明日また未完了で戻るようにしました。",
                       "iconURL": icon_url,
                       "tintColor": "14B8A6",
                       "version": version,
                       "buildVersion": build,
                       "versionDate": date,
-                      "versionDescription": "小説画面のメニューから、今読んでいる話のWebページを別画面で見られるようにしました。",
+                      "versionDescription": "繰り返しではないタスクの「今日はやらない」を、終了させず今日だけ対象から外して明日また未完了で戻るようにしました。",
                       "downloadURL": download_url,
                       "size": size,
                       "versions": [
@@ -161,7 +161,7 @@ jobs:
                               "version": version,
                               "buildVersion": build,
                               "date": date,
-                              "localizedDescription": "小説画面のメニューから、今読んでいる話のWebページを別画面で見られるようにしました。",
+                              "localizedDescription": "繰り返しではないタスクの「今日はやらない」を、終了させず今日だけ対象から外して明日また未完了で戻るようにしました。",
                               "downloadURL": download_url,
                               "size": size,
                             "sha256": sha256,
