@@ -15,9 +15,7 @@ enum HolidayCalendarSettings {
 
     /// 休みの日's event title when its own row is empty:
     /// the long-standing 休暇 default.
-    static var restDefaultEventTitle: String {
-        AppSettings.defaultString(.holidayCalendarEventTitle)
-    }
+    static var restDefaultEventTitle: String { "休暇" }
 
     static func normalizedTitle(_ title: String) -> String {
         let trimmed = title.trimmingCharacters(

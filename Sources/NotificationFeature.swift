@@ -32,25 +32,15 @@ enum RemainingNotificationScope: String, Codable, CaseIterable, Identifiable {
 /// through the shared `DayTypeCalendar` (registered periods,
 /// then Japanese holidays, then weekday) -- the same judgement
 /// the tag target days use, never a second weekday/holiday
-/// table. The older dedicated values "normalOnly" / "restOnly"
-/// still decode, as the unified form naming 通常の日 /
-/// 休みの日, so an older save or backup keeps its exact
-/// meaning and the next save writes the unified form. A value
-/// in neither form is kept as read and matches no day, never
-/// quietly moved to another target.
+/// table. A value in neither form (including the older
+/// dedicated "normalOnly" / "restOnly") is kept as read and
+/// matches no day, never quietly moved to another target.
 struct RemainingNotificationTargetDay: Codable, CaseIterable,
     Identifiable, Equatable, Hashable {
     var rawValue: String
 
     init(rawValue: String) {
-        switch rawValue {
-        case "normalOnly":
-            self.rawValue = "style:\(DayKind.normal.rawValue)"
-        case "restOnly":
-            self.rawValue = "style:\(DayKind.rest.rawValue)"
-        default:
-            self.rawValue = rawValue
-        }
+        self.rawValue = rawValue
     }
 
     static let unspecified = RemainingNotificationTargetDay(

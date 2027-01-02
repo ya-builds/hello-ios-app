@@ -8086,10 +8086,21 @@ enum PageSaver {
             // for this HTML keys the judgement
             // cache, instead of hashing the same
             // HTML again inside the judgement.
-            let links = NovelLinkDetector.judgement(
-                html: html, currentURL: pageURL,
-                item: item, store: store,
-                fingerprint: htmlFingerprint).links
+            // The judgement itself runs off the
+            // main actor, the same entrance the
+            // prefetch side already used: over a
+            // large HTML its anchor scan held the
+            // screen for the whole page. The login
+            // judgement above still comes first,
+            // and nothing is saved or queued
+            // before this returns, so the order
+            // and the recorded links are unchanged.
+            MainStallDiagnostic.note("判定")
+            let links = await NovelLinkDetector
+                .judgementOffMain(
+                    html: html, currentURL: pageURL,
+                    item: item, store: store,
+                    fingerprint: htmlFingerprint).links
             if links.previous != nil
                 || links.next != nil {
                 linkRecord = PageArchiveStore
@@ -8104,6 +8115,7 @@ enum PageSaver {
         guard acceptResult() else {
             return SaveArchiveResult(outcome: .failed)
         }
+        MainStallDiagnostic.note("保存")
         let saved = await Task.detached(
             priority: .userInitiated
         ) {

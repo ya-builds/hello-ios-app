@@ -14,10 +14,10 @@ private enum PocketLinkIntentData {
     }
 
     /// Tags that count as today's targets, following the same badge
-    /// scope the app's 「今日の残り」 list uses (weekday settings
-    /// included, optional sites excluded by the caller).
+    /// scope the app's 「今日の残り」 list uses (optional sites
+    /// excluded by the caller).
     static var todayTargetTags: BadgeTargetScope {
-        // Same derivation the screen and background runs use.
+        // Same reading the screen and background runs use.
         BackgroundBadgeTargets.tags(
             on: DayBoundary.logicalDate(for: Date()))
     }
@@ -265,24 +265,16 @@ enum PocketLinkTaskDeadline: String, AppEnum {
 /// included) through the separate 過ごし方 parameter,
 /// because an AppEnum's cases are fixed while added
 /// styles are registered by the user; together they
-/// offer the same choices as the in-app editor. The
-/// dedicated 通常の日 / 休みの日 cases stay so a
-/// shortcut made before the unification still runs;
-/// it creates the unified form, exactly as choosing
-/// that style through the 過ごし方 parameter does.
+/// offer the same choices as the in-app editor.
 enum PocketLinkTaskRepeat: String, AppEnum {
     case once
     case daily
-    case normalDays
-    case restDays
     case dayStyle
     case weekdays
     case weekends
     case weekly
     case monthly
     case monthlyWeekday
-    case monthlyNormalDay
-    case monthlyLastNormalDay
     case monthlyDayStyle
     case monthlyLastDayStyle
     case monthlyLastDay
@@ -294,16 +286,12 @@ enum PocketLinkTaskRepeat: String, AppEnum {
     static var caseDisplayRepresentations: [PocketLinkTaskRepeat: DisplayRepresentation] = [
         .once: "1回だけ",
         .daily: "毎日",
-        .normalDays: "通常の日",
-        .restDays: "休みの日",
         .dayStyle: "過ごし方",
         .weekdays: "平日（月〜金）",
         .weekends: "土日",
         .weekly: "曜日指定",
         .monthly: "毎月",
         .monthlyWeekday: "毎月第○曜日",
-        .monthlyNormalDay: "通常の日の○日目",
-        .monthlyLastNormalDay: "通常の日の最後の日",
         .monthlyDayStyle: "過ごし方の○日目",
         .monthlyLastDayStyle: "過ごし方の最後の日",
         .monthlyLastDay: "月末",
@@ -451,14 +439,10 @@ struct AddPocketLinkTaskIntent: AppIntent {
             parameters.deadlineMinute = parts.minute
         }
         parameters.autoExpire = autoExpire
-        // A shortcut made with a dedicated 通常の日 /
-        // 休みの日 case creates the unified named-style
-        // form, the same as naming that style here.
-        let unified = repeatKind.kind.unified(
-            styleID: repeatKind.kind.isDayStyleKind
-                ? dayStyle?.id : nil)
-        parameters.repeatKind = unified.kind
-        parameters.repeatStyleID = unified.styleID
+        parameters.repeatKind = repeatKind.kind
+        parameters.repeatStyleID =
+            repeatKind.kind.isDayStyleKind
+            ? normalizedRepeatStyleID(dayStyle?.id) : nil
         parameters.weekdays = weekdays ?? []
         parameters.monthDay = monthDay
         parameters.intervalValue = intervalValue ?? 1

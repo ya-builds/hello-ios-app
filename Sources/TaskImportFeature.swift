@@ -77,11 +77,8 @@ struct TaskImportEntry: Decodable {
     /// by its registered name and/or its id, 通常の日
     /// and 休みの日 included. Either one alone is
     /// enough; when both are written they must name the
-    /// same active style. The older dedicated kinds
-    /// ("normalDays" / "restDays" / "monthlyNormalDay" /
-    /// "monthlyLastNormalDay") still read, as the unified
-    /// form naming 通常の日 / 休みの日, and these fields
-    /// are ignored beside them, as they always were.
+    /// same active style. The older dedicated kinds no
+    /// longer read; such an entry is rejected.
     var repeatStyleName: String?
     var repeatStyleID: String?
     var shortcutName: String?
@@ -248,16 +245,6 @@ enum TaskImportParser {
         } else {
             kind = .once
         }
-        // An older file's dedicated 通常の日 / 休みの日
-        // kind reads as the unified named-過ごし方 form;
-        // the style it already meant needs no name field.
-        var impliedStyleID: String?
-        let unified = kind.unified(styleID: nil)
-        if unified.kind != kind {
-            kind = unified.kind
-            impliedStyleID = unified.styleID
-        }
-
         // No start date means a blank date, like the other
         // outside routes; the import day stays as the anchor
         // a repeat counts from.
@@ -384,8 +371,8 @@ enum TaskImportParser {
         // a repeat that lands on no day. For other kinds
         // the fields are ignored, like a shift written
         // for a kind that does not offer it.
-        var repeatStyleID: String? = impliedStyleID
-        if kind.isDayStyleKind, impliedStyleID == nil {
+        var repeatStyleID: String?
+        if kind.isDayStyleKind {
             let writtenID = normalizedRepeatStyleID(
                 entry.repeatStyleID)
             let writtenName = (entry.repeatStyleName ?? "")

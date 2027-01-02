@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         WatchSyncManager.shared.activate()
         NetworkActivityOverlay.installIfNeeded()
         ThermalDiagnosticMonitor.shared.start()
+        MainStallDiagnostic.start()
         AutoLockPreventer.shared.start()
         RemainingNotificationActionHandler.registerCategories()
         DiagnosticRecordingStore.mirrorCurrentValue()
@@ -645,15 +646,6 @@ private struct StartupGateView: View {
                         // marking (legacy deletion), then run
                         // the usual startup work.
                         try? CoreDatabase.migrateIfNeeded()
-                        // First launch after updating:
-                        // rewrite the older dedicated
-                        // 通常の日 / 休みの日 forms in the
-                        // unified named-過ごし方 form, once.
-                        // Readers convert the older form
-                        // either way; this settles the
-                        // stored form itself.
-                        DayStyleUnificationMigration
-                            .runIfNeeded()
                         StartupGuard.clearProtectedUnits()
                         _ = StartupGuard.createMarker()
                         CoreDatabase.finalizeExpiredSiteDeletions()

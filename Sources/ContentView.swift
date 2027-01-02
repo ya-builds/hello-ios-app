@@ -3718,14 +3718,9 @@ struct BehaviorBackup: Codable {
     /// is still read. Missing in both places keeps the
     /// current value on restore.
     var dayBoundaryMinutes: Int? = nil
-    /// 休みの日のカレンダー登録: the event title and the
-    /// destination calendar's name travel in the backup.
-    /// The calendar identifier never does; the destination
-    /// is chosen again on the restore screen. Optional so
-    /// older backups still decode; missing means the
-    /// initial title and no destination.
-    var holidayCalendarEventTitle: String? = nil
-    var holidayCalendarName: String? = nil
+    /// 休みの日のカレンダー登録先の名前と予定名は、過ごし方
+    /// 一覧（dayStyles）の中の休みの日だけに書く。登録先の
+    /// 識別子は書かず、リストア画面で選び直す。
     /// 過ごし方ごとの通知開始時刻, in its stored form (a JSON
     /// map from 過ごし方 to minutes after midnight; a kind
     /// with no entry is 「いつも通り」). Optional so older
@@ -3740,7 +3735,6 @@ struct BehaviorBackup: Codable {
              wifiPrefetch, futureRepeatPreviewEnabled,
              futureRepeatPreviewDays, pomodoro, health, weather,
              timeouts, dayBoundaryMinutes,
-             holidayCalendarEventTitle, holidayCalendarName,
              dayKindNotificationStarts
     }
 }
@@ -3845,13 +3839,9 @@ struct SettingsBackup: Codable {
     var shortcutName: String? = nil
     var categories: [String]? = nil
     var globalPageZoom: Double?
-    var badgeTarget: String?
-    var badgeTargetsByWeekday: [String: String]?
     var swipeSwapped: Bool?
-    var badgeWeekdaysByTag: [String: [Int]]?
-    /// Unified day selection per target tag. Optional so older backup
-    /// files still decode; missing means the weekday settings above
-    /// are used with their exact legacy meaning.
+    /// Day selection per target tag. Optional so older backup
+    /// files still decode; missing means no target tags.
     var badgeDaySelectionsByTag: [String: DaySelection]? = nil
     /// Registered 通常の日／休みの日 periods. Optional so older backup
     /// files still decode; missing means no registered periods.
@@ -3984,8 +3974,7 @@ struct SettingsBackup: Codable {
         case displayMode, initialCategory, globalCheckTiming, sortMode,
              startupMode, reminders, signingEnabled, signingHour,
              signingMinute, shortcutName, categories, globalPageZoom,
-             badgeTarget, badgeTargetsByWeekday, swipeSwapped,
-             badgeWeekdaysByTag, badgeDaySelectionsByTag,
+             swipeSwapped, badgeDaySelectionsByTag,
              dayPeriodOverrides, dayStyles, badgeCountMode,
              tagDisplayOrder,
              tagColors, hiddenFromTagBarTags, excludedFromAllTags,
@@ -4422,12 +4411,6 @@ extension BehaviorBackup {
             forKey: .dayBoundaryMinutes,
             label: AppSettings.label(.dayBoundaryMinutes),
             range: 0...1439)
-        holidayCalendarEventTitle = container.tolerantOptional(
-            String.self, forKey: .holidayCalendarEventTitle,
-            label: AppSettings.label(.holidayCalendarEventTitle))
-        holidayCalendarName = container.tolerantOptional(
-            String.self, forKey: .holidayCalendarName,
-            label: AppSettings.label(.holidayCalendarName))
         dayKindNotificationStarts = container.tolerantOptional(
             String.self, forKey: .dayKindNotificationStarts,
             label: AppSettings.label(
@@ -4589,10 +4572,7 @@ extension SettingsBackup {
             shortcutName: nil,
             categories: nil,
             globalPageZoom: nil,
-            badgeTarget: nil,
-            badgeTargetsByWeekday: nil,
             swipeSwapped: nil,
-            badgeWeekdaysByTag: nil,
             badgeDaySelectionsByTag: nil,
             dayPeriodOverrides: nil,
             dayStyles: nil,
@@ -4676,31 +4656,9 @@ extension SettingsBackup {
             String.self, forKey: .categories, label: "タグ")
         globalPageZoom = container.tolerantOptional(
             Double.self, forKey: .globalPageZoom, label: AppSettings.label(.globalPageZoom))
-        badgeTarget = container.tolerantOptional(
-            String.self, forKey: .badgeTarget, label: AppSettings.label(.badgeTarget))
-        badgeTargetsByWeekday = container.tolerantOptionalDictionary(
-            String.self, forKey: .badgeTargetsByWeekday,
-            label: AppSettings.label(.badgeTargetsByWeekday))
         swipeSwapped = container.tolerantOptional(
             Bool.self, forKey: .swipeSwapped,
             label: AppSettings.label(.swipeSwapped))
-        badgeWeekdaysByTag = container.tolerantOptionalDictionary(
-            [Int].self, forKey: .badgeWeekdaysByTag,
-            label: AppSettings.label(.badgeWeekdaysByTag))
-        if let weekdaysByTag = badgeWeekdaysByTag {
-            var cleaned: [String: [Int]] = [:]
-            var dropped = false
-            for (tag, days) in weekdaysByTag {
-                let kept = days.filter { (1...7).contains($0) }
-                if kept.count != days.count { dropped = true }
-                cleaned[tag] = kept
-            }
-            if dropped {
-                decoder.decodeIssues?.recordUnreadable(
-                    AppSettings.label(.badgeWeekdaysByTag))
-            }
-            badgeWeekdaysByTag = cleaned
-        }
         badgeDaySelectionsByTag = container.tolerantOptionalDictionary(
             DaySelection.self, forKey: .badgeDaySelectionsByTag,
             label: AppSettings.label(.badgeDaySelectionsByTag))
@@ -5287,10 +5245,6 @@ extension PendingBackup {
                 if behavior.timeouts == nil {
                     computed.append(AppSettings.label(.timeoutSettings))
                 }
-                if behavior.holidayCalendarEventTitle == nil {
-                    computed.append(AppSettings.label(
-                        .holidayCalendarEventTitle))
-                }
                 if behavior.dayKindNotificationStarts == nil {
                     // A backup from before this setting
                     // restores every 過ごし方 to 「いつも通り」.
@@ -5303,18 +5257,11 @@ extension PendingBackup {
                     AppSettings.label(.healthSteps),
                     AppSettings.label(.weatherTasks),
                     AppSettings.label(.timeoutSettings),
-                    AppSettings.label(.holidayCalendarEventTitle),
                     AppSettings.label(.dayKindNotificationStarts)
                 ])
             }
             if settings.globalPageZoom == nil {
                 computed.append(AppSettings.label(.globalPageZoom))
-            }
-            if settings.badgeTarget == nil {
-                computed.append(AppSettings.label(.badgeTarget))
-            }
-            if settings.badgeTargetsByWeekday == nil {
-                computed.append(AppSettings.label(.badgeTargetsByWeekday))
             }
             if settings.badgeCountMode == nil {
                 computed.append(AppSettings.label(.badgeCountMode))
@@ -5343,8 +5290,9 @@ extension PendingBackup {
             if settings.tagDisplayOrder == nil {
                 computed.append("タグの表示順")
             }
-            if settings.badgeWeekdaysByTag == nil {
-                computed.append(AppSettings.label(.badgeWeekdaysByTag))
+            if settings.badgeDaySelectionsByTag == nil {
+                computed.append(AppSettings.label(
+                    .badgeDaySelectionsByTag))
             }
         }
         // Notification / novel single settings and the
@@ -5397,7 +5345,7 @@ extension PendingBackup {
                 "サイトの目安時間", "サイトの開始日時",
                 "サイトの前回の実際時間", "保存ページの消し方",
                 "タグ", "タグの色", "タグの表示順",
-                AppSettings.label(.badgeWeekdaysByTag), AppSettings.label(.badgeDaySelectionsByTag),
+                AppSettings.label(.badgeDaySelectionsByTag),
                 AppSettings.label(.dayPeriods), AppSettings.label(.dayStyles),
                 "タグバーに出さないタグ",
                 "削除済みタグ", "削除待ちサイト"
@@ -5550,8 +5498,6 @@ extension PendingBackup {
                 AppSettings.label(.sortMode),
                 AppSettings.label(.startupMode),
                 AppSettings.label(.globalPageZoom),
-                AppSettings.label(.badgeTarget),
-                AppSettings.label(.badgeTargetsByWeekday),
                 AppSettings.label(.swipeSwapped),
                 AppSettings.label(.badgeCountMode),
                 AppSettings.label(.scheduleFreeTimeMinutes),
@@ -5625,8 +5571,6 @@ extension PendingBackup {
                 AppSettings.label(.healthSteps),
                 AppSettings.label(.weatherTasks),
                 AppSettings.label(.timeoutSettings),
-                AppSettings.label(.holidayCalendarEventTitle),
-                AppSettings.label(.holidayCalendarName),
                 AppSettings.label(.dayKindNotificationStarts)
             ]
             if appearanceLabels.contains(label) {
@@ -6088,13 +6032,8 @@ struct ContentView: View {
     @AppStorage(AppSettings.key(.sortMode)) private var sortModeRaw = AppSettings.defaultString(.sortMode)
     @AppStorage(AppSettings.key(.startupMode)) private var startupModeRaw = AppSettings.defaultString(.startupMode)
     @AppStorage(AppSettings.key(.globalPageZoom)) private var globalPageZoom = AppSettings.defaultDouble(.globalPageZoom)
-    @AppStorage(AppSettings.key(.badgeTarget)) private var badgeTarget = AppSettings.defaultString(.badgeTarget)
-    @AppStorage(AppSettings.key(.badgeTargetsByWeekday)) private var badgeTargetsByWeekdayRaw = AppSettings.defaultString(.badgeTargetsByWeekday)
-    // Empty means "not migrated yet": the tag/weekday view is derived from the
-    // legacy standard + weekday-override settings until first edited.
-    @AppStorage(AppSettings.key(.badgeWeekdaysByTag)) private var badgeWeekdaysByTagRaw = AppSettings.defaultString(.badgeWeekdaysByTag)
-    // Empty means no unified day selections yet: they are derived from
-    // the weekday settings above until first edited.
+    // Empty means no day selections stored: no target tags
+    // until the user sets them in the tag tab.
     @AppStorage(AppSettings.key(.badgeDaySelectionsByTag)) private var badgeDaySelectionsByTagRaw = AppSettings.defaultString(.badgeDaySelectionsByTag)
     /// Registered 通常の日／休みの日 periods (DayPeriodStore defaults).
     @State private var dayPeriods: [DayPeriodOverride] = DayPeriodStore.load()
@@ -7527,9 +7466,6 @@ struct ContentView: View {
         var hideEmptyTags: Bool
         var globalCheckTimingRaw: String
         var scheduleFreeTimeMinutes: Int
-        var badgeTarget: String
-        var badgeTargetsByWeekdayRaw: String
-        var badgeWeekdaysByTagRaw: String
         var badgeDaySelectionsByTagRaw: String
         var dayPeriods: [DayPeriodOverride]
         var nearRangeMinutes: Int
@@ -7974,11 +7910,6 @@ struct ContentView: View {
             globalCheckTimingRaw: globalCheckTimingRaw,
             scheduleFreeTimeMinutes:
                 scheduleFreeTimeMinutes,
-            badgeTarget: badgeTarget,
-            badgeTargetsByWeekdayRaw:
-                badgeTargetsByWeekdayRaw,
-            badgeWeekdaysByTagRaw:
-                badgeWeekdaysByTagRaw,
             badgeDaySelectionsByTagRaw:
                 badgeDaySelectionsByTagRaw,
             dayPeriods: dayPeriods,
@@ -8843,24 +8774,6 @@ struct ContentView: View {
                 if oldTab != newTab {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 }
-            }
-            .onChange(of: badgeTarget) { _, _ in
-                updateBadge()
-                saveTodayRecord()
-                wasAllDone = isAllBadgeTargetsDone
-                refreshNotifications()
-            }
-            .onChange(of: badgeTargetsByWeekdayRaw) { _, _ in
-                updateBadge()
-                saveTodayRecord()
-                wasAllDone = isAllBadgeTargetsDone
-                refreshNotifications()
-            }
-            .onChange(of: badgeWeekdaysByTagRaw) { _, _ in
-                updateBadge()
-                saveTodayRecord()
-                wasAllDone = isAllBadgeTargetsDone
-                refreshNotifications()
             }
             .onChange(of: badgeDaySelectionsByTagRaw) { _, _ in
                 updateBadge()
@@ -12948,13 +12861,6 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
             }
             DisclosureGroup("バッジ", isExpanded: behaviorExpansion("badge")) {
-                Picker("バッジの対象", selection: $badgeTarget) {
-                    Text("すべて").tag("すべて")
-                    ForEach(store.categories, id: \.self) { tag in Text(tag).tag(tag) }
-                    Text("なし").tag("なし")
-                }
-                .tint(.primary)
-                .pickerStyle(.menu)
                 Picker("バッジの数", selection: $badgeCountModeRaw) {
                     ForEach(AppSettings.choices(.badgeCountMode),
                             id: \.value) { choice in
@@ -12963,9 +12869,7 @@ struct ContentView: View {
                 }
                 .tint(.primary)
                 .pickerStyle(.menu)
-                Text(storedBadgeWeekdaysByTag == nil && storedBadgeDaySelectionsByTag == nil
-                     ? "バッジ件数と「今日は済み」の対象です。任意サイトは入りません。過ごし方はタグタブで設定できます。"
-                     : "タグタブで過ごし方を設定しているため、そちらが優先されます。標準に戻すにはタグタブで過ごし方の設定をやめてください。")
+                Text("バッジ件数と「今日は済み」の対象は、タグタブのタグごとの対象の日で決まります。任意サイトは入りません。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -13138,18 +13042,10 @@ struct ContentView: View {
                 saveTagDisplayOrder(moved)
             }
             Button { showingAddCategory = true } label: { Label("タグを追加", systemImage: "plus") }
-            if storedBadgeWeekdaysByTag != nil || storedBadgeDaySelectionsByTag != nil {
-                Button(role: .destructive) {
-                    badgeWeekdaysByTagRaw = ""
-                    badgeDaySelectionsByTagRaw = ""
-                } label: {
-                    Label("過ごし方の設定をやめて標準に戻す", systemImage: "arrow.uturn.backward")
-                }
-            }
         } header: {
             Text("タグとバッジ対象")
         } footer: {
-            SettingsExplanationView("タグとバッジ対象：並び・過ごし方・優先順位の設定です。行を押すとタグ編集が開き、ドラッグで並び替えられます。順番はタグバーに反映され、各タグの下に「今日は済み」の対象が出ます。「すべてと連動」のタグは「すべて」の過ごし方をそのまま使います。過ごし方は土日・祝日と、設定→動作→基本動作で登録した期間で決まり、平日・土日は曜日のみです。ここで設定すると、バッジの対象よりこの設定が優先されます。任意サイトは入りません。")
+            SettingsExplanationView("タグとバッジ対象：並び・過ごし方・優先順位の設定です。行を押すとタグ編集が開き、ドラッグで並び替えられます。順番はタグバーに反映され、各タグの下に「今日は済み」の対象が出ます。「すべてと連動」のタグは「すべて」の過ごし方をそのまま使います。過ごし方は土日・祝日と、設定→動作→基本動作で登録した期間で決まり、平日・土日は曜日のみです。対象の日を設定していないタグは、バッジと「今日は済み」の対象になりません。任意サイトは入りません。")
         }
     }
     .environment(\.editMode, .constant(.active))
@@ -13645,9 +13541,7 @@ struct ContentView: View {
             selectedTags.insert(new)
         }
         if initialCategory == old { initialCategory = new }
-        if badgeTarget == old { badgeTarget = new }
-        renameWeekdayTarget(old, to: new)
-        renameBadgeWeekdayTag(old, to: new)
+        renameBadgeSelectionTag(old, to: new)
         notificationStore.renameTag(old, to: new)
         reconcileTagSelectionWithTagBar()
         editingCategoryError = nil
@@ -13675,8 +13569,7 @@ struct ContentView: View {
         taskStore.clearTemplateTag(category)
         selectedTags.remove(category)
         if initialCategory == category { initialCategory = "すべて" }
-        if badgeTarget == category { badgeTarget = "すべて" }
-        removeBadgeWeekdayTag(category)
+        removeBadgeSelectionTag(category)
         if editingCategory == category { editingCategory = nil }
         updateBadge()
         refreshNotifications()
@@ -13954,7 +13847,7 @@ struct ContentView: View {
             }
         }
     } message: {
-        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの表示倍率、バッジの対象とタグごとの過ごし方、過ごし方の期間、過ごし方ごとの通知開始時刻、休みの日の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・また今度の表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み、空き時間を表示する間隔、自動ロックを止める時間）、キャラクター・アクセントカラー・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ（プリセットも消えます）、ヘルスケア、天気、未完了通知ルール、時報（全部消えます）、日替わり処理で昨日分の通知を消す設定、リマインダー（全部消えます）、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、診断の記録（全体と裏処理、バックアップに含めるかどうか）、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説の文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 過ごし方（名前・色・印と、増やした過ごし方の登録先カレンダー・予定名）、登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）、ダウンロード済みのポモドーロ環境音。")
+        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの表示倍率、タグごとの対象の日（対象タグはなくなります）、過ごし方の期間、過ごし方ごとの通知開始時刻、休みの日の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・また今度の表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み、空き時間を表示する間隔、自動ロックを止める時間）、キャラクター・アクセントカラー・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ（プリセットも消えます）、ヘルスケア、天気、未完了通知ルール、時報（全部消えます）、日替わり処理で昨日分の通知を消す設定、リマインダー（全部消えます）、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、診断の記録（全体と裏処理、バックアップに含めるかどうか）、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説の文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 過ごし方（名前・色・印と、増やした過ごし方の登録先カレンダー・予定名）、登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）、ダウンロード済みのポモドーロ環境音。")
     }
     .onAppear {
         pageDiagnosticText = PageDiagnostic.text
@@ -17092,9 +16985,6 @@ struct ContentView: View {
         sortModeRaw = AppSettings.resetString(.sortMode)
         startupModeRaw = AppSettings.resetString(.startupMode)
         globalPageZoom = AppSettings.resetDouble(.globalPageZoom)
-        badgeTarget = AppSettings.resetString(.badgeTarget)
-        badgeTargetsByWeekdayRaw = AppSettings.resetString(.badgeTargetsByWeekday)
-        badgeWeekdaysByTagRaw = AppSettings.resetString(.badgeWeekdaysByTag)
         badgeDaySelectionsByTagRaw = AppSettings.resetString(.badgeDaySelectionsByTag)
         dayPeriods = []
         DayPeriodStore.save(dayPeriods)
@@ -19092,8 +18982,6 @@ struct ContentView: View {
         settings.tagDisplayOrder = settings.tagDisplayOrder.map {
             $0.map(renamed).filter { !$0.isEmpty }
         }
-        settings.badgeWeekdaysByTag =
-            renameKeys(settings.badgeWeekdaysByTag)
         settings.badgeDaySelectionsByTag =
             renameKeys(settings.badgeDaySelectionsByTag)
         if var weather = settings.behavior?.weather {
@@ -19110,13 +18998,6 @@ struct ContentView: View {
         if settings.initialCategory == old {
             settings.initialCategory = new.isEmpty ? "すべて" : new
         }
-        if settings.badgeTarget == old {
-            settings.badgeTarget = new.isEmpty ? "すべて" : new
-        }
-        settings.badgeTargetsByWeekday =
-            settings.badgeTargetsByWeekday.map {
-                $0.mapValues(renamed)
-            }
         if var notifications = settings.notifications {
             notifications.rules = notifications.rules?.map { rule in
                 var rule = rule
@@ -19575,16 +19456,11 @@ struct ContentView: View {
                     } else {
                         store.resetDisplayOrder()
                     }
-                    if let weekdays = settings.badgeWeekdaysByTag {
-                        badgeWeekdaysByTag = Dictionary(uniqueKeysWithValues: weekdays.map { ($0.key, Set($0.value)) })
-                    } else {
-                        badgeWeekdaysByTagRaw = ""
-                    }
                     if let selections = settings.badgeDaySelectionsByTag {
                         badgeDaySelectionsByTag = selections
                     } else {
-                        // Older backup: weekday settings keep their
-                        // exact legacy meaning via derivation.
+                        // No selections in the file: no
+                        // target tags after a replace.
                         badgeDaySelectionsByTagRaw = ""
                     }
                     // Older backup: no registered periods,
@@ -19669,26 +19545,7 @@ struct ContentView: View {
                             && !existingTagNames.contains(tag) {
                             merged[tag] = selection
                         }
-                        // A new tag carried only in the legacy
-                        // weekday form still joins with that
-                        // meaning (no weekdays reads as off).
-                        if let weekdays = settings.badgeWeekdaysByTag {
-                            for (tag, days) in weekdays
-                            where merged[tag] == nil
-                                && !existingTagNames.contains(tag) {
-                                merged[tag] = DaySelection(
-                                    legacyWeekdays: Set(days))
-                            }
-                        }
                         badgeDaySelectionsByTag = merged
-                    } else if let weekdays = settings.badgeWeekdaysByTag {
-                        var merged = badgeWeekdaysByTag
-                        for (tag, days) in weekdays
-                        where merged[tag] == nil
-                            && !existingTagNames.contains(tag) {
-                            merged[tag] = Set(days)
-                        }
-                        badgeWeekdaysByTag = merged
                     }
                     // Adding never overwrites a style that
                     // is already here (a deleted one stays
@@ -20066,9 +19923,6 @@ struct ContentView: View {
             // not this device's current value.
             globalPageZoom = settings.globalPageZoom
                 ?? AppSettings.defaultDouble(.globalPageZoom)
-            badgeTarget = settings.badgeTarget
-                ?? AppSettings.defaultString(.badgeTarget)
-            badgeTargetsByWeekday = settings.badgeTargetsByWeekday ?? [:]
             badgeCountModeRaw = settings.badgeCountMode
                 ?? AppSettings.resetString(.badgeCountMode)
             swipeSwapped = settings.swipeSwapped
@@ -20197,11 +20051,12 @@ struct ContentView: View {
                     keeping: taskCategories)
                 // Missing in an older backup means initial values.
                 TimeoutSettingsStore.save(behavior.timeouts ?? TimeoutSettings())
-                // 休みの日's title comes from the file and
-                // its destination from the restore screen
-                // (the backup carries only the calendar
-                // name), both written onto the style
-                // itself.
+                // 休みの日's title comes from the file's
+                // 過ごし方 list and its destination from
+                // the restore screen (the backup carries
+                // only the calendar name), both written
+                // onto the style itself. A file with no
+                // 過ごし方 list restores the initial title.
                 setRestDayStyleCalendar(
                     destinationID:
                         options.holidayCalendarID ?? "",
@@ -20209,9 +20064,9 @@ struct ContentView: View {
                         options.holidayCalendarName ?? "",
                     eventTitle: HolidayCalendarSettings
                         .normalizedTitle(
-                            behavior
-                                .holidayCalendarEventTitle
-                                ?? ""))
+                            settings.dayStyles?
+                                .first { $0.id == "rest" }?
+                                .eventTitle ?? ""))
                 // Missing in an older backup means every
                 // 過ごし方 is 「いつも通り」; a written value
                 // is restored as written.
@@ -20258,10 +20113,6 @@ struct ContentView: View {
             if initialCategory != "すべて", initialCategory != "なし",
                !deletedTagNames.contains(initialCategory) {
                 store.addCategory(initialCategory)
-            }
-            if badgeTarget != "すべて", badgeTarget != "なし",
-               !deletedTagNames.contains(badgeTarget) {
-                store.addCategory(badgeTarget)
             }
             if let appearance = settings.appearance {
                 bearName = appearance.bearName
@@ -21593,51 +21444,9 @@ struct ContentView: View {
         flushDeferredSurfaceRebuildsIfSiteUpdateFinished()
     }
 
-    private var badgeTargetsByWeekday: [String: String] {
-        get {
-            StoredJSON.loadStringEncoded(
-                [String: String].self,
-                raw: badgeTargetsByWeekdayRaw) ?? [:]
-        }
-        nonmutating set {
-            if let text = StoredJSON.stringEncoded(newValue) {
-                badgeTargetsByWeekdayRaw = text
-            }
-        }
-    }
-
-    private func renameWeekdayTarget(_ old: String, to new: String) {
-        var dict = badgeTargetsByWeekday
-        for key in dict.keys where dict[key] == old { dict[key] = new }
-        badgeTargetsByWeekday = dict
-    }
-
-    /// Stored tag -> weekdays (1=Sun ... 7=Sat). Nil until the user first
-    /// edits the tag/weekday settings; until then the effective legacy
-    /// standard/weekday-override settings are derived without changing them.
-    private var storedBadgeWeekdaysByTag: [String: [Int]]? {
-        StoredJSON.loadStringEncoded(
-            [String: [Int]].self, raw: badgeWeekdaysByTagRaw)
-    }
-
-    private var badgeWeekdaysByTag: [String: Set<Int>] {
-        get {
-            // Same derivation background runs use; the stored
-            // values above are already in UserDefaults.
-            BackgroundBadgeTargets.weekdaysByTag()
-        }
-        nonmutating set {
-            let stored = newValue.mapValues { $0.sorted() }
-            if let text = StoredJSON.stringEncoded(stored) {
-                badgeWeekdaysByTagRaw = text
-            }
-        }
-    }
-
-    /// Stored unified day selections. Nil until the user first edits
-    /// a target tag's day selection; until then selections are derived
-    /// from the weekday settings with their exact legacy meaning
-    /// (Mon-Fri stays 平日 including holidays, and so on).
+    /// Stored day selections. Nil until the user first edits
+    /// a target tag's day selection; until then there are no
+    /// target tags.
     private var storedBadgeDaySelectionsByTag: [String: DaySelection]? {
         StoredJSON.loadStringEncoded(
             [String: DaySelection].self,
@@ -21652,13 +21461,6 @@ struct ContentView: View {
             if let text = StoredJSON.stringEncoded(newValue) {
                 badgeDaySelectionsByTagRaw = text
             }
-            // Keep the legacy weekday view in step so older backups
-            // and readers still see approximately the same targets,
-            // switched-off tags included as covering no weekdays.
-            // A linked tag resolves to the すべて selection here;
-            // the stored selection itself stays linked.
-            badgeWeekdaysByTag = newValue.legacyWeekdaysByTag(
-                knownTags: Set(tagDisplayOrder))
         }
     }
 
@@ -21706,16 +21508,15 @@ struct ContentView: View {
             || selection.kind == .linkedToAll {
             let selections = badgeDaySelectionsByTag
             let covered = selections
-                .effectiveSelection(for: tag)?.legacyWeekdays
+                .effectiveSelection(for: tag)?.coveredWeekdays
                 ?? (selection.kind == .linkedToAll
-                    ? selections["すべて"]?.legacyWeekdays
-                    : selection.legacyWeekdays)
+                    ? selections["すべて"]?.coveredWeekdays
+                    : selection.coveredWeekdays)
                 ?? []
             selection.weekdays = covered.isEmpty
                 ? [2, 3, 4, 5, 6] : Array(covered).sorted()
         }
         selection.kind = kind
-        selection.normalizeUnifiedDayStyle()
         setBadgeSelection(tag: tag, selection: selection)
     }
 
@@ -21761,10 +21562,10 @@ struct ContentView: View {
         if selection.kind != .weekly {
             let selections = badgeDaySelectionsByTag
             days = selections
-                .effectiveSelection(for: tag)?.legacyWeekdays
+                .effectiveSelection(for: tag)?.coveredWeekdays
                 ?? (selection.kind == .linkedToAll
-                    ? selections["すべて"]?.legacyWeekdays
-                    : selection.legacyWeekdays)
+                    ? selections["すべて"]?.coveredWeekdays
+                    : selection.coveredWeekdays)
                 ?? []
         }
         if days.contains(weekday) { days.remove(weekday) } else { days.insert(weekday) }
@@ -21773,44 +21574,30 @@ struct ContentView: View {
         setBadgeSelection(tag: tag, selection: selection)
     }
 
-    /// The target scope for `day` under the unified day
-    /// selections and registered periods.
+    /// The target scope for `day` under the day selections
+    /// and registered periods.
     private func badgeTags(on day: Date) -> BadgeTargetScope {
         badgeDaySelectionsByTag.targetScope(
             on: day, overrides: dayPeriods)
     }
 
-    private func renameBadgeWeekdayTag(_ old: String, to new: String) {
-        if storedBadgeDaySelectionsByTag != nil {
-            var selections = badgeDaySelectionsByTag
-            if let selection = selections.removeValue(forKey: old), selections[new] == nil {
-                selections[new] = selection
-            }
-            badgeDaySelectionsByTag = selections
-            return
+    private func renameBadgeSelectionTag(
+        _ old: String, to new: String
+    ) {
+        guard storedBadgeDaySelectionsByTag != nil else { return }
+        var selections = badgeDaySelectionsByTag
+        if let selection = selections.removeValue(forKey: old),
+           selections[new] == nil {
+            selections[new] = selection
         }
-        guard storedBadgeWeekdaysByTag != nil else { return }
-        var dict = badgeWeekdaysByTag
-        if let days = dict.removeValue(forKey: old) {
-            dict[new] = (dict[new] ?? []).union(days)
-        }
-        badgeWeekdaysByTag = dict
+        badgeDaySelectionsByTag = selections
     }
 
-    private func removeBadgeWeekdayTag(_ tag: String) {
-        var legacy = badgeTargetsByWeekday
-        legacy = legacy.filter { $0.value != tag }
-        badgeTargetsByWeekday = legacy
-        if storedBadgeDaySelectionsByTag != nil {
-            var selections = badgeDaySelectionsByTag
-            selections.removeValue(forKey: tag)
-            badgeDaySelectionsByTag = selections
-            return
-        }
-        guard storedBadgeWeekdaysByTag != nil else { return }
-        var dict = badgeWeekdaysByTag
-        dict.removeValue(forKey: tag)
-        badgeWeekdaysByTag = dict
+    private func removeBadgeSelectionTag(_ tag: String) {
+        guard storedBadgeDaySelectionsByTag != nil else { return }
+        var selections = badgeDaySelectionsByTag
+        selections.removeValue(forKey: tag)
+        badgeDaySelectionsByTag = selections
     }
 
     private var todayBadgeTags: BadgeTargetScope {
@@ -22805,7 +22592,7 @@ enum BackupImportFileShape {
         let stringKeys: Set<String> = [
             "displayMode", "initialCategory",
             "globalCheckTiming", "sortMode", "startupMode",
-            "shortcutName", "badgeTarget", "badgeCountMode",
+            "shortcutName", "badgeCountMode",
             "backupSavedPagesFrequency"
         ]
         let boolKeys: Set<String> = [
@@ -22830,7 +22617,6 @@ enum BackupImportFileShape {
             "backgroundDiagnosticLines"
         ]
         let objectKeys: Set<String> = [
-            "badgeTargetsByWeekday", "badgeWeekdaysByTag",
             "badgeDaySelectionsByTag", "tagColors",
             "novelSettings", "novelProgress",
             "novelEpisodeLists", "novelEpisodeChains",
@@ -22889,10 +22675,9 @@ struct ImportBackupView: View {
     /// the file carries one. The identifier never travels,
     /// so the destination is chosen again here.
     private var backupHolidayCalendarName: String {
-        backup.settings?.behavior?.holidayCalendarName
-            ?? backup.settings?.dayStyles?
-                .first { $0.id == "rest" }?
-                .calendarDestinationName
+        backup.settings?.dayStyles?
+            .first { $0.id == "rest" }?
+            .calendarDestinationName
             ?? ""
     }
 
@@ -23296,6 +23081,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.160", ["一覧の更新中に画面が固まって無反応になることがある問題を直しました。", "起動時に行っていた過ごし方の形式変換を削除しました。古い形式で保存された通常の日・休みの日の設定は読み込めなくなります。"]),
         ("7.159", ["一覧で個別更新を押したとき、同じホストのサイトが更新中なら順番待ちにして、1サイトずつ確認と先取りを行うようにしました。", "設定の基本動作に「自動ロックを止める時間」を追加し、最後の操作から10分から60分まで5分刻みで自動ロックを止められるようにしました。項目名をタップすると説明が出ます。"]),
         ("7.158", ["タスクの「新規タスクを作成」を、単発タスクでは「流用して新規タスクを作成」、繰り返しタスクでは「流用して1回分を作成」に変更し、開く画面のタイトルにも「流用」を入れるようにしました。", "予定一覧で、経過・実績・目安時間が60分以上のとき、時間と分で表示するようにしました。経過時間は分までの表示にしました。", "設定の「起動時」の行の文字色を通常の色にしました。"]),
         ("7.157", ["設定の「起動時」の選択肢の名前を、上から「一覧＋前回サイトなし」「一覧＋前回サイトあり」「最後に見たサイト」にし、折り返さず1行で見えるようにしました。"]),
@@ -28760,6 +28546,7 @@ enum PageDiagnostic {
                 ("一括開始", 1), ("一括終了", 1),
                 ("一括内訳", 1), ("一括書き込み", 1),
                 ("一括アクセス", 1), ("熱状態", 1),
+                ("画面停止", 1),
                 ("起動時判定", 2),
                 ("ページデータ内訳",
                  DiagnosticLogLimit.maxLines)

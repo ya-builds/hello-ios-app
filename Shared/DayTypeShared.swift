@@ -110,9 +110,7 @@ enum DayStyleStore {
     /// deleted, and keep their fixed name, colour and mark:
     /// only the rest day's calendar destination and event
     /// title are read back from a stored record. Duplicate
-    /// ids keep the first record. When no list is stored
-    /// yet, the rest day inherits the older
-    /// holiday-calendar settings as they stand.
+    /// ids keep the first record.
     private static func normalised(
         _ stored: [DayStyle]
     ) -> [DayStyle] {
@@ -133,15 +131,6 @@ enum DayStyleStore {
                 rest.eventTitle = style.eventTitle
             default: custom.append(style)
             }
-        }
-        if stored.isEmpty {
-            rest.calendarDestinationID = AppSettings.string(
-                .holidayCalendarID)
-            rest.calendarDestinationName = AppSettings.string(
-                .holidayCalendarName)
-            let title = AppSettings.string(
-                .holidayCalendarEventTitle)
-            if !title.isEmpty { rest.eventTitle = title }
         }
         return [normal, rest] + custom
     }
@@ -277,15 +266,11 @@ extension DayPeriodOverride {
 /// weekdays, one named 過ごし方 (通常の日 and 休みの日 included,
 /// through `DaySelection.styleID`), or linked to the すべて
 /// tag's selection (tags only; すべて itself cannot link to
-/// itself). `normalDays` / `restDays` are the older dedicated
-/// kinds, kept only so a value saved by an older version (or an
-/// older backup) still decodes; reading one converts it to
-/// `.dayStyle` naming 通常の日 / 休みの日, so nothing new is
-/// ever stored in the dedicated form.
+/// itself). The older dedicated `normalDays` / `restDays`
+/// kinds no longer decode; such a selection falls back to
+/// 曜日指定 with no weekdays and matches no day.
 enum DaySelectionKind: String, Codable, CaseIterable, Identifiable, Equatable {
     case daily
-    case normalDays
-    case restDays
     case weekdays
     case weekends
     case weekly
@@ -297,8 +282,6 @@ enum DaySelectionKind: String, Codable, CaseIterable, Identifiable, Equatable {
     var label: String {
         switch self {
         case .daily: return "毎日"
-        case .normalDays: return "通常の日"
-        case .restDays: return "休みの日"
         case .weekdays: return "平日"
         case .weekends: return "土日"
         case .weekly: return "曜日指定"
@@ -329,48 +312,6 @@ struct DaySelection: Codable, Equatable {
         self.weekdays = Array(Set(weekdays.filter { (1...7).contains($0) })).sorted()
         self.isTargetEnabled = isTargetEnabled
         self.styleID = styleID
-        normalizeUnifiedDayStyle()
-    }
-
-    /// The one conversion from the older dedicated
-    /// 通常の日 / 休みの日 kinds to the unified named-
-    /// 過ごし方 form. The weekdays and the on/off switch
-    /// stay as they are, and the days matched do not
-    /// change. A style id kept from an earlier choice is
-    /// replaced: the dedicated kind already said which
-    /// style it meant.
-    mutating func normalizeUnifiedDayStyle() {
-        switch kind {
-        case .normalDays:
-            kind = .dayStyle
-            styleID = DayKind.normal.rawValue
-        case .restDays:
-            kind = .dayStyle
-            styleID = DayKind.rest.rawValue
-        default:
-            break
-        }
-    }
-
-    /// The selection equivalent to an existing weekday set, so settings
-    /// saved before day selections existed keep their exact meaning:
-    /// Mon-Fri stays 平日 (holidays included), Sat/Sun stays 土日, and
-    /// anything else stays 曜日指定 with the same weekdays.
-    init(legacyWeekdays weekdays: Set<Int>) {
-        let days = weekdays.filter { (1...7).contains($0) }
-        switch days {
-        case Set(1...7):
-            self.init(kind: .daily, weekdays: Array(days))
-        case Set(2...6):
-            self.init(kind: .weekdays, weekdays: Array(days))
-        case Set([1, 7]):
-            self.init(kind: .weekends, weekdays: Array(days))
-        default:
-            // The old weekday-only form had no separate
-            // on/off switch: no weekdays meant 対象なし.
-            self.init(kind: .weekly, weekdays: Array(days),
-                      isTargetEnabled: !days.isEmpty)
-        }
     }
 
     var label: String {
@@ -385,22 +326,19 @@ struct DaySelection: Codable, Equatable {
     }
 
     /// Weekdays the chosen target days cover on a plain week,
-    /// regardless of the on/off switch. Used to keep the
-    /// legacy weekday settings in step for older backups/readers
-    /// and to preserve the covered weekdays while switched off.
-    /// 通常の日 / 休みの日 have no fixed weekdays; Mon-Fri / Sat-Sun is
-    /// the closest legacy approximation.
-    var legacyWeekdays: Set<Int> {
+    /// regardless of the on/off switch, so switching to
+    /// 曜日指定 keeps the weekdays the previous selection
+    /// covered. 通常の日 / 休みの日 have no fixed weekdays;
+    /// Mon-Fri / Sat-Sun is the closest approximation.
+    var coveredWeekdays: Set<Int> {
         switch kind {
         case .daily: return Set(1...7)
-        case .normalDays, .weekdays: return Set(2...6)
-        case .restDays, .weekends: return Set([1, 7])
+        case .weekdays: return Set(2...6)
+        case .weekends: return Set([1, 7])
         case .weekly: return Set(weekdays)
         case .dayStyle:
-            // 通常の日 / 休みの日 keep the same legacy
-            // approximation their dedicated kinds had, so
-            // converting them does not change the legacy
-            // weekday view. An added style covers no
+            // 通常の日 / 休みの日 use the Mon-Fri / Sat-Sun
+            // approximation. An added style covers no
             // fixed weekdays.
             switch styleID {
             case DayKind.normal.rawValue: return Set(2...6)
@@ -421,10 +359,6 @@ struct DaySelection: Codable, Equatable {
         switch kind {
         case .daily:
             return true
-        case .normalDays:
-            return DayTypeCalendar.kind(for: day, overrides: overrides) == .normal
-        case .restDays:
-            return DayTypeCalendar.kind(for: day, overrides: overrides) == .rest
         case .weekdays:
             return (2...6).contains(weekday)
         case .weekends:
@@ -518,47 +452,6 @@ extension Dictionary where Key == String, Value == DaySelection {
             }))
     }
 
-    /// The legacy weekday-only view of these selections, for
-    /// older backups/readers. A switched-off tag covers no
-    /// weekdays. When すべて is on but some tag is switched
-    /// off, すべて is expanded over the known tags instead,
-    /// so the old union judgement cannot pull a switched-off
-    /// tag back in through すべて.
-    func legacyWeekdaysByTag(
-        knownTags: Set<String> = []
-    ) -> [String: Set<Int>] {
-        func coveredWeekdays(for tag: String) -> Set<Int> {
-            guard self[tag]?.isTargetEnabled == true,
-                  let effective = effectiveSelection(for: tag),
-                  effective.isTargetEnabled else { return [] }
-            return effective.legacyWeekdays
-        }
-        let excluded = Set(keys.filter {
-            self[$0]?.isTargetEnabled == false
-        })
-        guard let all = self["すべて"], all.isTargetEnabled,
-              !excluded.isEmpty else {
-            // Inside this Dictionary extension, plain
-            // `Dictionary(...)` would mean Dictionary<String,
-            // DaySelection>; spell out the legacy value type.
-            return [String: Set<Int>](
-                uniqueKeysWithValues: keys.map {
-                    ($0, coveredWeekdays(for: $0))
-                })
-        }
-        var result: [String: Set<Int>] = [:]
-        for tag in knownTags.union(keys) {
-            if tag == "すべて" || excluded.contains(tag) {
-                result[tag] = []
-            } else if self[tag] != nil {
-                result[tag] = coveredWeekdays(for: tag)
-                    .union(all.legacyWeekdays)
-            } else {
-                result[tag] = all.legacyWeekdays
-            }
-        }
-        return result
-    }
 }
 
 // In an extension so the explicit initializers stay as they are;
@@ -593,11 +486,6 @@ extension DaySelection {
         styleID = container.tolerantOptional(
             String.self, forKey: .styleID,
             label: "過ごし方", recordMissing: false)
-        // An older save or backup naming 通常の日 /
-        // 休みの日 by its dedicated kind reads as the
-        // unified named-過ごし方 form, with the same
-        // meaning; the next save writes that form.
-        normalizeUnifiedDayStyle()
     }
 }
 

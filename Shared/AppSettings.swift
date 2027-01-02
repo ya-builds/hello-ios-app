@@ -22,14 +22,12 @@ import Foundation
 enum AppSettingID: String, CaseIterable {
     // Display / behaviour
     case displayMode, initialCategory, checkTiming, sortMode
-    case startupMode, globalPageZoom, badgeTarget
-    case badgeTargetsByWeekday, badgeWeekdaysByTag
+    case startupMode, globalPageZoom
     case badgeDaySelectionsByTag, badgeCountMode
     case siteSettingsSort, swipeSwapped, hideEmptyTags
     case scheduleFreeTimeMinutes
     case dayBoundaryMinutes, autoLockPreventMinutes, dayPeriods
-    case holidayCalendarEventTitle, holidayCalendarID
-    case holidayCalendarName, dayKindNotificationStarts, dayStyles
+    case dayKindNotificationStarts, dayStyles
     // Permissions / share sheet / Face ID lock
     case linkTaskAddAllowed, linkTaskAddConfirmation
     case shortcutTaskAddAllowed, shortcutTaskAddConfirmation
@@ -410,22 +408,10 @@ enum AppSettings {
                         choice("1.15", "大"),
                         choice("1.3", "特大")],
               backup: .included),
-        .init(id: .badgeTarget, label: "バッジの対象",
-              defaultsKey: "pocketLink.badgeTarget",
-              defaultValue: .string("すべて"), backup: .included,
-              note: "選択肢はタグ一覧＋なし"),
-        .init(id: .badgeTargetsByWeekday, label: "曜日ごとのバッジ対象",
-              defaultsKey: "pocketLink.badgeTargetsByWeekday",
-              defaultValue: .string("{}"), backup: .included,
-              note: "旧形式。タグごとの対象の日が優先される"),
-        .init(id: .badgeWeekdaysByTag, label: "タグごとのバッジ対象曜日",
-              defaultsKey: "pocketLink.badgeWeekdaysByTag",
-              defaultValue: .string(""), backup: .included,
-              note: "空は未移行。旧形式から導出される"),
         .init(id: .badgeDaySelectionsByTag, label: "タグごとの対象の日",
               defaultsKey: "pocketLink.badgeDaySelectionsByTag",
               defaultValue: .string(""), backup: .included,
-              note: "空は未設定。曜日設定から導出される"),
+              note: "空は対象なし。初期化でも空になる"),
         .init(id: .badgeCountMode, label: "バッジの数",
               defaultsKey: "pocketLink.badgeCountMode",
               defaultValue: .string("unopened"),
@@ -490,19 +476,6 @@ enum AppSettings {
               defaultsKey: nil, defaultValue: nil,
               backup: .included, reset: .owner,
               note: "中心データ（SQLite）。DayPeriodStoreが正"),
-        .init(id: .holidayCalendarEventTitle, label: "休暇の予定名",
-              defaultsKey: "pocketLink.holidayCalendar.eventTitle",
-              defaultValue: .string("休暇"), backup: .included,
-              note: "空は初期値に戻る。既存の予定名は変えない"),
-        .init(id: .holidayCalendarID, label: "休暇の登録先カレンダー",
-              defaultsKey: "pocketLink.holidayCalendar.calendarID",
-              defaultValue: .string(""), backup: .notIncluded,
-              note: "端末内だけ。空は未選択"),
-        .init(id: .holidayCalendarName,
-              label: "休暇の登録先カレンダー名",
-              defaultsKey: "pocketLink.holidayCalendar.calendarName",
-              defaultValue: .string(""), backup: .included,
-              note: "名前だけバックアップ。リストアで選び直す"),
         .init(id: .dayKindNotificationStarts,
               label: "過ごし方ごとの通知開始時刻",
               defaultsKey: "pocketLink.dayKindNotificationStarts",

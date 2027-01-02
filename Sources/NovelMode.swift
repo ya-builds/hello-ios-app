@@ -2308,6 +2308,22 @@ final class NovelStore: ObservableObject {
     }
     private var chainKeysCache:
         [String: ChainKeysCacheEntry] = [:]
+    /// Next-page map from the recorded
+    /// relations, remembered per registration
+    /// against the stamp it was built under
+    /// (the same-URL group's chain versions,
+    /// contents pages and the saved-pages
+    /// version). Walking saved pages asks for
+    /// the next page at every step; rebuilding
+    /// the map there re-read every saved
+    /// page's record and re-merged the whole
+    /// chain per step, so one step cost the
+    /// whole work. Any save, deletion or
+    /// relation change moves the stamp and
+    /// the map is built afresh.
+    private var nextEpisodeURLsCache:
+        [String: (stamp: String,
+                  map: [String: URL])] = [:]
     /// Running unified update checks by site and
     /// checked page, so the same episode is never
     /// checked twice at once: a second entrance
@@ -3491,6 +3507,7 @@ final class NovelStore: ObservableObject {
                         })
         }
         guard !entryIDs.isEmpty else { return }
+        MainStallDiagnostic.note("再計算")
         var entries:
             [UUID: PendingEpisodeNumbersRefresh] = [:]
         for id in entryIDs {
@@ -3919,6 +3936,7 @@ final class NovelStore: ObservableObject {
         requestedAt: Date
     ) {
         guard !group.isEmpty else { return }
+        MainStallDiagnostic.note("再計算")
         NovelPerformanceCounters
             .recordEpisodeNumbersRecalculation(
                 sites: group.count)
@@ -6459,6 +6477,25 @@ final class NovelStore: ObservableObject {
     private func nextEpisodeURLs(
         for item: LinkItem
     ) -> [String: URL] {
+        let group = sameURLRegistrations(for: item)
+        let stamp = group.map { registration in
+            registration.id.uuidString
+                + ":"
+                + String(novelDataVersion(
+                    kind: .chains,
+                    key: registration.id.uuidString))
+                + ":"
+                + registration
+                    .registeredContentsURLStrings
+                    .joined(separator: ",")
+        }.joined(separator: "|")
+            + "#" + String(savedPagesVersion)
+        let cacheKey = item.id.uuidString
+        if let cached =
+            nextEpisodeURLsCache[cacheKey],
+           cached.stamp == stamp {
+            return cached.map
+        }
         var nextByKey: [String: URL] = [:]
         for segment in chainSegments(for: item) {
             for (before, after) in zip(
@@ -6470,6 +6507,8 @@ final class NovelStore: ObservableObject {
                 }
             }
         }
+        nextEpisodeURLsCache[cacheKey] = (
+            stamp: stamp, map: nextByKey)
         return nextByKey
     }
 
@@ -9772,6 +9811,7 @@ enum NovelLinkDetector {
         fingerprint: PageArchiveStore
             .ContentFingerprint? = nil
     ) async -> NovelPageJudgement {
+        MainStallDiagnostic.note("判定")
         let resolvedFingerprint: PageArchiveStore
             .ContentFingerprint
         if let fingerprint {
@@ -9814,7 +9854,13 @@ enum NovelLinkDetector {
         }.value
         guard store.settingsVersion == settingsVersion
         else {
-            return judgement(
+            // Judged again under the current
+            // settings, off the main actor like
+            // the first judgement: the synchronous
+            // entrance would hold the screen for
+            // the whole HTML exactly when the
+            // settings changed mid-judgement.
+            return await judgementOffMain(
                 html: html, currentURL: currentURL,
                 item: item, store: store,
                 fingerprint: resolvedFingerprint)
@@ -13856,6 +13902,36 @@ enum NovelDomainGate {
     }
 }
 
+/// Gives the main actor back during a walk
+/// that follows saved pages without fetching:
+/// such a walk has no fetch wait to rest in,
+/// so without this it can hold the screen
+/// through hundreds of steps (and the numbers
+/// recount each fetched episode settles at
+/// its batch end) while taps and the
+/// "更新中です" dismissal wait behind it.
+/// Yields every 50 steps, or once 8
+/// milliseconds have passed since the last
+/// yield, whichever comes first. One gate
+/// per walk; it decides nothing about the
+/// walk itself.
+struct MainActorYieldGate {
+    private var steps = 0
+    private var lastYield = Date()
+
+    mutating func yieldIfNeeded() async {
+        steps += 1
+        let now = Date()
+        guard steps >= 50
+            || now.timeIntervalSince(lastYield)
+                >= 0.008
+        else { return }
+        steps = 0
+        await Task.yield()
+        lastYield = Date()
+    }
+}
+
 struct NovelPrefetchProgress: Equatable {
     var done: Int
     var total: Int
@@ -14604,7 +14680,10 @@ final class NovelPrefetchCoordinator: ObservableObject {
         // now that already-saved pages do not consume
         // the prefetch count.
         var visitedKeys: Set<String> = []
+        var yieldGate = MainActorYieldGate()
         while !budget.isExhausted {
+            MainStallDiagnostic.note("辿り")
+            await yieldGate.yieldIfNeeded()
             // One episode's worth of change — the
             // relation that found it, its save
             // signal, its relation record and the
@@ -14940,7 +15019,10 @@ final class NovelPrefetchCoordinator: ObservableObject {
                 statusCode: loaded.statusCode)
         }
         var visitedKeys: Set<String> = []
+        var yieldGate = MainActorYieldGate()
         while cursorEpisode < episode {
+            MainStallDiagnostic.note("辿り")
+            await yieldGate.yieldIfNeeded()
             store.beginEpisodeNumbersBatch(
                 itemID: item.id)
             defer {

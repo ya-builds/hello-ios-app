@@ -631,6 +631,122 @@ final class ThermalDiagnosticMonitor {
     }
 }
 
+/// Records when the main actor could not
+/// process anything for 2 seconds or more,
+/// with the last work section entered before
+/// it (辿り / 判定 / 保存 / 再計算), so the
+/// next freeze names the section it stopped
+/// in instead of leaving only the saves
+/// before it. A background timer asks the
+/// main queue for a heartbeat every half
+/// second; a heartbeat that does not land
+/// for 2 seconds while the app is active is
+/// one record, once per stall. This only
+/// records: it never stops, lowers or
+/// reorders any work, and recording follows
+/// the overall 「診断を記録する」 switch
+/// through `PageDiagnostic.record`. No site
+/// name, host or URL is recorded. The
+/// section is the last one entered, which
+/// under parallel work is an approximation,
+/// not proof of the exact line.
+enum MainStallDiagnostic {
+    private static let lock = NSLock()
+    private static var timer: DispatchSourceTimer?
+    private static var observers:
+        [NSObjectProtocol] = []
+    private static var isActive = true
+    private static var lastHeartbeat = Date()
+    private static var recordedThisStall = false
+    private static var lastSection = "なし"
+    private static var lastSectionAt = Date()
+
+    /// Idempotent: the app delegate starts it
+    /// at launch.
+    static func start() {
+        lock.lock()
+        guard timer == nil else {
+            lock.unlock()
+            return
+        }
+        lastHeartbeat = Date()
+        let source = DispatchSource.makeTimerSource(
+            queue: DispatchQueue.global(
+                qos: .utility))
+        source.schedule(
+            deadline: .now() + 0.5,
+            repeating: 0.5)
+        source.setEventHandler { tick() }
+        timer = source
+        lock.unlock()
+        source.resume()
+        let center = NotificationCenter.default
+        observers = [
+            center.addObserver(
+                forName: UIApplication
+                    .didBecomeActiveNotification,
+                object: nil, queue: nil
+            ) { _ in
+                lock.lock()
+                isActive = true
+                lastHeartbeat = Date()
+                recordedThisStall = false
+                lock.unlock()
+            },
+            center.addObserver(
+                forName: UIApplication
+                    .willResignActiveNotification,
+                object: nil, queue: nil
+            ) { _ in
+                lock.lock()
+                isActive = false
+                lock.unlock()
+            }
+        ]
+    }
+
+    /// Names the work section being entered.
+    /// Cheap enough to call per walk step and
+    /// per judgement / save / recount: one
+    /// lock and two assignments, nothing
+    /// recorded here.
+    static func note(_ section: String) {
+        lock.lock()
+        lastSection = section
+        lastSectionAt = Date()
+        lock.unlock()
+    }
+
+    private static func tick() {
+        DispatchQueue.main.async {
+            lock.lock()
+            lastHeartbeat = Date()
+            recordedThisStall = false
+            lock.unlock()
+        }
+        lock.lock()
+        let stalledFor = Date()
+            .timeIntervalSince(lastHeartbeat)
+        let shouldRecord = isActive
+            && stalledFor >= 2
+            && !recordedThisStall
+        if shouldRecord {
+            recordedThisStall = true
+        }
+        let section = lastSection
+        let sectionAge = Date()
+            .timeIntervalSince(lastSectionAt)
+        lock.unlock()
+        guard shouldRecord else { return }
+        PageDiagnostic.record(
+            "画面停止"
+                + " 約\(Int(stalledFor))秒以上"
+                + " 直前区切り=\(section)"
+                + " 区切り開始から約"
+                + "\(Int(sectionAge))秒")
+    }
+}
+
 /// The last episode whose acquisition completed
 /// in the update now moving for a site, for the
 /// failure screen's one updating line: episodes
@@ -1546,58 +1662,23 @@ private final class WiFiJudgementBox: @unchecked Sendable {
 
 // MARK: - Shared badge-target derivation (no UI)
 
-/// Badge target tags for a logical day, derived from UserDefaults
-/// with the same rules ContentView uses (unified day selections,
-/// then legacy weekday settings, then the standard target). The
-/// screen, background runs and Shortcuts all read through here
-/// so the derivation exists once.
+/// Badge target tags for a logical day, read from
+/// UserDefaults with the same rules ContentView uses
+/// (the stored day selections alone; nothing stored
+/// means no target tags). The screen, background runs
+/// and Shortcuts all read through here so the reading
+/// exists once.
 enum BackgroundBadgeTargets {
-    /// Stored tag -> weekdays, or the legacy standard /
-    /// per-weekday target derived without changing it.
-    static func weekdaysByTag(
-        defaults: UserDefaults = .standard
-    ) -> [String: Set<Int>] {
-        if let stored = StoredJSON.loadStringEncoded(
-            [String: [Int]].self,
-            raw: AppSettings.string(
-                .badgeWeekdaysByTag, defaults: defaults)) {
-            return stored.mapValues {
-                Set($0.filter { (1...7).contains($0) })
-            }
-        }
-        let legacy = StoredJSON.loadStringEncoded(
-            [String: String].self,
-            raw: AppSettings.string(
-                .badgeTargetsByWeekday, defaults: defaults)) ?? [:]
-        let standard = AppSettings.string(
-            .badgeTarget, defaults: defaults)
-        var derived: [String: Set<Int>] = [:]
-        for weekday in 1...7 {
-            let value = legacy[String(weekday)] ?? standard
-            if !value.isEmpty && value != "対象なし" {
-                derived[value, default: []].insert(weekday)
-            }
-        }
-        return derived
-    }
-
-    /// Stored unified day selections, or selections derived
-    /// from the weekday settings with their exact legacy
-    /// meaning. A stored empty selection set means "no target
-    /// tags" at every entrance; the legacy form is used only
-    /// when the new setting itself has never been stored.
+    /// Stored day selections per target tag, or none
+    /// when nothing is stored yet.
     static func selections(
         defaults: UserDefaults = .standard
     ) -> [String: DaySelection] {
-        if let stored = StoredJSON.loadStringEncoded(
+        StoredJSON.loadStringEncoded(
             [String: DaySelection].self,
             raw: AppSettings.string(
-                .badgeDaySelectionsByTag, defaults: defaults)) {
-            return stored
-        }
-        return weekdaysByTag(defaults: defaults).mapValues {
-            DaySelection(legacyWeekdays: $0)
-        }
+                .badgeDaySelectionsByTag, defaults: defaults))
+            ?? [:]
     }
 
     static func tags(on logicalDay: Date, defaults: UserDefaults = .standard) -> BadgeTargetScope {
@@ -4368,24 +4449,7 @@ enum CombinedBackupBuilder {
             shortcutName: reminderStore.shortcutName,
             categories: linkStore.categories,
             globalPageZoom: AppSettings.double(.globalPageZoom),
-            badgeTarget: AppSettings.string(.badgeTarget),
-            badgeTargetsByWeekday: StoredJSON.loadStringEncoded([String: String].self, raw: AppSettings.string(.badgeTargetsByWeekday)) ?? [:],
             swipeSwapped: AppSettings.bool(.swipeSwapped),
-            // The legacy weekday form is recomputed from the
-            // selections when they exist, so a switched-off tag
-            // covers no weekdays there either.
-            badgeWeekdaysByTag: StoredJSON.loadStringEncoded(
-                [String: DaySelection].self,
-                raw: AppSettings.string(.badgeDaySelectionsByTag))
-                .map {
-                    $0.legacyWeekdaysByTag(
-                        knownTags: Set(
-                            ["すべて", "なし"] + linkStore.categories))
-                        .mapValues { $0.sorted() }
-                }
-                ?? StoredJSON.loadStringEncoded(
-                    [String: [Int]].self,
-                    raw: AppSettings.string(.badgeWeekdaysByTag)),
             badgeDaySelectionsByTag: StoredJSON.loadStringEncoded([String: DaySelection].self, raw: AppSettings.string(.badgeDaySelectionsByTag)),
             dayPeriodOverrides: dayPeriods,
             badgeCountMode: AppSettings.string(.badgeCountMode),
@@ -4457,25 +4521,6 @@ enum CombinedBackupBuilder {
                 weather: weatherTasks.exportState(),
                 timeouts: TimeoutSettingsStore.load(),
                 dayBoundaryMinutes: taskStore.dayBoundaryMinutes,
-                // 休みの日's title and destination name,
-                // read from the style itself (the only
-                // place they are kept) and written here
-                // too, so a restore -- this version's or
-                // an older one's -- finds them where it
-                // looks. Name only; the calendar
-                // identifier stays on this device.
-                holidayCalendarEventTitle: {
-                    let rest = DayStyleStore.style(id: "rest")
-                        ?? .rest
-                    return HolidayCalendarSettings
-                        .normalizedTitle(rest.eventTitle)
-                }(),
-                holidayCalendarName: {
-                    let rest = DayStyleStore.style(id: "rest")
-                    return rest?.calendarDestinationID
-                        .isEmpty == false
-                        ? rest?.calendarDestinationName : nil
-                }(),
                 // 過ごし方ごとの通知開始時刻 in its stored
                 // form; empty (every kind 「いつも通り」) is
                 // written as absent, which restores the same.
