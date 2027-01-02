@@ -12928,13 +12928,12 @@ struct ContentView: View {
         return "今日は済みの対象：対象なし（\(selection.label)）"
     }
 
-    /// The tag edit sheet: every per-tag setting in one place.
-    /// すべて / なし cannot be renamed, recoloured or deleted,
-    /// so they show only 最初に表示する and the target settings.
-    @ViewBuilder
-    private func tagEditSheetView(_ category: String) -> some View {
-        let isPseudo = category == "すべて" || category == "なし"
-        let selection = badgeSelection(for: category)
+    /// The day-selection choices for the tag edit sheet,
+    /// built outside the ViewBuilder (control flow is not
+    /// allowed in a result builder closure).
+    private func tagEditDaySelectionOptions(
+        category: String, selection: DaySelection
+    ) -> [(value: String, label: String)] {
         // Every active 過ごし方 joins the choices by name
         // in the same named-style form, 通常の日 and
         // 休みの日 included. The row order is the one the
@@ -12984,6 +12983,18 @@ struct ContentView: View {
                         ? "\($0.name)（削除済み）" : $0.name
                 } ?? "過ごし方"))
         }
+        return daySelectionOptions
+    }
+
+    /// The tag edit sheet: every per-tag setting in one place.
+    /// すべて / なし cannot be renamed, recoloured or deleted,
+    /// so they show only 最初に表示する and the target settings.
+    @ViewBuilder
+    private func tagEditSheetView(_ category: String) -> some View {
+        let isPseudo = category == "すべて" || category == "なし"
+        let selection = badgeSelection(for: category)
+        let daySelectionOptions = tagEditDaySelectionOptions(
+            category: category, selection: selection)
         NavigationStack {
             Form {
                 if !isPseudo {
