@@ -1022,11 +1022,16 @@ enum BackgroundSiteChecker {
         PageDiagnostic.record(
             "一括開始 種別=裏全更新 機会=裏処理 対象=\(targets.count)")
         guard !targets.isEmpty else {
+            // The residual counts live on the
+            // main actor; this run does not.
+            let residualText = await MainActor.run {
+                SiteUpdateActivityCenter.shared
+                    .diagnosticResidualText
+            }
             PageDiagnostic.record(
                 "一括終了 種別=裏全更新 機会=裏処理 対象=0"
                     + " 新規保存ページ=0 "
-                    + SiteUpdateActivityCenter.shared
-                        .diagnosticResidualText)
+                    + residualText)
             // No site to check, but queued saved pages due
             // at this update opportunity are still fetched.
             await BackgroundDiagnosticRun.$current
@@ -1339,6 +1344,10 @@ enum BackgroundSiteChecker {
         } else {
             diagnostic.skip(stage: "保存待ち", reason: "時間切れ")
         }
+        let residualText = await MainActor.run {
+            SiteUpdateActivityCenter.shared
+                .diagnosticResidualText
+        }
         PageDiagnostic.record(
             "一括終了 種別=裏全更新 機会=裏処理 対象=\(targets.count)"
                 + " 先取り対象=\(prefetchTargetCount)"
@@ -1353,8 +1362,7 @@ enum BackgroundSiteChecker {
                 + " 見送り=\(checkSkippedCount)"
                 + " 未開始=\(targets.count - startedCount)"
                 + " 新規保存ページ=\(newSavedPageCount) "
-                + SiteUpdateActivityCenter.shared
-                    .diagnosticResidualText)
+                + residualText)
         if checkQueuedCount > 0 {
             diagnostic.stage(
                 "抽出判定", result: "判定待ち",
