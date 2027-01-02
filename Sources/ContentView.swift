@@ -8317,17 +8317,48 @@ struct ContentView: View {
                 // registration, a pending entrance
                 // closing it, and the cover simply
                 // not presenting can be told apart.
-                let startupLastItem =
+                let recordedLastItem =
                     browserSession.currentID.flatMap {
                         id in
                         store.items.first {
                             $0.id == id
                         }
                     }
+                // The last site's record can be
+                // missing, or point at a site that
+                // is no longer registered, while
+                // opened sites are still held. In
+                // that case the opened site whose
+                // last-opened date is newest stands
+                // in, and the record is repaired to
+                // it, instead of opening nothing.
+                let startupFallbackItem =
+                    recordedLastItem == nil
+                    ? browserSession.openedIDs
+                        .compactMap { id in
+                            store.items.first {
+                                $0.id == id
+                            }
+                        }
+                        .max {
+                            ($0.lastOpenedAt
+                                ?? .distantPast)
+                                < ($1.lastOpenedAt
+                                    ?? .distantPast)
+                        }
+                    : nil
+                let startupLastItem =
+                    recordedLastItem
+                    ?? startupFallbackItem
                 if startupModeRaw == "list" {
                     browserSession.clearOpened()
                 } else if startupModeRaw == "last",
                           let item = startupLastItem {
+                    if startupFallbackItem != nil {
+                        browserSession
+                            .repairLastOpenedRecord(
+                                to: item.id)
+                    }
                     // Held, not shown yet: the site
                     // is opened through the ordinary
                     // open below, after the pending
@@ -8349,7 +8380,11 @@ struct ContentView: View {
                         + (browserSession.currentID != nil
                             ? "あり" : "なし")
                         + " 登録="
-                        + (startupLastItem != nil
+                        + (recordedLastItem != nil
+                            ? "あり" : "なし")
+                        + " 代替="
+                        + (startupFallbackItem != nil
+                            && startupModeRaw == "last"
                             ? "あり" : "なし")
                         + " サイト画面="
                         + (pendingStartupItem != nil
@@ -14684,7 +14719,15 @@ struct ContentView: View {
             .buttonStyle(.plain)
             .accessibilityLabel("並び替え")
             Menu {
-                ForEach(AddMenuItem.allCases) { item in
+                // SwiftUI's Menu puts the first item
+                // nearest the button (the bottom of
+                // the menu as shown), so the items
+                // are handed over reversed to show
+                // タスクを追加 / サイトを追加 /
+                // リンクで追加 from the top. The
+                // long-press 「追加」 list shows the
+                // definition order as it is.
+                ForEach(AddMenuItem.allCases.reversed()) { item in
                     Button {
                         openAddMenuItem(item)
                     } label: {
@@ -22811,6 +22854,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.154", ["一覧の「＋」メニューの並びを、上から「タスクを追加」「サイトを追加」「リンクで追加」になるように直しました。", "起動時に「最後のサイト」を開く設定で、最後に開いたサイトの記録が残っていないときも、開いたサイトの中で最終オープン日時が一番新しいサイトを開くようにし、記録の保存をまとめました。"]),
         ("7.153", ["ホーム画面のアイコン長押しで「今日の残り」「追加」「全更新」「ポモドーロ」を選べるようにし、長押しのタップが効かなかった問題を直しました。", "サイト画面で上のタイトルをタップすると開いているサイトの一覧が出て切り替えられるようにし、今までのタイトル全文などの表示は長押しで出すようにしました。"]),
         ("7.152", ["保存したページデータの内訳を、診断画面のスイッチをオンにしたときにドメインごとに測って診断記録に残せるようにしました。", "起動時に「最後のサイト」を開く処理を通常の開く処理にそろえ、診断記録に起動時判定を残すようにしました。", "小説の本文テキスト表示で目次を開いている間に、先取りで目次が作り直されてスクロール位置が戻らないようにしました。", "一覧の「＋」メニューの並びを「タスクを追加」「サイトを追加」「リンクで追加」の順に変えました。", "今日また今度にした単発タスクを、未来のタスク一覧の先頭の「また今度」区分に表示するようにしました。", "事前通知で選べる対象を、個別通知ルールの「対象」と同じ「全体・タグ・なし」のリストにしました。", "事前通知の行のゴミ箱を押しても消えなかった問題を直しました。", "タスクにもタスク用タグを複数付けられるようにし、一覧・通知・バッジ・傘タスクなどでも複数タグで判定するようにしました。", "通常の日・休みの日・追加した過ごし方の持ち方を統一し、休みの日の○日目と最後の日も選べるようにしました。"]),
         ("7.151", ["未来のタスク一覧で、同じ日の中では開始時刻順に並び、開始時刻のないタスクはその日の最後に表示されるようにしました。", "繰り返しタスクの定義を、繰り返し設定の編集画面と繰り返しタスク一覧の長押しからリンクで送れるようにしました。", "個別通知ルールに事前通知の組み合わせを登録し、開始時刻の前に通知できるようにしました。"]),
@@ -28320,7 +28364,31 @@ final class BrowserSessionOpenedObservation:
 final class BrowserSession: ObservableObject {
     let openedObservation =
         BrowserSessionOpenedObservation()
-    @Published private(set) var openedIDs: [UUID] = [] {
+
+    /// The opened sites and the last opened
+    /// site, held and saved as one value.
+    /// They used to be two stored values
+    /// written one after the other, and on
+    /// the phone the opened sites were held
+    /// while the last site's record alone
+    /// was missing, so startup could not
+    /// decide what to open. One value,
+    /// replaced in one assignment, cannot
+    /// be saved half updated.
+    private struct OpenedState: Codable {
+        var openedIDs: [UUID] = []
+        var currentID: UUID?
+    }
+
+    private static let openedStateKey =
+        "pocketLink.openedState"
+    private static let legacyOpenedIDsKey =
+        "pocketLink.openedIDs"
+    private static let legacyCurrentIDKey =
+        "pocketLink.currentID"
+
+    @Published private var openedState =
+        OpenedState() {
         didSet {
             saveOpened()
             openedObservation.update(
@@ -28328,13 +28396,13 @@ final class BrowserSession: ObservableObject {
                 currentID: currentID)
         }
     }
-    @Published var currentID: UUID? {
-        didSet {
-            saveOpened()
-            openedObservation.update(
-                openedIDs: openedIDs,
-                currentID: currentID)
-        }
+
+    var openedIDs: [UUID] {
+        openedState.openedIDs
+    }
+
+    var currentID: UUID? {
+        openedState.currentID
     }
     @Published private(set) var checkingIDs: Set<UUID> = []
     /// Extra work (the unified novel check,
@@ -28389,13 +28457,48 @@ final class BrowserSession: ObservableObject {
     private var pathSatisfied = false
 
     init() {
-        if let ids = StoredJSON.load(
-            [UUID].self, key: "pocketLink.openedIDs",
-            defaults: .standard) {
-            openedIDs = ids
-        }
-        if let string = UserDefaults.standard.string(forKey: "pocketLink.currentID") {
-            currentID = UUID(uuidString: string)
+        let defaults = UserDefaults.standard
+        if let state = StoredJSON.load(
+            OpenedState.self,
+            key: Self.openedStateKey,
+            defaults: defaults) {
+            openedState = state
+            // A migration interrupted after the
+            // new value was saved can leave the
+            // old two behind; the new value is
+            // the record now, so they go.
+            defaults.removeObject(
+                forKey: Self.legacyOpenedIDsKey)
+            defaults.removeObject(
+                forKey: Self.legacyCurrentIDKey)
+        } else {
+            // First launch on the one-value
+            // record: carry the opened sites
+            // and the last site's record over
+            // from the old two values as they
+            // are (a missing last record stays
+            // missing here; startup repairs it
+            // when it stands a site in), save
+            // the one value, then remove the
+            // old two.
+            var state = OpenedState()
+            if let ids = StoredJSON.load(
+                [UUID].self,
+                key: Self.legacyOpenedIDsKey,
+                defaults: defaults) {
+                state.openedIDs = ids
+            }
+            if let string = defaults.string(
+                forKey: Self.legacyCurrentIDKey) {
+                state.currentID =
+                    UUID(uuidString: string)
+            }
+            openedState = state
+            saveOpened()
+            defaults.removeObject(
+                forKey: Self.legacyOpenedIDsKey)
+            defaults.removeObject(
+                forKey: Self.legacyCurrentIDKey)
         }
         openedObservation.update(
             openedIDs: openedIDs, currentID: currentID)
@@ -28477,9 +28580,75 @@ final class BrowserSession: ObservableObject {
 
     private func saveOpened() {
         StoredJSON.save(
-            openedIDs, key: "pocketLink.openedIDs",
+            openedState, key: Self.openedStateKey,
             defaults: .standard)
-        UserDefaults.standard.set(currentID?.uuidString, forKey: "pocketLink.currentID")
+    }
+
+    /// The one way the opened sites and the
+    /// last site's record change: both are
+    /// replaced together, so what is saved
+    /// is always the pair as decided, never
+    /// one half updated ahead of the other.
+    private func setOpened(
+        openedIDs: [UUID], currentID: UUID?
+    ) {
+        let state = OpenedState(
+            openedIDs: openedIDs,
+            currentID: currentID)
+        guard state.openedIDs
+                != openedState.openedIDs
+            || state.currentID
+                != openedState.currentID
+        else { return }
+        openedState = state
+    }
+
+    /// Marks a site opened and last, the one
+    /// processing the ordinary open and the
+    /// preview adoption share. Sites pushed
+    /// past the held count are returned for
+    /// the caller to close at its own point
+    /// in its entrance.
+    private func markOpened(
+        _ id: UUID
+    ) -> [UUID] {
+        var opened = openedIDs
+        if !opened.contains(id) {
+            opened.append(id)
+        }
+        var overflow: [UUID] = []
+        while opened.count > maxOpened {
+            guard let oldest = opened.first(
+                where: { $0 != id })
+            else { break }
+            opened.removeAll { $0 == oldest }
+            overflow.append(oldest)
+        }
+        setOpened(openedIDs: opened, currentID: id)
+        return overflow
+    }
+
+    /// Drops a closed site's page, leaving
+    /// the current page first so records are
+    /// collected and late content re-saved.
+    private func dropPage(_ id: UUID) {
+        if let leaving = pages[id] {
+            Task { @MainActor in
+                await leaving.leaveCurrentPage()
+            }
+        }
+        pages[id] = nil
+    }
+
+    /// Repairs the last site's record to a
+    /// site that is already held as opened,
+    /// when startup stood that site in for
+    /// a missing or unregistered record.
+    func repairLastOpenedRecord(to id: UUID) {
+        guard openedIDs.contains(id) else {
+            return
+        }
+        setOpened(openedIDs: openedIDs, currentID: id)
     }
 
     func clearOpened() {
@@ -28487,8 +28656,7 @@ final class BrowserSession: ObservableObject {
         // records and re-save late content first. Pages
         // stay alive in the task until that finishes.
         let leaving = Array(pages.values)
-        openedIDs = []
-        currentID = nil
+        setOpened(openedIDs: [], currentID: nil)
         pages.removeAll()
         Task { @MainActor in
             for page in leaving {
@@ -28554,16 +28722,12 @@ final class BrowserSession: ObservableObject {
                 PageDiagnostic.record("保持ページ再利用 host=" + (item.url?.host ?? "-") + " Wi-Fi判定=" + String(isWiFi) + " 実効タイミング=" + timing.label)
             }
         }
-        if !openedIDs.contains(item.id) {
-            openedIDs.append(item.id)
-        }
-        currentID = item.id
+        let overflow = markOpened(item.id)
         checkedHandlers[item.id] = onChecked
         _ = page(for: item, timing: timing, onChecked: onChecked)
         requestDisplayUpdateCheck(item, timing: timing)
-        while openedIDs.count > maxOpened {
-            guard let oldest = openedIDs.first(where: { $0 != currentID }) else { break }
-            close(oldest)
+        for oldest in overflow {
+            dropPage(oldest)
         }
         // Opening the site is the opportunity for its
         // キャッシュ利用 saved-page pending entries (and
@@ -28867,14 +29031,12 @@ final class BrowserSession: ObservableObject {
     func close(_ id: UUID) {
         // Closing a site leaves its page: collect records
         // and re-save late content before dropping it.
-        if let leaving = pages[id] {
-            Task { @MainActor in
-                await leaving.leaveCurrentPage()
-            }
-        }
-        openedIDs.removeAll { $0 == id }
-        pages[id] = nil
-        if currentID == id { currentID = openedIDs.last }
+        let opened = openedIDs.filter { $0 != id }
+        setOpened(
+            openedIDs: opened,
+            currentID: currentID == id
+                ? opened.last : currentID)
+        dropPage(id)
     }
 
     func move(by offset: Int) {
@@ -28909,7 +29071,7 @@ final class BrowserSession: ObservableObject {
             pages[nextID] = nil
             PageDiagnostic.record("失敗した保持ページを破棄 host=" + (existing.url?.host ?? "-") + " Wi-Fi判定=" + String(isWiFi))
         }
-        self.currentID = nextID
+        setOpened(openedIDs: openedIDs, currentID: nextID)
         if nextID != currentID {
             let isOnline = self.isOnline
             let isWiFi = self.isWiFi
@@ -29028,15 +29190,8 @@ final class BrowserSession: ObservableObject {
                 for: item, timing: timing,
                 onChecked: onChecked)
         }
-        if !openedIDs.contains(item.id) {
-            openedIDs.append(item.id)
-        }
-        currentID = item.id
-        while openedIDs.count > maxOpened {
-            guard let oldest = openedIDs.first(
-                where: { $0 != currentID })
-            else { break }
-            close(oldest)
+        for oldest in markOpened(item.id) {
+            dropPage(oldest)
         }
     }
 
