@@ -102,8 +102,7 @@ jobs:
           ASSETS=(HelloApp.ipa icon/AppIcon-1024.png)
 
           cat > release-notes.md <<'NOTES'
-          - 簡単タスク登録で、タスク名に最初からフォーカスが当たるようにし、開始日・開始時刻・目安時間は最初は空で、タップして入れて×で消せるようにしました。
-          - 小説ドメイン設定「スクリプト・CSS・フォントを取得しない」を「テキスト素材以外を除外」に変え、画面外の取得ではHTML・画像・SVG以外を取得しないようにしました。
+          - 一覧が無反応になることがある問題の原因を絞るため、診断記録に更新作業の状態と引っ張って更新の開始・終了を残すようにしました。
           NOTES
 
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -148,13 +147,13 @@ jobs:
                       "bundleIdentifier": "com.example.helloapp",
                       "developerName": "ya-builds",
                       "subtitle": "毎日ちょっとずつでもやっていこう",
-                      "localizedDescription": "簡単タスク登録で、タスク名に最初からフォーカスが当たるようにし、開始日・開始時刻・目安時間は最初は空で、タップして入れて×で消せるようにしました。\n小説ドメイン設定「スクリプト・CSS・フォントを取得しない」を「テキスト素材以外を除外」に変え、画面外の取得ではHTML・画像・SVG以外を取得しないようにしました。",
+                      "localizedDescription": "一覧が無反応になることがある問題の原因を絞るため、診断記録に更新作業の状態と引っ張って更新の開始・終了を残すようにしました。",
                       "iconURL": icon_url,
                       "tintColor": "14B8A6",
                       "version": version,
                       "buildVersion": build,
                       "versionDate": date,
-                      "versionDescription": "簡単タスク登録で、タスク名に最初からフォーカスが当たるようにし、開始日・開始時刻・目安時間は最初は空で、タップして入れて×で消せるようにしました。\n小説ドメイン設定「スクリプト・CSS・フォントを取得しない」を「テキスト素材以外を除外」に変え、画面外の取得ではHTML・画像・SVG以外を取得しないようにしました。",
+                      "versionDescription": "一覧が無反応になることがある問題の原因を絞るため、診断記録に更新作業の状態と引っ張って更新の開始・終了を残すようにしました。",
                       "downloadURL": download_url,
                       "size": size,
                       "versions": [
@@ -162,7 +161,7 @@ jobs:
                               "version": version,
                               "buildVersion": build,
                               "date": date,
-                              "localizedDescription": "簡単タスク登録で、タスク名に最初からフォーカスが当たるようにし、開始日・開始時刻・目安時間は最初は空で、タップして入れて×で消せるようにしました。\n小説ドメイン設定「スクリプト・CSS・フォントを取得しない」を「テキスト素材以外を除外」に変え、画面外の取得ではHTML・画像・SVG以外を取得しないようにしました。",
+                              "localizedDescription": "一覧が無反応になることがある問題の原因を絞るため、診断記録に更新作業の状態と引っ張って更新の開始・終了を残すようにしました。",
                               "downloadURL": download_url,
                               "size": size,
                             "sha256": sha256,
