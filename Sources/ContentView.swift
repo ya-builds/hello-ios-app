@@ -1391,8 +1391,18 @@ func scheduleClockText(minutes: Int) -> String {
 /// shown as its own row when it reaches the
 /// configured minutes. Never red: a gap is not a
 /// delay, and it shrinks as the previous entry's
-/// forecast end moves later.
+/// forecast end moves later. The until-next form
+/// is the same row before the next entry while
+/// nothing is running: now to that entry's start,
+/// shown however short it is, replacing the free
+/// time there so the two never show together, and
+/// counted in the summary by the time left.
 struct ScheduleFreeTime: Equatable {
+    enum Kind {
+        case free
+        case untilNext
+    }
+    var kind: Kind
     var start: Date
     var end: Date
     /// Clock and duration texts, formatted once
@@ -1400,17 +1410,26 @@ struct ScheduleFreeTime: Equatable {
     var startText: String
     var endText: String
     var durationText: String
-    var minutes: Int {
-        Int(end.timeIntervalSince(start) / 60)
+    var minutes: Int
+    var label: String {
+        kind == .untilNext ? "次の予定までの時間" : "空き時間"
     }
 
-    init(start: Date, end: Date) {
+    init(start: Date, end: Date, kind: Kind = .free) {
+        self.kind = kind
         self.start = start
         self.end = end
         self.startText = timingTimeText(start)
         self.endText = timingTimeText(end)
-        self.durationText = scheduleMinutesText(
-            minutes: Int(end.timeIntervalSince(start) / 60))
+        // Until-next counts the time left, rounded
+        // up so under a minute still reads あと1分;
+        // free time keeps whole minutes as before.
+        let seconds = end.timeIntervalSince(start)
+        self.minutes = kind == .untilNext
+            ? max(1, Int((seconds / 60).rounded(.up)))
+            : Int(seconds / 60)
+        self.durationText = (kind == .untilNext ? "あと" : "")
+            + scheduleMinutesText(minutes: minutes)
     }
 }
 
@@ -1479,7 +1498,18 @@ enum ScheduleTimelineCalculator {
     /// between entries, never before the first,
     /// and only before an unstarted entry whose
     /// start is still ahead: a start already past
-    /// is a delay, not free time.
+    /// is a delay, not free time. While nothing is
+    /// running, the first unstarted entry instead
+    /// carries the until-next row from now to its
+    /// start, however short, replacing any free
+    /// time there. A first unstarted entry whose
+    /// start is already past, or which has only an
+    /// estimate and no start, carries nothing, and
+    /// no later entry does either: what comes next
+    /// is that entry, not the future start behind
+    /// it. The inputs are the displayed rows only,
+    /// so filtering judges the next entry among
+    /// them, as the free time and summary already do.
     static func timelines(
         for inputs: [ScheduleTimingInput], now: Date,
         freeTimeMinutes: Int
@@ -1489,7 +1519,17 @@ enum ScheduleTimelineCalculator {
         var lastEnd: Date?
         var timelines: [ScheduleTimeline?] = []
         var freeTimes: [ScheduleFreeTime?] = []
-        for input in inputs {
+        let untilNextIndex: Int? = {
+            guard !inputs.contains(where: {
+                $0.state == .running
+            }), let index = inputs.firstIndex(where: {
+                $0.isUpper && $0.state == .unstarted
+            }), let start = inputs[index].scheduledStart,
+                  start > now
+            else { return nil }
+            return index
+        }()
+        for (index, input) in inputs.enumerated() {
             guard input.isUpper else {
                 timelines.append(nil)
                 freeTimes.append(nil)
@@ -1561,7 +1601,12 @@ enum ScheduleTimelineCalculator {
                 let planned = plannedTimeline(
                     input: input, now: now, cursor: cursor)
                 var freeTime: ScheduleFreeTime?
-                if let lastEnd,
+                if index == untilNextIndex,
+                   let start = input.scheduledStart {
+                    freeTime = ScheduleFreeTime(
+                        start: now, end: start,
+                        kind: .untilNext)
+                } else if let lastEnd,
                    let start = planned.start,
                    start > now,
                    start.timeIntervalSince(lastEnd)
@@ -22856,6 +22901,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.156", ["予定一覧で、開始中の予定がなく次の予定まで空いているときに「次の予定までの時間」を表示するようにしました。"]),
         ("7.155", ["小説の保存ページで、スクリプトとCSSを話ごとに保存せず、ドメインに1つの共通部品として保存するようにし、保存データの容量を減らしました。", "サイト画面で上のタイトルを長押ししても、今までのタイトル全文などの表示が出なかった問題を直しました。", "設定の「起動時」の選択肢の並びと名前を、上から「一覧＋前回サイトなし」「前回サイト復元」「最後のサイト」になるようにしました。", "未来のタスク一覧で「また今度」区分の場所を、検索条件の下、明日の区分の上にしました。", "過去のタスク、未来のタスク、繰り返し、お掃除確認のプレビューの画面で「閉じる」の場所を右上から左上にしました。"]),
         ("7.154", ["一覧の「＋」メニューの並びを、上から「タスクを追加」「サイトを追加」「リンクで追加」になるように直しました。", "起動時に「最後のサイト」を開く設定で、最後に開いたサイトの記録が残っていないときも、開いたサイトの中で最終オープン日時が一番新しいサイトを開くようにし、記録の保存をまとめました。"]),
         ("7.153", ["ホーム画面のアイコン長押しで「今日の残り」「追加」「全更新」「ポモドーロ」を選べるようにし、長押しのタップが効かなかった問題を直しました。", "サイト画面で上のタイトルをタップすると開いているサイトの一覧が出て切り替えられるようにし、今までのタイトル全文などの表示は長押しで出すようにしました。"]),
@@ -24960,7 +25006,7 @@ struct ScheduleFreeTimeRow: View {
                 color: palette.secondary)
                 .frame(width: iconWidth)
             VStack(alignment: .leading, spacing: 3) {
-                Text("空き時間")
+                Text(freeTime.label)
                     .font(.body.weight(.semibold))
                     .foregroundStyle(palette.secondary)
                     .lineLimit(1)
@@ -25006,7 +25052,7 @@ struct ScheduleFreeTimeRow: View {
                    height: timelineHeight)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(
-                "空き時間 \(freeTime.durationText)、\(freeTime.startText)から\(freeTime.endText)")
+                "\(freeTime.label) \(freeTime.durationText)、\(freeTime.startText)から\(freeTime.endText)")
         }
         .padding(.vertical, 1)
     }

@@ -140,8 +140,8 @@ targets:
       properties:
         CFBundleDisplayName: Mainichi Chotto
         CFBundleName: MainichiChotto
-        CFBundleShortVersionString: "7.155"
-        CFBundleVersion: "362"
+        CFBundleShortVersionString: "7.156"
+        CFBundleVersion: "363"
         ALTAppGroups:
           - group.com.ya-builds.mainichi-chotto.widget
         NSSupportsLiveActivities: true
@@ -271,8 +271,8 @@ targets:
         # NSAlarmKitUsageDescription above plus the user's
         # authorization is the whole requirement.
         OTHER_LDFLAGS: "-lsqlite3 -weak_framework AlarmKit"
-        MARKETING_VERSION: "7.155"
-        CURRENT_PROJECT_VERSION: "362"
+        MARKETING_VERSION: "7.156"
+        CURRENT_PROJECT_VERSION: "363"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "WhiteBear PawIcon BookStarIcon CheckIcon MaiIcon HeartPawIcon RibbonStarIcon PuddingIcon ProgressCheckIcon CalendarBookmarkIcon FlatCalendarBookmarkIcon GreenCalendarBookmarkIcon WideBookmarkCheckIcon ProgressCheckWhiteNavyIcon ProgressCheckWhiteBlueGrayIcon ProgressCheckWhiteTealIcon"
         ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: "YES"
@@ -328,8 +328,8 @@ targets:
       properties:
         CFBundleDisplayName: Mainichi Chotto
         CFBundleName: MainichiChotto
-        CFBundleShortVersionString: "7.155"
-        CFBundleVersion: "362"
+        CFBundleShortVersionString: "7.156"
+        CFBundleVersion: "363"
         CFBundleIconName: AppIcon
         WKApplication: true
         WKCompanionAppBundleIdentifier: com.example.helloapp
@@ -347,8 +347,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.watchkitapp
         TARGETED_DEVICE_FAMILY: "4"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "7.155"
-        CURRENT_PROJECT_VERSION: "362"
+        MARKETING_VERSION: "7.156"
+        CURRENT_PROJECT_VERSION: "363"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SKIP_INSTALL: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"
@@ -385,8 +385,8 @@ targets:
       properties:
         CFBundleDisplayName: Remaining Count
         CFBundleName: RemainingCount
-        CFBundleShortVersionString: "7.155"
-        CFBundleVersion: "362"
+        CFBundleShortVersionString: "7.156"
+        CFBundleVersion: "363"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     entitlements:
@@ -399,8 +399,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.watchkitapp.widget
         TARGETED_DEVICE_FAMILY: "4"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "7.155"
-        CURRENT_PROJECT_VERSION: "362"
+        MARKETING_VERSION: "7.156"
+        CURRENT_PROJECT_VERSION: "363"
         SKIP_INSTALL: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"
   HelloWidget:
@@ -455,8 +455,8 @@ targets:
       properties:
         CFBundleDisplayName: Mainichi Chotto
         CFBundleName: MainichiChotto
-        CFBundleShortVersionString: "7.155"
-        CFBundleVersion: "362"
+        CFBundleShortVersionString: "7.156"
+        CFBundleVersion: "363"
         ALTAppGroups:
           - group.com.ya-builds.mainichi-chotto.widget
         NSExtension:
@@ -472,8 +472,8 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
         OTHER_LDFLAGS: "-weak_framework AlarmKit"
-        MARKETING_VERSION: "7.155"
-        CURRENT_PROJECT_VERSION: "362"
+        MARKETING_VERSION: "7.156"
+        CURRENT_PROJECT_VERSION: "363"
         SKIP_INSTALL: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"
   HelloShare:
@@ -512,8 +512,8 @@ targets:
         CFBundleDisplayName: Mainichi Chotto
         NSFaceIDUsageDescription: 共有シートからサイトを追加するときに、本人かどうか確認するためにFace IDを使います。
         CFBundleName: MainichiChottoShare
-        CFBundleShortVersionString: "7.155"
-        CFBundleVersion: "362"
+        CFBundleShortVersionString: "7.156"
+        CFBundleVersion: "363"
         ALTAppGroups:
           - group.com.ya-builds.mainichi-chotto.widget
         NSExtension:
@@ -537,7 +537,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.share
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "7.155"
-        CURRENT_PROJECT_VERSION: "362"
+        MARKETING_VERSION: "7.156"
+        CURRENT_PROJECT_VERSION: "363"
         SKIP_INSTALL: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"
