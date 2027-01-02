@@ -2493,6 +2493,7 @@ final class NovelExtractionQueue {
                             leaseSeconds: leaseSeconds)
                 }
             }
+            MainStallDiagnostic.note("抽出")
             var result = await process(job)
             heartbeat.cancel()
             result.queueWaitSeconds = max(

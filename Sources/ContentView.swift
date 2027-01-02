@@ -8026,6 +8026,7 @@ struct ContentView: View {
            listSnapshotBox.fingerprint == fingerprint {
             return snapshot
         }
+        MainStallDiagnostic.note("一覧組み直し")
         let rebuildStartedAt = Date()
         let snapshot = makeListRenderSnapshot()
         let rebuildMilliseconds = Int(
@@ -8510,6 +8511,7 @@ struct ContentView: View {
                 // Startup resolves any held rebuild.
                 refreshNotifications(firstLaunch: true, origin: .immediate)
             if !didRestoreStartup {
+                MainStallDiagnostic.note("起動直後")
                 didRestoreStartup = true
                 // Why 最後に見たサイト did or did not
                 // open, in the diagnostic record:
@@ -15829,9 +15831,123 @@ struct ContentView: View {
             + " \(measurements.cardDidChangeImmediateCount)"
             + "・保留"
             + "\(measurements.cardDidChangeDeferredCount)")
+        // The state at the copy moment, so a
+        // list that stopped answering can be
+        // judged against what was still moving,
+        // held or presented when the record was
+        // copied. Counts and presence only: no
+        // site name or URL.
+        let center = SiteUpdateActivityCenter.shared
+        let sheetPresented = showingRecords
+            || dailyNoteEditorTarget != nil
+            || showingSettings || showingPomodoro
+            || showingChangelog || showingCharacter
+            || showingArchive || showingReminders
+            || showingBulkTags
+            || pendingBackup != nil
+            || pendingTaskImport != nil
+            || showingAdd || editingItem != nil
+            || showingAddTask
+            || showingAddSimpleTask
+            || showingPasteLink || showingAddChoice
+            || pendingTaskConfirmation != nil
+            || editingTaskDefinition != nil
+            || creatingTaskDefinition != nil
+            || creatingFromCard != nil
+            || editingTaskOccurrence != nil
+            || showingPastTasks
+            || showingFutureTasks
+            || showingRepeatingTasks
+            || showingDayPeriods
+            || showingAppLockSettings
+            || showingTimeouts
+            || novelEditingDomain != nil
+            || editingDefaultTagKind != nil
+            || showingImporter
+        let alertPresented = message != nil
+            || showingCheckAllAccessPrompt
+            || pendingCheckItem != nil
+            || showingAppUpdate || showingBearName
+            || savedPageDeleteItem != nil
+            || stopCheckItem != nil
+            || showingAppGroupWarning
+            || showingAddCategory
+            || pendingTagDeletion != nil
+            || editingCategory != nil
+            || pendingTagRenameOld != nil
+            || showingWebsiteDataClearConfirm
+            || showingSavedPageClearConfirm
+            || showingResetSettingsConfirm
+        let fullScreenPresented = browsingItem != nil
+            || unregisteredPreview != nil
+            || sequenceTaskCard != nil
+        func presence(_ value: Bool) -> String {
+            value ? "あり" : "なし"
+        }
+        var line3Parts: [String] = []
+        line3Parts.append(
+            "コピー時点 更新作業 \(center.works.count)件"
+            + "（\(center.diagnosticStageCountsText)）")
+        line3Parts.append(
+            "一括対象 \(checkAllIDs.count)件")
+        line3Parts.append(
+            "確認中サイト"
+            + " \(browserSession.checkingIDs.count)件")
+        line3Parts.append(
+            "保留フラグ 表面"
+            + presence(deferredSurfaceRebuild)
+            + "・バッジ" + presence(deferredBadgeUpdate)
+            + "・ウィジェット"
+            + presence(deferredWidgetPublish)
+            + "・Watch" + presence(deferredWatchPublish))
+        line3Parts.append(
+            "タグドラッグ" + presence(tagDragSiteID != nil))
+        line3Parts.append(
+            "シート" + presence(sheetPresented)
+            + "・警告" + presence(alertPresented)
+            + "・全画面" + presence(fullScreenPresented))
+        line3Parts.append(
+            "キャラクター表示"
+            + presence(
+                widgetShowCharacter
+                    && characterDisplayModeRaw != "hidden"))
+        // The scroll position's landmarks, from
+        // the same box the blank-area judgement
+        // reads: the first instantiated entry's
+        // index, where the last entry's frame
+        // sits against the list area, and the
+        // list area's height.
+        let firstVisibleIndex = listScrollBox
+            .visibleIndexByID.values.min()
+        let lastEntryPosition: String = {
+            guard let reported =
+                    listScrollBox.lastEntryFrame,
+                  let container =
+                    listScrollBox.containerFrame
+            else { return "不明" }
+            if reported.frame.maxY <= container.minY {
+                return "範囲より上"
+            }
+            if reported.frame.minY >= container.maxY {
+                return "範囲より下"
+            }
+            return "範囲内"
+        }()
+        line3Parts.append(
+            "先頭の番号 "
+            + (firstVisibleIndex.map(String.init)
+                ?? "不明"))
+        line3Parts.append(
+            "最後の行の位置 \(lastEntryPosition)")
+        line3Parts.append(
+            "一覧の範囲の高さ "
+            + (listScrollBox.containerFrame.map {
+                "\(Int($0.height))"
+            } ?? "不明"))
         let line1 = line1Parts.joined(separator: "、")
         let line2 = line2Parts.joined(separator: "、")
-        return line1 + "\n" + line2
+        let line3 = line3Parts.joined(separator: "、")
+        return line1 + "\n" + line2 + "\n" + line3
     }
 
     /// The snapshot's display values for one
@@ -17558,6 +17674,7 @@ struct ContentView: View {
                 origin: .deferrableDuringSiteUpdate)
             return
         }
+        MainStallDiagnostic.note("全表面再同期")
         listSnapshotBox.measurements
             .cardDidChangeImmediateCount += 1
         deferredBadgeUpdate = false
@@ -17963,26 +18080,43 @@ struct ContentView: View {
     }
 
     private func pullToRefresh() async {
+        // Diagnostic only: when the pull wait
+        // began and how it returned, so a list
+        // that stopped answering after a pull
+        // can be told from one still waiting.
+        // The wait itself is unchanged.
+        PageDiagnostic.record("引っ張って更新 開始")
         requestCheckAll()
         // Keep the pull indicator until the access prompt is answered and
         // checks finish. Ending while the prompt is up can leave the
         // indicator spinning when there turns out to be nothing to check.
         // Time spent waiting for the prompt does not count toward the cap.
         var waited = 0
+        var endReason = "終わった"
         while showingCheckAllAccessPrompt
             || !checkAllIDs.isEmpty
             || !priorityUpdateItems.isEmpty
             || !browserSession.checkingIDs.isEmpty {
             if !showingCheckAllAccessPrompt {
                 waited += 1
-                if waited > 200 { break }
+                if waited > 200 {
+                    endReason = "上限"
+                    break
+                }
             }
             do {
                 try await Task.sleep(for: .milliseconds(300))
             } catch {
+                endReason = showingCheckAllAccessPrompt
+                    ? "警告待ち" : "終わった"
                 break
             }
         }
+        PageDiagnostic.record(
+            "引っ張って更新 終了 理由=\(endReason)"
+                + " 一括対象=\(checkAllIDs.count)"
+                + " 確認中サイト="
+                + "\(browserSession.checkingIDs.count)")
     }
 
     /// The one entrance for a bulk update of the sites
@@ -18551,7 +18685,12 @@ struct ContentView: View {
                     + " 抽出待ち最大="
                     + "\(NovelExtractionQueueStore.pendingCounts.maximum)"
                     + " 抽出待ち終了="
-                    + "\(NovelExtractionQueueStore.pendingCounts.current)")
+                    + "\(NovelExtractionQueueStore.pendingCounts.current)"
+                    + " "
+                    + SiteUpdateActivityCenter.shared
+                        .diagnosticResidualText
+                    + " 残り確認中サイト="
+                    + "\(browserSession.checkingIDs.count)")
             let counters = NovelPerformanceCounters.snapshot()
             let catalog = PageArchiveStore.catalogReadCounts
             PageDiagnostic.record(
@@ -23459,6 +23598,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.164", ["一覧が無反応になることがある問題の原因を絞るため、診断記録に更新作業の状態と引っ張って更新の開始・終了を残すようにしました。"]),
         ("7.163", ["簡単タスク登録で、タスク名に最初からフォーカスが当たるようにし、開始日・開始時刻・目安時間は最初は空で、タップして入れて×で消せるようにしました。",
                    "小説ドメイン設定「スクリプト・CSS・フォントを取得しない」を「テキスト素材以外を除外」に変え、画面外の取得ではHTML・画像・SVG以外を取得しないようにしました。"]),
         ("7.162", ["小説ドメイン設定に「スクリプト・CSS・フォントを取得しない」を追加し、画面外の取得でスクリプトやCSSを取得しないようにできるようにしました。初期登録ではカクヨム・なろう・ベリーズカフェがオンです。",
@@ -28999,8 +29139,23 @@ enum PageDiagnostic {
             // run and then surrounded by that
             // run's per-site lines, so its lines
             // are kept up to the log's own cap.
+            // Bulk start/end lines are kept per
+            // kind, so a prefetch run inside a
+            // site update does not push the site
+            // update's own start/end out, and the
+            // pull-to-refresh wait's start/end
+            // stay beside them.
             let keepCounts: [(marker: String, count: Int)] = [
-                ("一括開始", 1), ("一括終了", 1),
+                ("一括開始 種別=サイト更新", 1),
+                ("一括終了 種別=サイト更新", 1),
+                ("一括開始 種別=先取り", 1),
+                ("一括終了 種別=先取り", 1),
+                ("一括開始 種別=裏全更新", 1),
+                ("一括終了 種別=裏全更新", 1),
+                ("一括開始 種別=保存待ち", 1),
+                ("一括終了 種別=保存待ち", 1),
+                ("引っ張って更新 開始", 1),
+                ("引っ張って更新 終了", 1),
                 ("一括内訳", 1), ("一括書き込み", 1),
                 ("一括アクセス", 1), ("熱状態", 1),
                 ("画面停止", 1),

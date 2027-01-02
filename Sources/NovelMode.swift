@@ -14359,7 +14359,10 @@ final class NovelPrefetchCoordinator: ObservableObject {
             "一括終了 種別=先取り 機会=\(session.mode == .batch ? "裏処理" : "画面")"
                 + " 対象=\(session.plannedTargetCount)"
                 + " 開始対象=\(novels.count) 失敗=\(failures.count)"
-                + " 新規保存ページ=\(session.newSavedPageCount)")
+                + " 新規保存ページ=\(session.newSavedPageCount)"
+                + " "
+                + SiteUpdateActivityCenter.shared
+                    .diagnosticResidualText)
         let timedOut = Date() >= session.deadline
         session.diagnostic?.stage(
             "先取り",

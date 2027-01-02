@@ -455,6 +455,39 @@ final class SiteUpdateActivityCenter:
         works.values.filter { $0.kind != .background }
     }
 
+    /// Stage counts of every registered work,
+    /// for the diagnostic record only: how many
+    /// units sit in each stage at the moment a
+    /// bulk run ends or the scroll measurement
+    /// is copied. Counts only, no site name or
+    /// URL.
+    var diagnosticStageCountsText: String {
+        func count(_ stage: SiteUpdateWorkStage)
+            -> Int
+        {
+            works.values.filter {
+                $0.stage == stage
+            }.count
+        }
+        return "順番待ち\(count(.queued))"
+            + "・優先待ち\(count(.priorityQueued))"
+            + "・準備中\(count(.preparing))"
+            + "・実行中\(count(.running))"
+    }
+
+    /// What is still left when a bulk run ends,
+    /// for the diagnostic record only: the
+    /// registered works by stage and the
+    /// extraction queue's pending count. The
+    /// checking-site count lives with the list
+    /// owner, so its line adds that itself.
+    var diagnosticResidualText: String {
+        "残り更新作業=\(works.count)"
+            + "（\(diagnosticStageCountsText)）"
+            + " 残り抽出待ち="
+            + "\(NovelExtractionQueueStore.pendingCounts.current)"
+    }
+
     /// Work the list presents as updating: a
     /// running visible unit or the accepted
     /// priority wait. A display check still
@@ -991,7 +1024,9 @@ enum BackgroundSiteChecker {
         guard !targets.isEmpty else {
             PageDiagnostic.record(
                 "一括終了 種別=裏全更新 機会=裏処理 対象=0"
-                    + " 新規保存ページ=0")
+                    + " 新規保存ページ=0 "
+                    + SiteUpdateActivityCenter.shared
+                        .diagnosticResidualText)
             // No site to check, but queued saved pages due
             // at this update opportunity are still fetched.
             await BackgroundDiagnosticRun.$current
@@ -1317,7 +1352,9 @@ enum BackgroundSiteChecker {
                     counts: failureReasonCounts)
                 + " 見送り=\(checkSkippedCount)"
                 + " 未開始=\(targets.count - startedCount)"
-                + " 新規保存ページ=\(newSavedPageCount)")
+                + " 新規保存ページ=\(newSavedPageCount) "
+                + SiteUpdateActivityCenter.shared
+                    .diagnosticResidualText)
         if checkQueuedCount > 0 {
             diagnostic.stage(
                 "抽出判定", result: "判定待ち",

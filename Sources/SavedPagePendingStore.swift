@@ -1415,7 +1415,9 @@ enum SavedPagePendingProcessor {
                 "一括終了 種別=保存待ち 機会=\(opportunityLabel)"
                     + " 対象=\(entries.count) 実行=\(attempted)"
                     + " 成功=\(succeededCount) 失敗=\(failedCount)"
-                    + " 見送り=\(skippedCount)")
+                    + " 見送り=\(skippedCount) "
+                    + SiteUpdateActivityCenter.shared
+                        .diagnosticResidualText)
             diagnostic?.stage(
                 "保存待ち",
                 result: timedOut
