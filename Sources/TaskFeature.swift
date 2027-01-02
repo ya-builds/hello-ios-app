@@ -8456,6 +8456,13 @@ struct TaskDefinitionEditView: View {
     /// save, and shows no previous actual time. Saving
     /// keeps the draft's fresh ID.
     private let isNewDraft: Bool
+    /// True for 簡単タスクを追加: the same new-task
+    /// editor and the same save, showing only the
+    /// task name, the start day and the start time.
+    /// Everything not shown keeps the new-task
+    /// defaults (the default tags included), except
+    /// the estimate, which a simple task never has.
+    private let isSimpleAdd: Bool
 
     /// Every editable screen value, for comparing the
     /// screen as opened with the screen now. Times keep
@@ -8560,12 +8567,14 @@ struct TaskDefinitionEditView: View {
          isConfirmation: Bool = false,
          onCreateTask: ((TaskDefinition) -> Void)? = nil,
          isNewDraft: Bool = false,
+         isSimpleAdd: Bool = false,
          onSaveForSend: ((TaskDefinition,
                            @escaping (TaskDefinition?) -> Void)
                           -> Void)? = nil) {
         self.isConfirmation = isConfirmation
         self.notice = notice
         self.isNewDraft = isNewDraft
+        self.isSimpleAdd = isSimpleAdd
         self.editingTemplate = editingTemplate
         self.onUpsertTemplate = onUpsertTemplate
         self.onDeleteTemplate = onDeleteTemplate
@@ -8669,7 +8678,8 @@ struct TaskDefinitionEditView: View {
             initialValue: definition?.skipsNextIfPendingExists ?? true
         )
         _hasEstimate = State(initialValue: definition == nil
-            ? NewTaskDefaults.hasEstimate
+            ? (isSimpleAdd ? false
+               : NewTaskDefaults.hasEstimate)
             : definition?.estimateMinutes != nil)
         _estimateMinutes = State(initialValue:
             definition?.estimateMinutes
@@ -8734,7 +8744,8 @@ struct TaskDefinitionEditView: View {
                 skipNextIfPendingExists:
                     definition?.skipsNextIfPendingExists ?? true,
                 hasEstimate: definition == nil
-                    ? NewTaskDefaults.hasEstimate
+                    ? (isSimpleAdd ? false
+                       : NewTaskDefaults.hasEstimate)
                     : definition?.estimateMinutes != nil,
                 estimateMinutes: definition?.estimateMinutes
                     ?? NewTaskDefaults.estimateMinutes,
@@ -8749,6 +8760,7 @@ struct TaskDefinitionEditView: View {
     }
 
     private var definitionEditorTitle: String {
+        if isSimpleAdd { return "簡単タスクを追加" }
         if editingTemplate != nil { return "テンプレートを編集" }
         if isNewDraft { return taskReuseScreenTitle(repeatKind: .once) }
         if isConfirmation { return "タスクを追加" }
@@ -8834,7 +8846,9 @@ struct TaskDefinitionEditView: View {
 
     private var validationMessage: String? {
         if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return "文言を入力してください。"
+            return isSimpleAdd
+                ? "タスク名を入力してください。"
+                : "文言を入力してください。"
         }
         if let scheduleMessage = scheduleBinding.wrappedValue.validationMessage {
             return scheduleMessage
@@ -8934,11 +8948,14 @@ struct TaskDefinitionEditView: View {
                     Section("テンプレート名") {
                         TextField("テンプレート名", text: $templateName)
                     }
-                } else if definition == nil, !isNewDraft {
+                } else if definition == nil, !isNewDraft,
+                          !isSimpleAdd {
                     templateSection
                 }
                 Section {
-                    TextField("文言", text: $text)
+                    TextField(isSimpleAdd ? "タスク名" : "文言",
+                              text: $text)
+                    if !isSimpleAdd {
                     TextField("メモ（任意）", text: $memo, axis: .vertical)
                         .lineLimit(1...3)
                     HStack {
@@ -8952,12 +8969,15 @@ struct TaskDefinitionEditView: View {
                                 in: .whitespacesAndNewlines)
                             .isEmpty)
                     }
+                    }
                 }
+                if !isSimpleAdd {
                 Section("タグ") {
                     TagChipSelectionView(
                         options: tagOptions,
                         selected: $selectedTags,
                         newTag: $newTag)
+                }
                 }
                 if repeatKind != .once {
                     Section("よく使う組み合わせ") {
@@ -8972,6 +8992,15 @@ struct TaskDefinitionEditView: View {
                     }
                 }
                 Section {
+                    if isSimpleAdd {
+                        DatePicker("開始日",
+                                   selection: $startDay,
+                                   displayedComponents: .date)
+                        DatePicker("開始時間",
+                                   selection: $time,
+                                   displayedComponents:
+                                       .hourAndMinute)
+                    } else {
                     OptionalTaskDateRow(
                         label: repeatKind == .once ? "予定日" : "開始日",
                         hasDate: $hasScheduledDate,
@@ -9032,8 +9061,10 @@ struct TaskDefinitionEditView: View {
                         onKindChange: { kind in
                             isEnabled = kind != .once
                         })
+                    }
                 }
-                if editingTemplate == nil || repeatKind != .once {
+                if !isSimpleAdd,
+                   editingTemplate == nil || repeatKind != .once {
                     Section {
                         if editingTemplate == nil {
                             Toggle("終了日を指定", isOn: $hasEndDay)
@@ -9049,7 +9080,9 @@ struct TaskDefinitionEditView: View {
                         }
                     }
                 }
-                photoSection
+                if !isSimpleAdd {
+                    photoSection
+                }
                 if let validationMessage {
                     Section {
                         Text(validationMessage)

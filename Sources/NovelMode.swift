@@ -344,6 +344,22 @@ final class NovelEpisodeFetchBudget {
 struct NovelDomainSettings: Codable, Equatable {
     var maxConcurrent: Int = 1
     var waitSeconds: Int = 1
+    /// Whether off-screen fetches of this domain
+    /// skip external script, CSS and font
+    /// resources and run no page script, to save
+    /// battery on prefetch. Optional so older
+    /// data decodes as unrecorded and reads as
+    /// off: an existing domain stays off until
+    /// chosen (or filled by 「初期を登録」 while
+    /// unrecorded), and an old backup restores
+    /// as off instead of keeping the current
+    /// choice, so this field is deliberately
+    /// not part of the unrecorded-body-settings
+    /// carry-over. The initial registration
+    /// turns it on for カクヨム・なろう・
+    /// ベリーズカフェ and off for アルファポリス,
+    /// whose body only arrives through script.
+    var skipScriptStyleFontFetch: Bool? = nil
     /// Prefetch count for the background batch. This
     /// is the original single count, kept under its
     /// original key so existing settings carry over
@@ -504,6 +520,9 @@ struct NovelDomainSettings: Codable, Equatable {
     var effectiveBodyExtractionWaitSeconds: Int {
         bodyExtractionWaitSeconds ?? 0
     }
+    var skipsScriptStyleFontFetch: Bool {
+        skipScriptStyleFontFetch ?? false
+    }
     /// The display pages of this domain open in:
     /// page display unless body-text display was
     /// chosen for the domain.
@@ -590,6 +609,7 @@ struct NovelDomainSettings: Codable, Equatable {
         settings.bodyEndWording = []
         settings.bodyDiscardPageData = true
         settings.bodyExtractionWaitSeconds = 0
+        settings.skipScriptStyleFontFetch = true
         return settings
     }
 
@@ -733,6 +753,9 @@ struct NovelDomainSettings: Codable, Equatable {
         // into the empty body element, so saving
         // waits for it to arrive.
         settings.bodyExtractionWaitSeconds = 3
+        // The body only arrives through script,
+        // so the light fetch starts off here.
+        settings.skipScriptStyleFontFetch = false
         return settings
     }
 
@@ -844,7 +867,7 @@ struct NovelDomainSettings: Codable, Equatable {
         }
     }
 
-    enum CodingKeys: String, CodingKey { case maxConcurrent, waitSeconds, prefetchCount, bulkPrefetchCount, individualPrefetchCount, prefetchBasis, autoUpdateIntervalMinutes, previousWording, nextWording, contentsPreviousWording, contentsNextWording, firstEpisodeWording, episodeRegexPatterns, chapterTitleWording, chapterHeadingWording, bodyStartWording, bodyEndWording, bodyKeepFurigana, bodyKeepImages, bodyDiscardPageData, bodyExtractionWaitSeconds, openingDisplay }
+    enum CodingKeys: String, CodingKey { case maxConcurrent, waitSeconds, skipScriptStyleFontFetch, prefetchCount, bulkPrefetchCount, individualPrefetchCount, prefetchBasis, autoUpdateIntervalMinutes, previousWording, nextWording, contentsPreviousWording, contentsNextWording, firstEpisodeWording, episodeRegexPatterns, chapterTitleWording, chapterHeadingWording, bodyStartWording, bodyEndWording, bodyKeepFurigana, bodyKeepImages, bodyDiscardPageData, bodyExtractionWaitSeconds, openingDisplay }
     init(from decoder: Decoder) throws {
         _ = decoder.decodeIssues
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -859,6 +882,10 @@ struct NovelDomainSettings: Codable, Equatable {
             forKey: .waitSeconds, default: 1,
             label: "小説ドメイン別設定（待ち時間）",
             range: 1...10)
+        skipScriptStyleFontFetch = c.tolerantOptional(
+            Bool.self, forKey: .skipScriptStyleFontFetch,
+            label: "小説ドメイン別設定（スクリプト・CSS・フォントを取得しない）",
+            recordMissing: false)
         prefetchCount = c.tolerantInt(
             forKey: .prefetchCount, default: 1,
             label: "小説ドメイン別設定（先取り件数）",
@@ -2851,8 +2878,9 @@ final class NovelStore: ObservableObject {
                 itemOverride: contentsParseItem(
                     item, contentsURL: contentsURL,
                     pageURL: contentsURL),
-                token: saveToken,
+                saveToken: saveToken,
                 deadline: deadline,
+                offScreenFetch: true,
                 acceptResult: acceptResult)
             else { return .failed }
             if let status = loaded.statusCode,
@@ -2884,6 +2912,7 @@ final class NovelStore: ObservableObject {
                 pageURL: contentsURL),
             token: saveToken,
             deadline: deadline,
+            offScreenFetch: true,
                 acceptResult: acceptResult)
         guard case .saved(let loaded) = outcome else {
             return .failed
@@ -7170,6 +7199,7 @@ final class NovelStore: ObservableObject {
             url: sourceURL, timeout: timeout,
             origin: .manual,
             token: saveToken,
+            offScreenFetch: false,
             acceptResult: {
                 NovelDomainGate.isLeaseValid(
                     host: host, token: token)
@@ -8007,8 +8037,9 @@ final class NovelStore: ObservableObject {
             url: targetURL, timeout: timeout,
             save: false, captureArchiveData: true,
             origin: .autoUpdate,
-            token: saveToken,
+            saveToken: saveToken,
             deadline: deadline,
+            offScreenFetch: true,
                 acceptResult: {
                 NovelDomainGate.isLeaseValid(
                     host: gateHost, token: gateToken)
@@ -15381,6 +15412,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
                 url: url, timeout: timeout, origin: .prefetch,
                 token: saveToken,
                 deadline: deadline,
+                offScreenFetch: true,
                 acceptResult: {
                     NovelDomainGate.isLeaseValid(
                         host: host, token: token)
@@ -15400,8 +15432,9 @@ final class NovelPrefetchCoordinator: ObservableObject {
             itemID: item.id, registeredURL: item.url,
             url: url, timeout: timeout,
             save: false, origin: .prefetch,
-            token: saveToken,
+            saveToken: saveToken,
             deadline: deadline,
+            offScreenFetch: true,
                 acceptResult: {
                 NovelDomainGate.isLeaseValid(host: host, token: token)
             }) else { return GatedFetchResult(loaded: nil) }
@@ -16594,6 +16627,25 @@ struct NovelDomainSettingsView: View {
                 }
             }
             .tint(.primary)
+            SettingsInfoToggleRow(
+                label: "スクリプト・CSS・フォントを取得しない",
+                explanation: "更新確認・先取り・続き位置を辿る取得・目次取得・保存待ちなど、画面外の取得にだけ効きます。手動表示・再読み込み・HTML再取得・「Webページを見る」は今まで通りです。共通部品がないときと、その日最初の保存のときは今までの取得になります。本文や目次リンクが取れなかったとき、ログイン画面と判定したときは、今までの取得で1回取り直します。",
+                isOn: skipScriptStyleFontFetchBinding)
+            if settings.skipScriptStyleFontFetch == nil,
+               let initialSettings {
+                Button("初期を登録") {
+                    store.updateSettings { all in
+                        var next = all.domainSettings[domain]
+                            ?? NovelDomainSettings()
+                        if next.skipScriptStyleFontFetch == nil {
+                            next.skipScriptStyleFontFetch =
+                                initialSettings
+                                .skipScriptStyleFontFetch
+                        }
+                        all.domainSettings[domain] = next
+                    }
+                }
+            }
             Text("前景の更新、裏の全更新、先取りの全部に効きます。1ページ取って次へ行く前に待ちます。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -17021,6 +17073,24 @@ struct NovelDomainSettingsView: View {
                     var next = all.domainSettings[domain]
                         ?? NovelDomainSettings()
                     next.bodyExtractionWaitSeconds = value
+                    all.domainSettings[domain] = next
+                }
+            })
+    }
+
+    /// Toggle over the optional light-fetch
+    /// choice: reading shows its effective value
+    /// (unrecorded = off), writing records the
+    /// choice for this domain.
+    private var skipScriptStyleFontFetchBinding:
+        Binding<Bool> {
+        Binding(
+            get: { settings.skipsScriptStyleFontFetch },
+            set: { value in
+                store.updateSettings { all in
+                    var next = all.domainSettings[domain]
+                        ?? NovelDomainSettings()
+                    next.skipScriptStyleFontFetch = value
                     all.domainSettings[domain] = next
                 }
             })

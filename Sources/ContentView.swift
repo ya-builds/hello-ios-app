@@ -61,6 +61,55 @@ struct SettingsExplanationView: View {
     }
 }
 
+/// The ⓘ name and explanation shared by the
+/// settings rows that explain themselves only
+/// when the name is tapped. The picker row and
+/// the toggle row differ only in the control on
+/// the right, so the explanation's opening,
+/// closing and wording live here once.
+struct SettingsInfoLabel: View {
+    let label: String
+    let explanation: String
+    @Binding var expanded: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.easeInOut) {
+                    expanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(label)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                    Image(systemName: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(label)の説明")
+            .accessibilityValue(
+                expanded ? "表示中" : "非表示")
+            .accessibilityHint(
+                expanded
+                    ? "タップすると説明を隠します"
+                    : "タップすると説明を表示します")
+            if expanded {
+                Text(explanation)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(
+                        horizontal: false,
+                        vertical: true)
+            }
+        }
+    }
+}
+
 /// A settings row whose name carries a small
 /// ⓘ: tapping the name (or the ⓘ) shows the
 /// explanation under the row and tapping again
@@ -82,64 +131,59 @@ struct SettingsInfoPickerRow<Value: Hashable>: View {
     @State private var expanded = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Button {
-                    withAnimation(.easeInOut) {
-                        expanded.toggle()
+        HStack(alignment: .top, spacing: 8) {
+            SettingsInfoLabel(
+                label: label,
+                explanation: explanation,
+                expanded: $expanded)
+            Spacer()
+            Menu {
+                Picker(label, selection: $selection) {
+                    ForEach(choices, id: \.value) { choice in
+                        Text(choice.label)
+                            .tag(choice.value)
                     }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(label)
-                            .lineLimit(1)
-                        Image(systemName: "info.circle")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("\(label)の説明")
-                .accessibilityValue(
-                    expanded ? "表示中" : "非表示")
-                .accessibilityHint(
-                    expanded
-                        ? "タップすると説明を隠します"
-                        : "タップすると説明を表示します")
-                Spacer()
-                Menu {
-                    Picker(label, selection: $selection) {
-                        ForEach(choices, id: \.value) { choice in
-                            Text(choice.label)
-                                .tag(choice.value)
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 8) {
-                        Text(choices.first {
-                                $0.value == selection
-                            }?.label ?? "")
-                            .lineLimit(1)
-                            .foregroundStyle(.primary)
-                        Image(systemName:
-                            "chevron.up.chevron.down")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .contentShape(Rectangle())
+            } label: {
+                HStack(spacing: 8) {
+                    Text(choices.first {
+                            $0.value == selection
+                        }?.label ?? "")
+                        .lineLimit(1)
+                        .foregroundStyle(.primary)
+                    Image(systemName:
+                        "chevron.up.chevron.down")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                .tint(.primary)
+                .contentShape(Rectangle())
+            }
+            .tint(.primary)
+            .accessibilityLabel(label)
+        }
+    }
+}
+
+/// The same ⓘ row with an on/off switch on the
+/// right instead of choices: the name explains
+/// itself when tapped, the switch alone changes
+/// the setting.
+struct SettingsInfoToggleRow: View {
+    let label: String
+    let explanation: String
+    @Binding var isOn: Bool
+    @State private var expanded = false
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            SettingsInfoLabel(
+                label: label,
+                explanation: explanation,
+                expanded: $expanded)
+            Spacer()
+            Toggle(label, isOn: $isOn)
+                .labelsHidden()
                 .accessibilityLabel(label)
-            }
-            if expanded {
-                Text(explanation)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(
-                        horizontal: false,
-                        vertical: true)
-            }
         }
     }
 }
@@ -5882,13 +5926,14 @@ private struct TagDropDelegate: DropDelegate {
     }
 }
 
-/// The three kinds of addition, in the one order
+/// The kinds of addition, in the one order
 /// both entrances show them: the list's 「＋」 menu
 /// and the home-icon long-press 「追加」 choice.
 /// Names and icons live here only, so the two
 /// entrances cannot drift apart; opening each kind
 /// is ContentView.openAddMenuItem.
 private enum AddMenuItem: CaseIterable, Identifiable {
+    case simpleTask
     case task
     case site
     case link
@@ -5897,6 +5942,7 @@ private enum AddMenuItem: CaseIterable, Identifiable {
 
     var title: String {
         switch self {
+        case .simpleTask: return "簡単タスクを追加"
         case .task: return "タスクを追加"
         case .site: return "サイトを追加"
         case .link: return "リンクで追加"
@@ -5905,6 +5951,7 @@ private enum AddMenuItem: CaseIterable, Identifiable {
 
     var systemImage: String {
         switch self {
+        case .simpleTask: return "plus.circle"
         case .task: return "checklist"
         case .site: return "link"
         case .link: return "doc.on.clipboard"
@@ -6020,6 +6067,7 @@ struct ContentView: View {
     @State private var editingItem: LinkItem?
     @State private var showingAdd = false
     @State private var showingAddTask = false
+    @State private var showingAddSimpleTask = false
     @State private var showingPasteLink = false
     /// The home-icon long-press 「追加」 choice, and
     /// the kind chosen in it, opened once the choice
@@ -9446,6 +9494,17 @@ struct ContentView: View {
             }
             .preferredColorScheme(appearanceColorScheme)
         }
+        .sheet(isPresented: $showingAddSimpleTask,
+               onDismiss: { refreshListNow() }) {
+            TaskDefinitionEditView(
+                definition: nil,
+                taskTags: taskCategories,
+                isSimpleAdd: true
+            ) { definition in
+                saveTaskDefinition(definition)
+            }
+            .preferredColorScheme(appearanceColorScheme)
+        }
         .sheet(isPresented: $showingPasteLink, onDismiss: {
             refreshListNow()
             if let pending = pendingUnregisteredPreview {
@@ -11228,6 +11287,7 @@ struct ContentView: View {
             || browsingItem != nil
             || showingSettings || showingPomodoro
             || showingAdd || showingAddTask
+            || showingAddSimpleTask
             || showingAddChoice
             || pendingTaskConfirmation != nil
             || sequenceTaskCard != nil
@@ -11255,6 +11315,7 @@ struct ContentView: View {
                browsingItem == nil,
                !showingSettings, !showingPomodoro,
                !showingAdd, !showingAddTask,
+               !showingAddSimpleTask,
                pendingTaskConfirmation == nil,
                sequenceTaskCard == nil,
                let current = store.items.first(
@@ -15124,8 +15185,9 @@ struct ContentView: View {
                 // nearest the button (the bottom of
                 // the menu as shown), so the items
                 // are handed over reversed to show
-                // タスクを追加 / サイトを追加 /
-                // リンクで追加 from the top. The
+                // 簡単タスクを追加 / タスクを追加 /
+                // サイトを追加 / リンクで追加 from
+                // the top. The
                 // long-press 「追加」 list shows the
                 // definition order as it is.
                 ForEach(AddMenuItem.allCases.reversed()) { item in
@@ -22304,6 +22366,8 @@ struct ContentView: View {
     /// from every entrance.
     private func openAddMenuItem(_ item: AddMenuItem) {
         switch item {
+        case .simpleTask:
+            showingAddSimpleTask = true
         case .task:
             showingAddTask = true
         case .site:
@@ -22316,7 +22380,7 @@ struct ContentView: View {
     }
 
     /// The home-icon long-press 「追加」 choice: the
-    /// same three kinds, names, order and icons as
+    /// same kinds, names, order and icons as
     /// the list's 「＋」 menu, from the one
     /// AddMenuItem definition.
     private var addChoiceSheet: some View {
@@ -23394,6 +23458,8 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.162", ["小説ドメイン設定に「スクリプト・CSS・フォントを取得しない」を追加し、画面外の取得でスクリプトやCSSを取得しないようにできるようにしました。初期登録ではカクヨム・なろう・ベリーズカフェがオンです。",
+                   "一覧の「＋」メニューに「簡単タスクを追加」を追加し、タスク名・開始日・開始時間だけでタスクを登録できるようにしました。"]),
         ("7.161", ["設定のタグ画面に「追加時の既定タグ」を追加し、タスク・サイト・小説サイトを追加するときに最初から選ばれるタグを定義できるようにしました。", "小説のテキスト表示直後や設定の動作タブで画面が固まることがある問題を直しました。"]),
         ("7.160", ["一覧の更新中に画面が固まって無反応になることがある問題を直しました。", "起動時に行っていた過ごし方の形式変換を削除しました。古い形式で保存された通常の日・休みの日の設定は読み込めなくなります。"]),
         ("7.159", ["一覧で個別更新を押したとき、同じホストのサイトが更新中なら順番待ちにして、1サイトずつ確認と先取りを行うようにしました。", "設定の基本動作に「自動ロックを止める時間」を追加し、最後の操作から10分から60分まで5分刻みで自動ロックを止められるようにしました。項目名をタップすると説明が出ます。"]),
@@ -28935,6 +29001,8 @@ enum PageDiagnostic {
                 ("一括内訳", 1), ("一括書き込み", 1),
                 ("一括アクセス", 1), ("熱状態", 1),
                 ("画面停止", 1),
+                ("軽い取得取り直し",
+                 DiagnosticLogLimit.maxLines),
                 ("起動時判定", 2),
                 ("ページデータ内訳",
                  DiagnosticLogLimit.maxLines)

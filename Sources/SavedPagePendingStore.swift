@@ -783,6 +783,7 @@ enum AutoPageFetcher {
         itemOverride: LinkItem? = nil,
         token: PageArchiveStore.SaveToken? = nil,
         deadline: Date? = nil,
+        offScreenFetch: Bool = false,
         acceptResult: @escaping () -> Bool = { true }
     ) async -> Outcome {
         let token = token ?? PageArchiveStore.saveToken()
@@ -795,8 +796,9 @@ enum AutoPageFetcher {
             save: false, captureArchiveData: true,
             origin: origin,
             itemOverride: itemOverride,
-            token: token,
+            saveToken: token,
             deadline: deadline,
+            offScreenFetch: offScreenFetch,
             acceptResult: acceptResult)
         else { return .fetchFailed(statusCode: nil) }
         if let status = loaded.statusCode,
@@ -1608,6 +1610,7 @@ enum SavedPagePendingProcessor {
             url: url, timeout: remainingTimeout, origin: .pending,
             token: token,
             deadline: deadline,
+            offScreenFetch: true,
             acceptResult: {
                 guard let gateHost else { return true }
                 return NovelDomainGate.isLeaseValid(

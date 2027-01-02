@@ -1581,6 +1581,42 @@ enum NovelBodyExtractionService {
             .compactMap { URL(string: $0.urlString) }
     }
 
+    /// How many episode links one contents page
+    /// names, judged with the same parser and
+    /// known-episode set as the contents
+    /// recording, off the main actor. The light
+    /// fetch asks this before saving: a contents
+    /// page naming no episode link at all is
+    /// fetched again the way as before, which is
+    /// a different judgement from the first
+    /// episode not being found.
+    static func contentsEpisodeCount(
+        item: LinkItem, pageURL: URL, html: String,
+        settings: NovelDomainSettings
+    ) async -> Int {
+        let values = await MainActor.run {
+            let store = NovelStore.shared
+            return (
+                storeKeys: storeKnownEpisodeKeys(
+                    item: item, store: store),
+                contentsURLs: store.contentsURLs(
+                    for: item))
+        }
+        return await Task.detached(
+            priority: .userInitiated
+        ) {
+            NovelContentsChapterParser.parse(
+                page: (html: html, pageURL: pageURL,
+                       contentsIndex: 0),
+                settings: settings,
+                knownEpisodeKeys: knownEpisodeKeys(
+                    itemID: item.id,
+                    storeKeys: values.storeKeys),
+                contentsURLs: values.contentsURLs,
+                initialHeading: nil).count
+        }.value
+    }
+
     /// Records one contents page from plain
     /// values: parses the episodes it names and
     /// merges their records into the database.

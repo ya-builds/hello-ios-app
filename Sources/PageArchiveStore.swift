@@ -1140,6 +1140,61 @@ enum PageArchiveStore {
         }
     }
 
+    /// Whether the domain's shared set stands
+    /// and was already judged today, read before
+    /// a fetch decides between the light fetch
+    /// (no script / CSS / font) and the fetch as
+    /// before: with no set held, or before the
+    /// day's first save judged it, the fetch as
+    /// before runs so the set can be written.
+    /// An unreadable judged-day record answers
+    /// false the same way. The set file's
+    /// validity is remembered by its size and
+    /// modification date, so asking before every
+    /// page does not read the whole set each
+    /// time; a rewritten set is judged again.
+    private static var sharedPartsValidity:
+        [String: (size: Int, modified: Date,
+                  valid: Bool)] = [:]
+
+    static func hasCurrentSharedParts(
+        domain: String
+    ) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let url = sharedPartsFileURL(
+                domain: domain),
+              let attributes = try? FileManager.default
+                .attributesOfItem(atPath: url.path),
+              let size = attributes[.size] as? Int,
+              size > 0,
+              let modified = attributes[
+                .modificationDate] as? Date
+        else { return false }
+        let valid: Bool
+        if let remembered = sharedPartsValidity[domain],
+           remembered.size == size,
+           remembered.modified == modified {
+            valid = remembered.valid
+        } else {
+            valid = heldSharedParts(domain: domain) != nil
+            sharedPartsValidity[domain] =
+                (size: size, modified: modified,
+                 valid: valid)
+        }
+        guard valid else { return false }
+        let judgedDay = sharedPartsJudgedDayURL(
+            domain: domain)
+            .flatMap {
+                try? String(
+                    contentsOf: $0, encoding: .utf8)
+            }?
+            .trimmingCharacters(
+                in: .whitespacesAndNewlines)
+        return judgedDay
+            == sharedPartsLogicalDayText(Date())
+    }
+
     /// The lightened episode data for a novel
     /// page, with the shared set brought up to
     /// date first. Nil on any failure (the data
@@ -7669,7 +7724,7 @@ enum BrowserCookieSession {
                     do {
                         try await waitUntilDeadline(
                             deadline
-                        ) { (resume: @escaping (Void) -> Void) in
+                        ) { (resume: @escaping ((Void)) -> Void) in
                             store.delete(existing) {
                                 resume(())
                             }
@@ -7682,7 +7737,7 @@ enum BrowserCookieSession {
                 do {
                     try await waitUntilDeadline(
                         deadline
-                    ) { (resume: @escaping (Void) -> Void) in
+                    ) { (resume: @escaping ((Void)) -> Void) in
                         store.setCookie(cookie) {
                             resume(())
                         }
@@ -8233,12 +8288,23 @@ enum PageSaver {
     /// the next update retries it. `acceptResult` is checked
     /// after the load and before saving, so a caller whose
     /// domain lease expired mid-load can discard the result.
-    /// `token` is the clear generation captured
-    /// when the caller's operation began, carried
-    /// into the save this load may make. A caller
-    /// whose operation is this load itself passes
-    /// none and the generation is captured as the
-    /// load begins.
+    /// The clear generation captured when the caller's
+    /// operation began is carried into the save this load
+    /// may make. A caller whose operation is this load
+    /// itself passes none and the generation is captured
+    /// as the load begins.
+    ///
+    /// `offScreenFetch` says explicitly whether this is
+    /// one of the off-screen fetches (update check,
+    /// prefetch, walking to the reading position,
+    /// contents fetch including the editor's button,
+    /// saved-page pending) the domain's light fetch
+    /// applies to. It is never guessed from the save
+    /// origin: the editor's contents fetch carries the
+    /// manual origin and still counts, while HTML再取得
+    /// passes false and always fetches as before, like
+    /// manual display, reload and 「Webページを見る」,
+    /// which never come through here.
     @MainActor
     static func load(itemID: UUID, registeredURL: URL?,
                      url: URL, timeout: TimeInterval,
@@ -8246,19 +8312,143 @@ enum PageSaver {
                      captureArchiveData: Bool = false,
                      origin: PageArchiveStore.SaveOrigin = .autoUpdate,
                      itemOverride: LinkItem? = nil,
-                     token: PageArchiveStore.SaveToken? = nil,
+                     saveToken: PageArchiveStore.SaveToken? = nil,
                      deadline: Date? = nil,
+                     offScreenFetch: Bool = false,
                      acceptResult: @escaping () -> Bool = { true })
         async -> LoadedPage? {
-        let loader = PageLoader(
-            itemID: itemID, registeredURL: registeredURL,
-            origin: origin, itemOverride: itemOverride,
-            token: token)
         let startedAt = Date()
-        let loaded = await loader.load(
-            url: url, timeout: timeout, save: save,
-            captureArchiveData: captureArchiveData,
-            acceptResult: acceptResult)
+        // The light fetch applies only while every
+        // condition stands: an off-screen fetch, novel
+        // mode on, a registered domain whose setting
+        // is on, and the domain's shared parts already
+        // held and judged today. With no shared parts,
+        // or before the day's first save judged them,
+        // the fetch as before runs so the set can be
+        // written; a manual display earlier that day
+        // records the judged day, so later off-screen
+        // fetches go light on their own.
+        let store = NovelStore.shared
+        let item = itemOverride
+            ?? store.registration(for: itemID)
+        let domain = store.registeredDomain(
+            forHost: url.host)
+        let settings = store.domainSettings(
+            forHost: url.host)
+        var lightRuleList: WKContentRuleList?
+        if offScreenFetch, store.settings.enabled,
+           let domain,
+           settings.skipsScriptStyleFontFetch,
+           PageArchiveStore.hasCurrentSharedParts(
+               domain: domain) {
+            lightRuleList = await LightFetchRuleList
+                .compiled()
+        }
+        let lightFetch = lightRuleList != nil
+
+        func attempt(
+            light: Bool, timeout: TimeInterval
+        ) async -> LoadedPage? {
+            // A light load that would save captures
+            // the archive unsaved instead, so the
+            // retry judgement below stands before
+            // anything is written or the reading
+            // position moves.
+            let loader = PageLoader(
+                itemID: itemID,
+                registeredURL: registeredURL,
+                origin: origin,
+                itemOverride: itemOverride,
+                token: saveToken,
+                lightFetch: light,
+                lightRuleList: light
+                    ? lightRuleList : nil)
+            return await loader.load(
+                url: url, timeout: timeout,
+                save: light ? false : save,
+                captureArchiveData:
+                    captureArchiveData
+                    || (light && save),
+                acceptResult: acceptResult)
+        }
+
+        var loaded = await attempt(
+            light: lightFetch, timeout: timeout)
+        if lightFetch, let domain,
+           let lightLoaded = loaded,
+           lightLoaded.statusCode.map({
+               !UpdateLinkBrokenJudgement
+                   .isErrorStatus($0)
+           }) ?? true,
+           acceptResult(),
+           let reason = await lightFetchRetryReason(
+               loaded: lightLoaded, item: item,
+               settings: settings, store: store) {
+            LightFetchRetryDiagnostic.record(
+                domain: domain, reason: reason)
+            // One retry, the way as before, inside
+            // the same domain slot the caller holds.
+            // The retry keeps to what is left of the
+            // caller's timeout and deadline, so the
+            // pair never runs past either.
+            var retryTimeout = timeout
+                - Date().timeIntervalSince(startedAt)
+            if let deadline {
+                retryTimeout = min(
+                    retryTimeout,
+                    deadline.timeIntervalSinceNow)
+            }
+            if retryTimeout > 0 {
+                loaded = await attempt(
+                    light: false,
+                    timeout: retryTimeout)
+            } else {
+                loaded = nil
+            }
+        } else if lightFetch, save,
+                  var lightLoaded = loaded,
+                  lightLoaded.statusCode.map({
+                      !UpdateLinkBrokenJudgement
+                          .isErrorStatus($0)
+                  }) ?? true {
+            // The light page stands: save the held
+            // archive through the one save judgement,
+            // exactly as the loader's own save would.
+            if let archiveData = lightLoaded.archiveData,
+               !archiveData.isEmpty, let saveToken {
+                let result = await saveArchiveData(
+                    itemID: itemID,
+                    registeredURL: registeredURL,
+                    pageURL: lightLoaded.finalURL,
+                    data: archiveData,
+                    statusCode: lightLoaded.statusCode,
+                    etag: lightLoaded.etag,
+                    lastModified:
+                        lightLoaded.lastModified,
+                    token: saveToken,
+                    origin: origin,
+                    itemOverride: itemOverride,
+                    acceptResult: acceptResult)
+                lightLoaded.saveSucceeded =
+                    result.outcome == .saved
+                if lightLoaded.saveSucceeded {
+                    lightLoaded.savedState =
+                        PageArchiveStore.savedPageState(
+                            itemID: itemID,
+                            registeredURL: registeredURL,
+                            pageURL: lightLoaded.finalURL)
+                    lightLoaded.saveSucceeded =
+                        lightLoaded.savedState?
+                        .isComplete == true
+                }
+            } else {
+                lightLoaded.saveSucceeded = false
+            }
+            if !captureArchiveData {
+                lightLoaded.archiveData = nil
+            }
+            loaded = lightLoaded
+        }
         // A page that loaded normally (no error
         // status) before the whole update's
         // deadline is this domain's previous
@@ -8280,6 +8470,59 @@ enum PageSaver {
         return loaded
     }
 
+    /// Why a light fetch must be fetched again the
+    /// way as before, or nil when it stands. Only
+    /// three judgements retry: a login screen, a
+    /// contents page naming no episode link, and
+    /// a page whose body markers are registered
+    /// but extract no body. A missing previous or
+    /// next link alone never retries, and neither
+    /// does a communication failure (the caller
+    /// only asks about a page that loaded). A
+    /// domain with no body markers registered
+    /// extracts nothing by design, so it never
+    /// retries on the body either.
+    @MainActor
+    private static func lightFetchRetryReason(
+        loaded: LoadedPage, item: LinkItem?,
+        settings: NovelDomainSettings,
+        store: NovelStore
+    ) async -> String? {
+        let login = await Task.detached(
+            priority: .userInitiated
+        ) {
+            NovelLinkDetector.loginAssessment(
+                url: loaded.finalURL,
+                html: loaded.html)
+        }.value
+        if login.isLikelyLoginPage {
+            return "ログイン判定"
+        }
+        if let item,
+           store.contentsIndex(
+               of: loaded.finalURL, for: item) != nil {
+            let count = await NovelBodyExtractionService
+                .contentsEpisodeCount(
+                    item: item,
+                    pageURL: loaded.finalURL,
+                    html: loaded.html,
+                    settings: settings)
+            return count == 0 ? "目次リンク0件" : nil
+        }
+        guard settings.canExtractBodyText else {
+            return nil
+        }
+        let extracted = await Task.detached(
+            priority: .userInitiated
+        ) {
+            NovelTextExtractor.extract(
+                html: loaded.html,
+                pageURL: loaded.finalURL,
+                settings: settings)
+        }.value
+        return extracted == nil ? "本文なし" : nil
+    }
+
     @MainActor
     static func load(itemID: UUID, url: URL, timeout: TimeInterval,
                      save: Bool,
@@ -8290,8 +8533,72 @@ enum PageSaver {
         await load(
             itemID: itemID, registeredURL: nil, url: url,
             timeout: timeout, save: save, origin: origin,
-            token: token,
+            saveToken: token,
             acceptResult: acceptResult)
+    }
+}
+
+/// The compiled content rule list the light
+/// fetch loads with: external script, CSS and
+/// font resources are blocked, images are not.
+/// Compiled once and kept; a compile failure
+/// answers nil and the fetch runs as before
+/// instead of failing. Page scripts are stopped
+/// separately by the web view's own setting, so
+/// inline script neither runs nor is fetched
+/// around.
+@MainActor
+enum LightFetchRuleList {
+    private static var compiledList: WKContentRuleList?
+    private static var compileFailed = false
+
+    static func compiled() async -> WKContentRuleList? {
+        if let compiledList { return compiledList }
+        if compileFailed { return nil }
+        let rules = """
+        [{"trigger":{"url-filter":".*","resource-type":["script","style-sheet","font"]},"action":{"type":"block"}}]
+        """
+        let list = await withCheckedContinuation {
+            (continuation:
+                CheckedContinuation<
+                    WKContentRuleList?, Never>) in
+            WKContentRuleListStore.default()
+                .compileContentRuleList(
+                    forIdentifier:
+                        "pocketLink.lightFetch",
+                    encodedContentRuleList: rules
+                ) { list, _ in
+                    continuation.resume(returning: list)
+                }
+        }
+        if let list {
+            compiledList = list
+        } else {
+            compileFailed = true
+        }
+        return list
+    }
+}
+
+/// How often the light fetch had to fetch again
+/// the way as before, by domain and reason,
+/// counted for this run of the app alone: a
+/// domain that retries every time is visible in
+/// the diagnostic instead of silently costing
+/// two fetches, and nothing stops the light
+/// fetch automatically however often it
+/// retries.
+@MainActor
+enum LightFetchRetryDiagnostic {
+    private static var counts: [String: Int] = [:]
+
+    static func record(domain: String, reason: String) {
+        let key = domain + "|" + reason
+        let count = (counts[key] ?? 0) + 1
+        counts[key] = count
+        PageDiagnostic.record(
+            "軽い取得取り直し domain=\(domain)"
+                + " 理由=\(reason) 回数=\(count)")
     }
 }
 
@@ -8436,6 +8743,14 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
     private var networkToken: NetworkActivityToken?
     private var save = true
     private var captureArchiveData = false
+    /// The light fetch: external script, CSS and
+    /// font resources blocked by the rule list,
+    /// page script not run, and no body-extraction
+    /// wait before saving (the wait belongs to
+    /// the fetch as before, which is also the
+    /// retry when the light page cannot stand).
+    private let lightFetch: Bool
+    private let lightRuleList: WKContentRuleList?
     private var acceptResult: () -> Bool = { true }
     /// When this load's timeout runs out. Collecting
     /// the page's records at the end is bounded by
@@ -8450,12 +8765,16 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
     init(itemID: UUID, registeredURL: URL?,
          origin: PageArchiveStore.SaveOrigin,
          itemOverride: LinkItem? = nil,
-         token: PageArchiveStore.SaveToken? = nil) {
+         token: PageArchiveStore.SaveToken? = nil,
+         lightFetch: Bool = false,
+         lightRuleList: WKContentRuleList? = nil) {
         self.itemID = itemID
         self.registeredURL = registeredURL
         self.origin = origin
         self.itemOverride = itemOverride
         self.saveToken = token
+        self.lightFetch = lightFetch
+        self.lightRuleList = lightRuleList
     }
 
     func load(url: URL, timeout: TimeInterval, save: Bool,
@@ -8476,6 +8795,19 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .default()
         configuration.allowsInlineMediaPlayback = true
+        if lightFetch {
+            // No page script runs and no external
+            // script, CSS or font is fetched; images
+            // still load. The app's own scripts (the
+            // storage bridge, taking the HTML out)
+            // are not page script and still run.
+            configuration.defaultWebpagePreferences
+                .allowsContentJavaScript = false
+            if let lightRuleList {
+                configuration.userContentController
+                    .add(lightRuleList)
+            }
+        }
         configuration.userContentController.add(
             SavedPageStorageMessageHandler(),
             name: SavedPageStorageBridge.messageHandlerName)
@@ -8665,11 +8997,14 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
                     // caller compares this archive
                     // against the saved page and only
                     // then decides to store it.
-                    await NovelBodyExtractionService
-                        .waitBeforeSave(
-                            itemID: self.itemID,
-                            pageURL: finalURL,
-                            itemOverride: self.itemOverride)
+                    if !self.lightFetch {
+                        await NovelBodyExtractionService
+                            .waitBeforeSave(
+                                itemID: self.itemID,
+                                pageURL: finalURL,
+                                itemOverride:
+                                    self.itemOverride)
+                    }
                     guard !self.finished,
                           webView.url == finalURL,
                           self.acceptResult() else {
