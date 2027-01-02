@@ -102,7 +102,7 @@ jobs:
           ASSETS=(HelloApp.ipa icon/AppIcon-1024.png)
 
           cat > release-notes.md <<'NOTES'
-          - 「今日はやらない」の操作名を「また今度」に、戻す操作名「やらない解除」を「今やる」に変えました。
+          - 一覧・シンプル・予定一覧でサイトを上部のタグへドラッグして、タグを付けたり外したりできるようにしました。
           NOTES
 
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -147,13 +147,13 @@ jobs:
                       "bundleIdentifier": "com.example.helloapp",
                       "developerName": "ya-builds",
                       "subtitle": "毎日ちょっとずつでもやっていこう",
-                      "localizedDescription": "「今日はやらない」の操作名を「また今度」に、戻す操作名「やらない解除」を「今やる」に変えました。",
+                      "localizedDescription": "一覧・シンプル・予定一覧でサイトを上部のタグへドラッグして、タグを付けたり外したりできるようにしました。",
                       "iconURL": icon_url,
                       "tintColor": "14B8A6",
                       "version": version,
                       "buildVersion": build,
                       "versionDate": date,
-                      "versionDescription": "「今日はやらない」の操作名を「また今度」に、戻す操作名「やらない解除」を「今やる」に変えました。",
+                      "versionDescription": "一覧・シンプル・予定一覧でサイトを上部のタグへドラッグして、タグを付けたり外したりできるようにしました。",
                       "downloadURL": download_url,
                       "size": size,
                       "versions": [
@@ -161,7 +161,7 @@ jobs:
                               "version": version,
                               "buildVersion": build,
                               "date": date,
-                              "localizedDescription": "「今日はやらない」の操作名を「また今度」に、戻す操作名「やらない解除」を「今やる」に変えました。",
+                              "localizedDescription": "一覧・シンプル・予定一覧でサイトを上部のタグへドラッグして、タグを付けたり外したりできるようにしました。",
                               "downloadURL": download_url,
                               "size": size,
                             "sha256": sha256,
