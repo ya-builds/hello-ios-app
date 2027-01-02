@@ -233,9 +233,9 @@ struct RemainingLiveActivitySelection {
                 entryID: entry.id, logicalDay: day.logicalDay)
                 && !isPaused
             if acted { return nil }
-            // Entries carrying a tag switched off for
-            // 「すべて」 stay out of the Live Activity too,
-            // denominator included.
+            // Entries judged out of 「すべて」 (every tag
+            // switched off for it) stay out of the Live
+            // Activity too, denominator included.
             if entry.isIncludedInAll == false { return nil }
             let startedAt = effectiveStartedAt(entry)
             if RemainingPoolRule.countsInDenominator(

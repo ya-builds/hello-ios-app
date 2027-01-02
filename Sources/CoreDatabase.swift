@@ -52,7 +52,9 @@ struct CoreLinkData: Equatable {
     var categories: [String] = []
     var tagColors: [String: String] = [:]
     var hiddenFromTagBarTags: Set<String> = []
-    /// Tags switched off for 「すべて」. Missing means included.
+    /// Tags switched off for 「すべて」 (an entry stays in
+    /// 「すべて」 while at least one of its tags is on, and
+    /// untagged entries stay in). Missing means included.
     var excludedFromAllTags: Set<String> = []
     var displayOrder: [String] = []
     /// False only before the first database has been created.

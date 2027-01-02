@@ -377,8 +377,9 @@ struct PhoneWidgetEntry: Codable, Equatable, Identifiable {
     /// saved by older versions still decode.
     var scheduledStartAt: Date? = nil
     var deadlineAt: Date? = nil
-    /// Whether this entry appears under 「すべて」 (no tag
-    /// switched off for it). Optional so snapshots saved by
+    /// Whether this entry appears under 「すべて」, as
+    /// judged by the app (untagged, or at least one tag
+    /// switched on for it). Optional so snapshots saved by
     /// older versions still decode; nil means included.
     var isIncludedInAll: Bool? = nil
     /// Whether 「明日にする」 may be offered for this entry.

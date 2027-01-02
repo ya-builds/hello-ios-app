@@ -527,7 +527,7 @@ actor StartedEntryLiveActivityManager {
     /// extension-side fallbacks that have no store access. Uses
     /// the same snapshot evaluation as the remaining selection,
     /// so pending actions and the 「すべてに含める」 tag
-    /// exclusion cannot drift between the two denominators.
+    /// judgement cannot drift between the two denominators.
     private static func snapshotDenominator() -> Int? {
         let now = Date()
         guard let snapshot = PhoneWidgetStore.loadSnapshot(),

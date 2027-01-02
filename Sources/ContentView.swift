@@ -2288,11 +2288,13 @@ final class LinkStore: ObservableObject {
             save()
         }
     }
-    /// Tags switched off for 「すべて」: entries carrying one
-    /// are left out of the 「すべて」 list (and search, widget
-    /// 「すべて」, Watch and Live Activity) but still show
-    /// under the tag itself. Missing means included, so
-    /// existing tags and older backups are included.
+    /// Tags switched off for 「すべて」: an entry is left out
+    /// of the 「すべて」 list (and search, widget 「すべて」,
+    /// Watch and Live Activity) only when every tag it
+    /// carries is switched off; one switched-on tag keeps
+    /// it in, and untagged entries stay in. Entries still
+    /// show under each tag itself. Missing means included,
+    /// so existing tags and older backups are included.
     @Published var excludedFromAllTags: Set<String> = [] {
         didSet {
             if oldValue != excludedFromAllTags {
@@ -3102,9 +3104,12 @@ final class LinkStore: ObservableObject {
     }
 
     /// Whether an entry with these tags appears under
-    /// 「すべて」: one switched-off tag leaves it out.
+    /// 「すべて」: untagged entries appear, and so does an
+    /// entry carrying at least one switched-on tag; only
+    /// an entry whose tags are all switched off is out.
     func isShownInAll(tags: [String]) -> Bool {
-        tags.allSatisfy { !excludedFromAllTags.contains($0) }
+        tags.isEmpty
+            || tags.contains { !excludedFromAllTags.contains($0) }
     }
 
     func togglePin(_ item: LinkItem) {
@@ -3701,9 +3706,11 @@ struct SettingsBackup: Codable {
     /// Tags hidden from the list tag selection row. Optional so older
     /// backup files still decode; missing means every tag shows.
     var hiddenFromTagBarTags: [String]?
-    /// Tags switched off for 「すべて」. Optional so older
-    /// backup files still decode; missing means every tag
-    /// is included.
+    /// Tags switched off for 「すべて」 (an entry stays in
+    /// 「すべて」 while at least one of its tags is on, and
+    /// untagged entries stay in). Optional so older backup
+    /// files still decode; missing means every tag is
+    /// included.
     var excludedFromAllTags: [String]? = nil
     /// Hide zero-count tags from the list tag selection row.
     /// Optional so older backup files still decode; missing
@@ -6306,19 +6313,22 @@ struct ContentView: View {
 
     /// The one tag-bar filter for every display form,
     /// the schedule list included. 「すべて」 (no tag
-    /// selected) leaves out entries carrying a tag
-    /// switched off for it; selecting that tag shows
-    /// them again. Only sites can be untagged, so a
-    /// task never matches 「なし」.
+    /// selected) leaves out only entries whose tags are
+    /// all switched off for it; untagged entries and
+    /// entries with a switched-on tag stay in, and
+    /// selecting a tag shows its entries regardless.
+    /// Only sites can be untagged, so a task never
+    /// matches 「なし」.
     private func matchesTagFilter(
         tags: [String], allowsUntagged: Bool
     ) -> Bool {
         // The same judgement as before, split so the
         // common 「すべて」 case builds no set per entry:
         // with nothing selected every entry matches the
-        // selection, and only the すべて exclusion
-        // decides. A selection (or なし) decides alone,
-        // with no exclusion on top.
+        // selection, and only the すべて inclusion
+        // judgement decides. A selection (or なし)
+        // decides alone, with no inclusion judgement
+        // on top.
         if showUntaggedOnly {
             return allowsUntagged && tags.isEmpty
         }
@@ -12723,7 +12733,7 @@ struct ContentView: View {
                                 publishWidgetSnapshot()
                                 publishWatchSnapshot()
                             }))
-                        SettingsExplanationView("「すべて」に含める：オフのタグは「すべて」に出ません。このタグ自体を選んだときは出ます。バッジ・通知・記録は変わりません。")
+                        SettingsExplanationView("「すべて」に含める：オンのタグが1つでも付いていれば「すべて」に出ます。付いているタグが全部オフのときは出ません。タグなしも出ます。このタグ自体を選んだときは出ます。バッジ・通知・記録は変わりません。")
                     }
                 }
                 Section {
@@ -22077,6 +22087,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.146", ["タグの「すべて」に含める判定を変え、オンのタグが1つでも付いていれば「すべて」に出るようにしました。"]),
         ("7.145", ["テキスト版の目次で話をタップしたときに移動前に確認するようにし、保存状態をアイコンで表示して、話タイトルの折り返し表示も切り替えられるようにしました。", "テキスト版の目次の話数と話タイトルを、本文と同じ文字の大きさにしました。", "小説の文字サイズの「大」「特大」「最大」を、今までより大きくしました。", "小説画面で先取り中にメニューがちらちらし、スクロール位置が一番上へ戻る問題を直しました。"]),
         ("7.144", ["小説画面右上の再読み込みボタンで続き位置が1話目へ戻らないよう、登録済み小説では「このサイトを更新」と同じ処理を行うようにしました。", "更新や本文テキスト抽出の途中で端末の熱状態が変わったとき、診断記録に実行中・順番待ち・通信中・抽出中・抽出待ちと作業内容を残すようにしました。", "起動時に「最後のサイト」が開かない原因を調べられるよう、起動時判定と入口処理後の状態を診断記録に残すようにしました。", "予定一覧でも検索でサイトとタスクを絞り込み、積み上げ・空き時間・合計などを表示されている分だけで計算するようにしました。", "一括タグ付けで「適用」を押しても画面を閉じず、サイトの選択だけを外して続けてタグ付けできるようにしました。", "一括タグ付け画面の小説サイトに、現在の話数と総数、必要なときは保存済みの先も表示するようにしました。"]),
         ("7.143", ["予定一覧では、開始中のものを一番上に実際の開始時刻順で表示するようにしました。", "予定一覧で時間帯が重なっているものは、右端の縦線を赤く表示するようにしました。"]),
