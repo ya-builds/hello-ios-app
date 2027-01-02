@@ -9499,10 +9499,11 @@ struct ContentView: View {
             TaskDefinitionEditView(
                 definition: nil,
                 taskTags: taskCategories,
+                onSave: { definition in
+                    saveTaskDefinition(definition)
+                },
                 isSimpleAdd: true
-            ) { definition in
-                saveTaskDefinition(definition)
-            }
+            )
             .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(isPresented: $showingPasteLink, onDismiss: {
