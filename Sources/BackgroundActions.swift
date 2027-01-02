@@ -2124,19 +2124,21 @@ enum BackgroundDayRecordSaver {
             else { return false }
             let effective = EffectiveTaskValues(
                 definition: definition, occurrence: occurrence)
-            // A dateless task belongs to yesterday when it
-            // was finished or taken out for that day; its
-            // anchor day says nothing. One still pending
-            // and untouched yesterday was a target too,
-            // like a site, but only a finished / skipped
-            // one can be told apart from today's here, so
-            // the untouched case follows the foreground
+            // Which day an occurrence belongs to is
+            // judged in one place, shared with the
+            // all-done bonus: a dateless task by when
+            // it was finished / taken out, a dated one
+            // by its effective day, and an overdue one
+            // also by a later day it was taken out
+            // for. One still pending and untouched
+            // yesterday was a target too, like a site,
+            // but only a finished / skipped one can be
+            // told apart from today's here, so the
+            // untouched case follows the foreground
             // record written while it was yesterday.
-            let belongs = effective.hasScheduledDate
-                ? occurrence.effectiveDay == yesterday
-                : wasOn(occurrence.completedAt)
-                    || wasOn(occurrence.skippedAt)
-            guard belongs else { return false }
+            guard occurrence.belongsToDayRecord(
+                day: yesterday, definition: definition,
+                boundary: boundary) else { return false }
             return badgeTags.includes(tag: effective.tag)
         }
         // A late Watch completion settled against this day

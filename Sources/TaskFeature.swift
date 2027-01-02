@@ -1534,7 +1534,7 @@ extension TaskOccurrence {
     /// lands in (start tap, notification, entering an
     /// actual start in the editor): running from
     /// `date`, and no longer 今日はやらない for a
-    /// dateless occurrence. Whether a start may
+    /// occurrence taken out for today. Whether a start may
     /// happen (pending only) stays with each entrance.
     mutating func applyStart(at date: Date) {
         skippedAt = nil
@@ -1949,6 +1949,56 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         overrideHasScheduledDate ?? !definition.isDatelessOneOff
     }
 
+    /// Whether 「今日はやらない」 only takes this
+    /// occurrence out of today's targets, leaving it
+    /// pending to return tomorrow, instead of ending
+    /// it as `.skipped`. A dateless occurrence and a
+    /// one-off (繰り返しではない) task stay pending;
+    /// a repeat occurrence ends, including one created
+    /// by hand from its repeat. A remaining task made
+    /// by pausing is a one-off definition (its origin
+    /// link alone does not make it a repeat), so it
+    /// stays pending. Judged by the definition this
+    /// occurrence is shown with, so a frozen version
+    /// decides for an occurrence left behind by a
+    /// deleted definition. This is the one place
+    /// every skip entrance and the display judgement
+    /// read, so they cannot drift apart.
+    func staysPendingWhenSkipped(
+        definition: TaskDefinition
+    ) -> Bool {
+        !hasScheduledDate(definition: definition)
+            || definition.repeatKind == .once
+    }
+
+    /// Whether this occurrence counts in `day`'s day
+    /// record / all-done bonus judgement, judged by
+    /// the definition it is shown with. A dateless
+    /// task belongs to the day it was finished or
+    /// taken out for; its anchor day says nothing. A
+    /// dated task belongs to its effective day, and
+    /// an overdue one also to a later day it was
+    /// taken out for with 「今日はやらない」 (that
+    /// day's record counted it, so the next day's
+    /// recomputation must not drop it). A future
+    /// task taken out early belongs to neither: it
+    /// was not in that day's targets.
+    func belongsToDayRecord(
+        day: Date, definition: TaskDefinition,
+        boundary: DayBoundary
+    ) -> Bool {
+        func wasOn(_ date: Date?) -> Bool {
+            guard let date else { return false }
+            return boundary.logicalDate(for: date) == day
+        }
+        guard hasScheduledDate(definition: definition)
+        else {
+            return wasOn(completedAt) || wasOn(skippedAt)
+        }
+        return effectiveDay == day
+            || (effectiveDay < day && wasOn(skippedAt))
+    }
+
     /// When it was completed, skipped or expired, if it was.
     var operatedAt: Date? { completedAt ?? skippedAt ?? expiredAt }
 
@@ -2153,12 +2203,16 @@ struct TaskCardData: Identifiable, Equatable {
     var id: UUID { occurrence.id }
     var isPending: Bool { occurrence.status == .pending }
     var isCompleted: Bool { occurrence.status == .completed }
-    /// 今日はやらない. A dateless occurrence stays pending
-    /// and is only out of today's targets, like a site; a
-    /// dated one ends as `.skipped`.
+    /// 今日はやらない. A dateless or one-off
+    /// occurrence stays pending and is only out of
+    /// today's targets, like a site, returning
+    /// tomorrow; a repeat occurrence ends as
+    /// `.skipped`. See `staysPendingWhenSkipped`.
     var isSkipped: Bool {
         occurrence.status == .skipped
-            || (isPending && !effective.hasScheduledDate
+            || (isPending
+                && occurrence.staysPendingWhenSkipped(
+                    definition: definition)
                 && occurrence.skippedAt.map {
                     DayBoundary.isSameLogicalDay($0, Date())
                 } ?? false)
@@ -3843,13 +3897,15 @@ final class TaskStore: ObservableObject {
                     date: date, boundary: boundary)
                 return false
             }
-            // A dateless task is only out of today's
-            // targets, like the in-app skip: it stays
-            // pending and returns tomorrow.
+            // A dateless or one-off task is only out
+            // of today's targets, like the in-app
+            // skip: it stays pending and returns
+            // tomorrow. A repeat occurrence ends.
             if let definition = state.displayDefinition(
                 for: state.occurrences[index]),
-               !state.occurrences[index].hasScheduledDate(
-                   definition: definition) {
+               state.occurrences[index]
+                   .staysPendingWhenSkipped(
+                       definition: definition) {
                 state.occurrences[index].skippedAt = date
                 state.occurrences[index].startedAt = nil
                 state.occurrences[index].actualStartedAt = nil
@@ -6023,8 +6079,8 @@ final class TaskStore: ObservableObject {
                 boundary: dayBoundary)
             return
         }
-        // Starting a dateless task taken out for today
-        // puts it back into today's targets, like a site.
+        // Starting a task taken out for today puts
+        // it back into today's targets, like a site.
         // The earliest start stands, so a queued start
         // cannot move a recorded start later.
         if let existing = occurrences[index].startedAt,
@@ -6208,12 +6264,16 @@ final class TaskStore: ObservableObject {
                 date: date, boundary: dayBoundary)
             return
         }
-        // A dateless task is only out of today's targets,
-        // like a site: it stays pending and returns tomorrow.
+        // A dateless or one-off task is only out of
+        // today's targets, like a site: it stays
+        // pending and returns tomorrow, its scheduled
+        // day and deadline unmoved. A repeat
+        // occurrence ends as `.skipped` below.
         if let definition = state.displayDefinition(
             for: state.occurrences[index]),
-           !state.occurrences[index].hasScheduledDate(
-               definition: definition) {
+           state.occurrences[index]
+               .staysPendingWhenSkipped(
+                   definition: definition) {
             state.occurrences[index].skippedAt = date
             state.occurrences[index].startedAt = nil
             state.occurrences[index].actualStartedAt = nil
@@ -6295,7 +6355,7 @@ final class TaskStore: ObservableObject {
     /// already moved it on, nothing changes and this
     /// returns false, so today's state is never undone
     /// by yesterday's tap. Undoing 今日はやらない on a
-    /// dateless task (never finished, so no
+    /// task taken out for that day (never finished, so no
     /// `finishedLogicalDay`) matches on the logical day
     /// of its skip mark instead.
     @discardableResult
@@ -6338,8 +6398,9 @@ final class TaskStore: ObservableObject {
                 return false
             }
         }
-        // Undoing 今日はやらない on a dateless task only
-        // clears that day's mark; the task never finished.
+        // Undoing 今日はやらない on a task that stayed
+        // pending only clears that day's mark; the
+        // task never finished.
         if state.occurrences[index].status == .pending {
             guard state.occurrences[index].skippedAt != nil
             else { return false }

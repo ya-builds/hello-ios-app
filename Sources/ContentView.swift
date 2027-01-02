@@ -10403,18 +10403,18 @@ struct ContentView: View {
                     let effective = EffectiveTaskValues(
                         definition: definition,
                         occurrence: occurrence)
-                    // A dateless task belongs to yesterday
-                    // when it was finished or taken out for
-                    // that day; its anchor day says nothing.
-                    let belongs = effective.hasScheduledDate
-                        ? occurrence.effectiveDay == day
-                        : [occurrence.completedAt,
-                           occurrence.skippedAt]
-                            .compactMap { $0 }
-                            .contains {
-                                boundary.logicalDate(for: $0) == day
-                            }
-                    guard belongs else { return false }
+                    // Which day an occurrence belongs to
+                    // is judged in one place, shared
+                    // with yesterday's day record: a
+                    // dateless task by when it was
+                    // finished / taken out, a dated one
+                    // by its effective day, and an
+                    // overdue one also by a later day
+                    // it was taken out for.
+                    guard occurrence.belongsToDayRecord(
+                        day: day, definition: definition,
+                        boundary: boundary)
+                    else { return false }
                     return scope.includes(tag: effective.tag)
                 }
                 func siteFinished(_ item: LinkItem) -> Bool {
@@ -10889,9 +10889,19 @@ struct ContentView: View {
     /// Called from refreshNotifications, which runs when a
     /// task is finished and when the screen opens.
     private func cleanDeliveredFinishedNotifications() {
+        // A task taken out for today with
+        // 「今日はやらない」 but still pending (a
+        // dateless or one-off task) counts as finished
+        // for today's delivered notifications, like a
+        // skipped site; it returns tomorrow and is
+        // scheduled again then.
         let finishedTaskIDs = Set(taskStore.occurrences.filter {
             $0.status == .completed || $0.status == .skipped
                 || $0.status == .expired || $0.status == .deleted
+                || ($0.status == .pending
+                    && $0.skippedAt.map {
+                        DayBoundary.isSameLogicalDay($0, Date())
+                    } ?? false)
         }.map(\.id))
         let finishedByDefinitionDay: Set<String> = Set(
             taskStore.occurrences.filter {
@@ -22087,6 +22097,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.148", ["繰り返しではないタスクの「今日はやらない」を、終了させず今日だけ対象から外して明日また未完了で戻るようにしました。"]),
         ("7.147", ["小説画面のメニューから、今読んでいる話のWebページを別画面で見られるようにしました。"]),
         ("7.146", ["タグの「すべて」に含める判定を変え、オンのタグが1つでも付いていれば「すべて」に出るようにしました。"]),
         ("7.145", ["テキスト版の目次で話をタップしたときに移動前に確認するようにし、保存状態をアイコンで表示して、話タイトルの折り返し表示も切り替えられるようにしました。", "テキスト版の目次の話数と話タイトルを、本文と同じ文字の大きさにしました。", "小説の文字サイズの「大」「特大」「最大」を、今までより大きくしました。", "小説画面で先取り中にメニューがちらちらし、スクロール位置が一番上へ戻る問題を直しました。"]),
