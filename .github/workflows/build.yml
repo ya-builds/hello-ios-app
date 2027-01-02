@@ -102,8 +102,8 @@ jobs:
           ASSETS=(HelloApp.ipa icon/AppIcon-1024.png)
 
           cat > release-notes.md <<'NOTES'
-          - 一覧の更新中に画面が固まって無反応になることがある問題を直しました。
-          - 起動時に行っていた過ごし方の形式変換を削除しました。古い形式で保存された通常の日・休みの日の設定は読み込めなくなります。
+          - 設定のタグ画面に「追加時の既定タグ」を追加し、タスク・サイト・小説サイトを追加するときに最初から選ばれるタグを定義できるようにしました。
+          - 小説のテキスト表示直後や設定の動作タブで画面が固まることがある問題を直しました。
           NOTES
 
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -148,13 +148,13 @@ jobs:
                       "bundleIdentifier": "com.example.helloapp",
                       "developerName": "ya-builds",
                       "subtitle": "毎日ちょっとずつでもやっていこう",
-                      "localizedDescription": "一覧の更新中に画面が固まって無反応になることがある問題を直しました。\n起動時に行っていた過ごし方の形式変換を削除しました。古い形式で保存された通常の日・休みの日の設定は読み込めなくなります。",
+                      "localizedDescription": "設定のタグ画面に「追加時の既定タグ」を追加し、タスク・サイト・小説サイトを追加するときに最初から選ばれるタグを定義できるようにしました。\n小説のテキスト表示直後や設定の動作タブで画面が固まることがある問題を直しました。",
                       "iconURL": icon_url,
                       "tintColor": "14B8A6",
                       "version": version,
                       "buildVersion": build,
                       "versionDate": date,
-                      "versionDescription": "一覧の更新中に画面が固まって無反応になることがある問題を直しました。\n起動時に行っていた過ごし方の形式変換を削除しました。古い形式で保存された通常の日・休みの日の設定は読み込めなくなります。",
+                      "versionDescription": "設定のタグ画面に「追加時の既定タグ」を追加し、タスク・サイト・小説サイトを追加するときに最初から選ばれるタグを定義できるようにしました。\n小説のテキスト表示直後や設定の動作タブで画面が固まることがある問題を直しました。",
                       "downloadURL": download_url,
                       "size": size,
                       "versions": [
@@ -162,7 +162,7 @@ jobs:
                               "version": version,
                               "buildVersion": build,
                               "date": date,
-                              "localizedDescription": "一覧の更新中に画面が固まって無反応になることがある問題を直しました。\n起動時に行っていた過ごし方の形式変換を削除しました。古い形式で保存された通常の日・休みの日の設定は読み込めなくなります。",
+                              "localizedDescription": "設定のタグ画面に「追加時の既定タグ」を追加し、タスク・サイト・小説サイトを追加するときに最初から選ばれるタグを定義できるようにしました。\n小説のテキスト表示直後や設定の動作タブで画面が固まることがある問題を直しました。",
                               "downloadURL": download_url,
                               "size": size,
                             "sha256": sha256,
