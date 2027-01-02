@@ -202,6 +202,21 @@ struct SavedPageBackupManifest: Codable {
             PageArchiveStore.ContentFingerprint? = nil
         var novelTextFingerprint:
             PageArchiveStore.ContentFingerprint? = nil
+        /// The registered domain whose shared
+        /// parts this page's script and CSS were
+        /// saved into, when the page was lightened
+        /// at save time. The shared parts
+        /// themselves never travel in a backup;
+        /// only this record does, so a restored
+        /// page takes the domain's parts back
+        /// once they stand again. Nil in backups
+        /// written before lightening existed, and
+        /// for pages saved whole. The manifest
+        /// version is not raised for this field:
+        /// an older app still reads the backup,
+        /// and shows a lightened page without
+        /// script or CSS.
+        var sharedPartsDomain: String? = nil
     }
 
     /// One kept novel image in a backup: its img

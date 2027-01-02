@@ -125,6 +125,16 @@ enum PageArchiveStore {
         var htmlHash: String? = nil
         var novelTextByteCount: Int64? = nil
         var novelTextHash: String? = nil
+        /// The registered domain whose shared
+        /// parts this page's script and CSS were
+        /// saved into, when the page was lightened
+        /// at save time. Nil for a page saved
+        /// whole: an ordinary site, a page saved
+        /// before lightening existed, or a save
+        /// whose lightening failed and fell back
+        /// to saving whole. Reading puts the
+        /// domain's shared parts back.
+        var sharedPartsDomain: String? = nil
     }
 
     /// Size and hash of one compared content: the
@@ -761,6 +771,424 @@ enum PageArchiveStore {
         }
         walk(archive, depth: 0)
         return resources
+    }
+
+    // MARK: - Novel shared parts
+    //
+    // A novel page's script and CSS parts are the
+    // same on every episode of a domain, and they
+    // are most of the saved bytes (measured
+    // 2027-01-02: about 93% of a Kakuyomu page).
+    // Saving them per episode writes the same
+    // megabytes again and again, so a novel page
+    // is lightened just before it is saved: the
+    // HTML and the images stay in the episode's
+    // own file, the same-site script and CSS
+    // parts go to one shared-parts folder per
+    // registered domain under PageArchives, and
+    // another site's script, CSS, font and other
+    // parts are not saved at all (judged by where
+    // they sit, never by a name list). Images
+    // stay per episode wherever they sit, and a
+    // same-site font, other part or frame stays
+    // per episode too. "Same site" is the
+    // registered domain and its subdomains.
+    //
+    // The shared set is judged once a day per
+    // domain, at that day's first save (the day
+    // boundary is 日替わり時刻): parts are
+    // compared by name and size, and by content
+    // fingerprint only when the sizes match.
+    // A changed set is replaced whole, never part
+    // by part, and a failed replacement leaves
+    // the old set standing. On later saves the
+    // same day, parts the shared set lacks are
+    // added (a contents page and an episode do
+    // not always carry the same set). An empty
+    // shared folder is written again at the next
+    // save whatever the date, which is how a
+    // restore (shared parts never travel in a
+    // backup) rebuilds it. The judged-day record
+    // sits in the same folder, so it goes with
+    // the parts. Reading a lightened page puts
+    // the shared parts back; with none held, the
+    // page shows as it stands, without script or
+    // CSS, and nothing is fetched to fill it.
+    // Any failure while lightening saves the
+    // page whole, exactly as before.
+
+    /// The shared-parts folder of one registered
+    /// domain, directly under PageArchives: a
+    /// backup never lists it, a replace restore
+    /// and a saved-page clear remove it with the
+    /// rest, and the capacity total counts it.
+    private static func sharedPartsDirectory(
+        domain: String
+    ) -> URL? {
+        directory?
+            .appendingPathComponent(
+                "novel-shared-parts", isDirectory: true)
+            .appendingPathComponent(
+                domain, isDirectory: true)
+    }
+
+    private static func sharedPartsFileURL(
+        domain: String
+    ) -> URL? {
+        sharedPartsDirectory(domain: domain)?
+            .appendingPathComponent("parts.webarchive")
+    }
+
+    private static func sharedPartsJudgedDayURL(
+        domain: String
+    ) -> URL? {
+        sharedPartsDirectory(domain: domain)?
+            .appendingPathComponent("judged-day.txt")
+    }
+
+    private static func resourceURLString(
+        _ resource: [String: Any]
+    ) -> String? {
+        resource["WebResourceURL"] as? String
+    }
+
+    private static func resourceData(
+        _ resource: [String: Any]
+    ) -> Data? {
+        resource["WebResourceData"] as? Data
+    }
+
+    /// Whether a part sits on the registered
+    /// domain or one of its subdomains. A part
+    /// that is not an http(s) address (a data:
+    /// part above all) sits nowhere else either,
+    /// so it is judged as the page's own and
+    /// stays in the episode's file.
+    private static func isSameSitePart(
+        urlString: String?, domain: String
+    ) -> Bool {
+        guard let urlString,
+              let url = URL(string: urlString),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host?.lowercased()
+        else { return true }
+        return host == domain
+            || host.hasSuffix("." + domain)
+    }
+
+    /// Splits page data into the episode's own
+    /// archive and the same-site script and CSS
+    /// parts, dropping another site's script,
+    /// CSS, font and other parts. Every part's
+    /// whole record is kept as the archive held
+    /// it, so putting the shared parts back
+    /// restores the page as saved. Nil when the
+    /// data is not an archive at all.
+    private static func splitSharedParts(
+        from data: Data, domain: String
+    ) -> (episode: [String: Any],
+          shared: [[String: Any]])? {
+        guard let plist = try? PropertyListSerialization
+                .propertyList(
+                    from: data, options: [], format: nil),
+              let archive = plist as? [String: Any]
+        else { return nil }
+        var shared: [[String: Any]] = []
+        var sharedURLs: Set<String> = []
+        func lighten(
+            _ archive: [String: Any], isTop: Bool
+        ) -> [String: Any]? {
+            var result = archive
+            if !isTop,
+               let main = archive["WebMainResource"]
+                   as? [String: Any],
+               !isSameSitePart(
+                   urlString: resourceURLString(main),
+                   domain: domain) {
+                // Another site's frame goes whole.
+                return nil
+            }
+            if let subresources =
+                archive["WebSubresources"]
+                    as? [[String: Any]] {
+                var kept: [[String: Any]] = []
+                for resource in subresources {
+                    let kind = pageDataPartKind(
+                        mimeType: resource[
+                            "WebResourceMIMEType"]
+                            as? String,
+                        urlString:
+                            resourceURLString(resource))
+                    let sameSite = isSameSitePart(
+                        urlString:
+                            resourceURLString(resource),
+                        domain: domain)
+                    switch kind {
+                    case .script, .css:
+                        if sameSite {
+                            if let urlString =
+                                resourceURLString(resource),
+                               sharedURLs.insert(urlString)
+                                   .inserted {
+                                shared.append(resource)
+                            }
+                        }
+                        // Another site's script and
+                        // CSS are not saved.
+                    case .html, .image:
+                        kept.append(resource)
+                    case .font, .other:
+                        if sameSite {
+                            kept.append(resource)
+                        }
+                    }
+                }
+                result["WebSubresources"] = kept
+            }
+            if let frames =
+                archive["WebSubframeArchives"]
+                    as? [[String: Any]] {
+                result["WebSubframeArchives"] =
+                    frames.compactMap {
+                        lighten($0, isTop: false)
+                    }
+            }
+            return result
+        }
+        guard let episode = lighten(archive, isTop: true)
+        else { return nil }
+        return (episode, shared)
+    }
+
+    private static func archiveData(
+        from archive: [String: Any]
+    ) -> Data? {
+        try? PropertyListSerialization.data(
+            fromPropertyList: archive,
+            format: .binary, options: 0)
+    }
+
+    /// The shared parts currently held for a
+    /// domain, nil when none stand (no folder,
+    /// no file, or a file that cannot be read:
+    /// the next save writes the set again).
+    private static func heldSharedParts(
+        domain: String
+    ) -> [[String: Any]]? {
+        guard let url = sharedPartsFileURL(
+                domain: domain),
+              let data = try? Data(contentsOf: url),
+              let plist = try? PropertyListSerialization
+                  .propertyList(
+                      from: data, options: [],
+                      format: nil),
+              let archive = plist as? [String: Any],
+              let parts = archive["WebSubresources"]
+                  as? [[String: Any]],
+              !parts.isEmpty
+        else { return nil }
+        return parts
+    }
+
+    private static func writeSharedParts(
+        _ parts: [[String: Any]], domain: String
+    ) -> Bool {
+        guard let folder = sharedPartsDirectory(
+                domain: domain),
+              let url = sharedPartsFileURL(
+                  domain: domain),
+              let data = archiveData(from: [
+                  "WebSubresources": parts])
+        else { return false }
+        do {
+            try FileManager.default.createDirectory(
+                at: folder,
+                withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private static func sharedPartsLogicalDayText(
+        _ date: Date
+    ) -> String {
+        let day = DayBoundary.logicalDate(for: date)
+        let parts = Calendar.current.dateComponents(
+            [.year, .month, .day], from: day)
+        return String(
+            format: "%04d-%02d-%02d",
+            parts.year ?? 0, parts.month ?? 0,
+            parts.day ?? 0)
+    }
+
+    /// Whether two shared sets are the same set:
+    /// the same part names, the same sizes, and
+    /// the same content where the sizes match
+    /// (the fingerprint is only calculated then,
+    /// so a part that plainly grew or shrank is
+    /// never hashed).
+    private static func sharedPartsAreSame(
+        _ held: [[String: Any]],
+        _ candidates: [[String: Any]]
+    ) -> Bool {
+        func byURL(
+            _ parts: [[String: Any]]
+        ) -> [String: Data]? {
+            var result: [String: Data] = [:]
+            for part in parts {
+                guard let url = resourceURLString(part),
+                      let data = resourceData(part)
+                else { return nil }
+                result[url] = data
+            }
+            return result
+        }
+        guard let heldByURL = byURL(held),
+              let candidatesByURL = byURL(candidates),
+              heldByURL.count == candidatesByURL.count
+        else { return false }
+        for (url, candidate) in candidatesByURL {
+            guard let heldData = heldByURL[url]
+            else { return false }
+            if heldData.count != candidate.count {
+                return false
+            }
+            if contentFingerprint(of: heldData)
+                != contentFingerprint(of: candidate) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Brings the domain's shared set up to date
+    /// for this save, under the once-a-day rule
+    /// above. Caller must hold the lock (the save
+    /// entrance does). False leaves the old set
+    /// standing and the caller saves the page
+    /// whole.
+    private static func updateSharedPartsLocked(
+        domain: String,
+        candidates: [[String: Any]]
+    ) -> Bool {
+        let today = sharedPartsLogicalDayText(Date())
+        guard let held = heldSharedParts(
+            domain: domain)
+        else {
+            // Nothing held (first save, or after a
+            // restore or a clear): write the set
+            // again whatever the date.
+            guard writeSharedParts(
+                candidates, domain: domain)
+            else { return false }
+            return writeSharedPartsJudgedDay(
+                today, domain: domain)
+        }
+        let judgedDay = sharedPartsJudgedDayURL(
+            domain: domain)
+            .flatMap {
+                try? String(
+                    contentsOf: $0, encoding: .utf8)
+            }?
+            .trimmingCharacters(
+                in: .whitespacesAndNewlines)
+        if judgedDay != today {
+            // The day's first save: judge the set
+            // and replace it whole when it changed.
+            if !sharedPartsAreSame(held, candidates) {
+                guard writeSharedParts(
+                    candidates, domain: domain)
+                else { return false }
+            }
+            return writeSharedPartsJudgedDay(
+                today, domain: domain)
+        }
+        // Later the same day the set stands; only
+        // parts it lacks are added.
+        let heldURLs = Set(
+            held.compactMap(resourceURLString))
+        let missing = candidates.filter {
+            resourceURLString($0).map {
+                !heldURLs.contains($0)
+            } ?? false
+        }
+        if missing.isEmpty { return true }
+        return writeSharedParts(
+            held + missing, domain: domain)
+    }
+
+    private static func writeSharedPartsJudgedDay(
+        _ day: String, domain: String
+    ) -> Bool {
+        guard let folder = sharedPartsDirectory(
+                domain: domain),
+              let url = sharedPartsJudgedDayURL(
+                  domain: domain)
+        else { return false }
+        do {
+            try FileManager.default.createDirectory(
+                at: folder,
+                withIntermediateDirectories: true)
+            try Data(day.utf8).write(
+                to: url, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// The lightened episode data for a novel
+    /// page, with the shared set brought up to
+    /// date first. Nil on any failure (the data
+    /// is not an archive, the shared set could
+    /// not be written): the caller then saves
+    /// the page whole, exactly as before.
+    /// Caller must hold the lock.
+    private static func lightenedPageDataLocked(
+        data: Data, domain: String
+    ) -> Data? {
+        guard let split = splitSharedParts(
+            from: data, domain: domain),
+              updateSharedPartsLocked(
+                  domain: domain,
+                  candidates: split.shared)
+        else { return nil }
+        return archiveData(from: split.episode)
+    }
+
+    /// A lightened page with its domain's shared
+    /// parts put back, for display and for every
+    /// other reading of the saved page. With no
+    /// shared parts held the page stands as it
+    /// is, without script or CSS; nothing is
+    /// fetched to fill it. Caller must hold the
+    /// lock.
+    private static func combinedPageDataLocked(
+        data: Data, domain: String
+    ) -> Data {
+        guard let shared = heldSharedParts(
+                domain: domain),
+              let plist = try? PropertyListSerialization
+                  .propertyList(
+                      from: data, options: [],
+                      format: nil),
+              var archive = plist as? [String: Any]
+        else { return data }
+        let held = archive["WebSubresources"]
+            as? [[String: Any]] ?? []
+        let heldURLs = Set(
+            held.compactMap(resourceURLString))
+        let missing = shared.filter {
+            resourceURLString($0).map {
+                !heldURLs.contains($0)
+            } ?? false
+        }
+        if missing.isEmpty { return data }
+        archive["WebSubresources"] = held + missing
+        return archiveData(from: archive) ?? data
     }
 
     private static func shortHash(forKey key: String) -> String {
@@ -1770,7 +2198,8 @@ enum PageArchiveStore {
             htmlHash: page.htmlFingerprint?.hash,
             novelTextByteCount:
                 page.novelTextFingerprint?.byteCount,
-            novelTextHash: page.novelTextFingerprint?.hash)
+            novelTextHash: page.novelTextFingerprint?.hash,
+            sharedPartsDomain: page.sharedPartsDomain)
     }
 
     /// The page folder name a catalogue row
@@ -1880,7 +2309,9 @@ enum PageArchiveStore {
                             byteCount: byteCount,
                             hash: $0)
                     }
-                })
+                },
+            sharedPartsDomain:
+                metadata.sharedPartsDomain)
     }
 
     /// Fills in the chain links of one installed page
@@ -2297,6 +2728,12 @@ enum PageArchiveStore {
         var sourceURL: String? = nil
         var htmlFingerprint: ContentFingerprint? = nil
         var novelTextFingerprint: ContentFingerprint? = nil
+        /// See `Metadata.sharedPartsDomain`. A
+        /// page read through the catalogue alone
+        /// carries none here; reading the page
+        /// data itself goes through the page's
+        /// own metadata file.
+        var sharedPartsDomain: String? = nil
 
         /// This page's folder name in its site folder
         /// (its save-order number).
@@ -3658,6 +4095,7 @@ enum PageArchiveStore {
                      preserveNovelText: Bool = false,
                      precomputedHTMLFingerprint:
                          ContentFingerprint?? = nil,
+                     novelDomain: String? = nil,
                      token: SaveToken? = nil,
                      origin: SaveOrigin = .unknown) -> Bool {
         lock.lock()
@@ -3797,6 +4235,27 @@ enum PageArchiveStore {
             else { return nil }
             return held
         }
+        // A novel page is lightened just before
+        // it is saved (see Novel shared parts):
+        // the episode file holds the HTML and
+        // the images, the domain's shared folder
+        // holds the script and CSS. Any failure
+        // saves the page whole, as before, and
+        // the metadata then records no domain.
+        // A page whose data is discarded after
+        // extraction stores no file, so there is
+        // nothing to lighten. An ordinary site
+        // (no novel domain passed in) is always
+        // saved whole.
+        let lightenedData = discarding
+            ? nil
+            : novelDomain.flatMap { domain in
+                lightenedPageDataLocked(
+                    data: data, domain: domain)
+            }
+        let storedData = lightenedData ?? data
+        let sharedPartsDomain = lightenedData == nil
+            ? nil : novelDomain
         let savedHTMLFingerprint =
             precomputedHTMLFingerprint
                 ?? htmlFingerprint(archiveData: data)
@@ -3872,7 +4331,8 @@ enum PageArchiveStore {
             novelTextByteCount:
                 savedNovelTextFingerprint?.byteCount,
             novelTextHash:
-                savedNovelTextFingerprint?.hash)
+                savedNovelTextFingerprint?.hash,
+            sharedPartsDomain: sharedPartsDomain)
         let layout = pageLayout(
             siteDirectory: directory, base: base)
         let archiveURL = layout.archiveURL
@@ -3896,7 +4356,7 @@ enum PageArchiveStore {
                 at: directory, withIntermediateDirectories: true)
             if !discarding {
                 stage = "本文の一時書き込み"
-                try data.write(
+                try storedData.write(
                     to: stagedArchive, options: .atomic)
             }
             stage = "記録の一時書き込み"
@@ -3937,7 +4397,7 @@ enum PageArchiveStore {
                     destinationMetadata: metadataURL,
                     expectedKey: key,
                     expectedArchiveBytes: discarding
-                        ? nil : Int64(data.count))
+                        ? nil : Int64(storedData.count))
             } else {
                 try installPairLocked(
                     stagedArchive: discarding
@@ -3952,7 +4412,7 @@ enum PageArchiveStore {
                     destinationMetadata: metadataURL,
                     expectedKey: key,
                     expectedArchiveBytes: discarding
-                        ? nil : Int64(data.count))
+                        ? nil : Int64(storedData.count))
             }
         } catch {
             return fail(
@@ -4100,7 +4560,7 @@ enum PageArchiveStore {
             discarding
                 ? !$0.hasArchive && $0.hasNovelText
                 : fileBytes(archiveURL)
-                    == Int64(data.count)
+                    == Int64(storedData.count)
         } ?? false
         let textMatches = novelExtraction == nil
             || (installed?.hasNovelText ?? false)
@@ -4140,7 +4600,7 @@ enum PageArchiveStore {
             catalogSucceeded = upsertCatalogLocked(
                 context: context, page: installed,
                 byteCount: discarding
-                    ? 0 : Int64(data.count),
+                    ? 0 : Int64(storedData.count),
                 novelTitle: metadata.novelTitle,
                 novelChapterHeading:
                     metadata.novelChapterHeading,
@@ -4308,6 +4768,13 @@ enum PageArchiveStore {
         var sourceURL: URL? = nil
         var htmlFingerprint: ContentFingerprint? = nil
         var novelTextFingerprint: ContentFingerprint? = nil
+        /// See `Metadata.sharedPartsDomain`. The
+        /// shared parts themselves never travel
+        /// in a backup; only this record does, so
+        /// a restored page knows to take the
+        /// domain's parts back once they stand
+        /// again.
+        var sharedPartsDomain: String? = nil
     }
 
     /// Every saved page currently held, including pages of
@@ -4377,7 +4844,9 @@ enum PageArchiveStore {
                     } ?? page.pageURL,
                     htmlFingerprint: page.htmlFingerprint,
                     novelTextFingerprint:
-                        page.novelTextFingerprint))
+                        page.novelTextFingerprint,
+                    sharedPartsDomain:
+                        page.sharedPartsDomain))
             }
         }
         var siteIDs: Set<UUID> = []
@@ -4481,6 +4950,8 @@ enum PageArchiveStore {
         var sourceURL: URL? = nil
         var htmlFingerprint: ContentFingerprint? = nil
         var novelTextFingerprint: ContentFingerprint? = nil
+        /// See `Metadata.sharedPartsDomain`.
+        var sharedPartsDomain: String? = nil
     }
 
     /// Replace restore: the held saved pages become exactly
@@ -4636,7 +5107,9 @@ enum PageArchiveStore {
                             .byteCount : nil,
                     novelTextHash: textUsable
                         ? page.novelTextFingerprint?.hash
-                        : nil)
+                        : nil,
+                    sharedPartsDomain:
+                        page.sharedPartsDomain)
                 try JSONEncoder().encode(metadata).write(
                     to: layout.metadataURL,
                     options: .atomic)
@@ -4867,7 +5340,9 @@ enum PageArchiveStore {
                     : nil,
                 novelTextHash: textUsable
                     ? page.novelTextFingerprint?.hash
-                    : nil)
+                    : nil,
+                sharedPartsDomain:
+                    page.sharedPartsDomain)
             let installed: SavedPage
             do {
                 installed = try installPageCopyLocked(
@@ -4989,7 +5464,22 @@ enum PageArchiveStore {
             let data = try? Data(contentsOf: match.archiveURL),
             !data.isEmpty
         else { return nil }
-        return (data, match.pageURL)
+        // A lightened page takes its domain's
+        // shared parts back here, in the one
+        // reading entrance every display and
+        // extraction goes through. The domain
+        // stands in the page's own metadata,
+        // never in the catalogue row alone.
+        let domain = match.sharedPartsDomain
+            ?? readMetadata(at: match.metadataURL)?
+                .sharedPartsDomain
+        guard let domain else {
+            return (data, match.pageURL)
+        }
+        return (
+            combinedPageDataLocked(
+                data: data, domain: domain),
+            match.pageURL)
     }
 
     static func load(itemID: UUID, expectedURL: URL)
@@ -7479,10 +7969,12 @@ enum PageSaver {
         let store = NovelStore.shared
         let item = itemOverride
             ?? store.registration(for: itemID)
-        let isNovelPage = store.settings.enabled
-            && store.registeredDomain(
-                forHost: pageURL.host) != nil
+        let novelDomain = store.settings.enabled
             && item != nil
+            ? store.registeredDomain(
+                forHost: pageURL.host)
+            : nil
+        let isNovelPage = novelDomain != nil
         // The HTML, the login judgement over it
         // and its fingerprint, made once for this
         // page: carried in by a caller that
@@ -7626,6 +8118,7 @@ enum PageSaver {
                 preserveNovelText: isNovelPage,
                 precomputedHTMLFingerprint:
                     .some(htmlFingerprint),
+                novelDomain: novelDomain,
                 token: token, origin: origin)
         }.value
         guard saved else {

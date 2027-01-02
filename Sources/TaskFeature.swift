@@ -11199,7 +11199,8 @@ struct TaskDefinitionListView: View {
     var futureCards: [TaskCardData] = []
     /// One-off tasks taken out of today's targets with
     /// 「また今度」 today (future list only), shown in
-    /// the 「また今度」 section at the head of the list.
+    /// the 「また今度」 section below the preview
+    /// conditions and above the day groups.
     var skippedTodayCards: [TaskCardData] = []
     /// Finished occurrences before the logical today
     /// (past list only), newest finished day first.
@@ -11331,20 +11332,6 @@ struct TaskDefinitionListView: View {
                                 }
                             }
                         } else if kind == .future {
-                            if !skippedTodayCards.isEmpty {
-                                Section {
-                                    ForEach(skippedTodayCards) {
-                                        card in
-                                        skippedTodayRow(card)
-                                    }
-                                } header: {
-                                    ListSectionHeaderView(
-                                        title: SkipActionWording
-                                            .title,
-                                        count: skippedTodayCards
-                                            .count)
-                                }
-                            }
                             Section {
                                 Toggle("繰り返しの作成予定を表示",
                                        isOn: showPreview)
@@ -11370,6 +11357,20 @@ struct TaskDefinitionListView: View {
                                         .tint(.primary)
                                         .fixedSize()
                                     }
+                                }
+                            }
+                            if !skippedTodayCards.isEmpty {
+                                Section {
+                                    ForEach(skippedTodayCards) {
+                                        card in
+                                        skippedTodayRow(card)
+                                    }
+                                } header: {
+                                    ListSectionHeaderView(
+                                        title: SkipActionWording
+                                            .title,
+                                        count: skippedTodayCards
+                                            .count)
                                 }
                             }
                             if futureCards.isEmpty
@@ -11424,7 +11425,7 @@ struct TaskDefinitionListView: View {
             .navigationTitle(kind.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
+                ToolbarItem(placement: .cancellationAction) {
                     Button("閉じる") { dismiss() }
                 }
             }

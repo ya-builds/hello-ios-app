@@ -1422,7 +1422,7 @@ struct CleanupView: View {
             .navigationTitle(previewTitle(for: target))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .cancellationAction) {
                     Button("閉じる") { preview = nil }
                 }
             }

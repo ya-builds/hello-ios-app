@@ -20195,7 +20195,9 @@ struct ContentView: View {
                         .flatMap { URL(string: $0) },
                     htmlFingerprint: page.htmlFingerprint,
                     novelTextFingerprint:
-                        page.novelTextFingerprint))
+                        page.novelTextFingerprint,
+                    sharedPartsDomain:
+                        page.sharedPartsDomain))
             }
             do {
                 if options.links == .replace {
@@ -22854,6 +22856,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.155", ["小説の保存ページで、スクリプトとCSSを話ごとに保存せず、ドメインに1つの共通部品として保存するようにし、保存データの容量を減らしました。", "サイト画面で上のタイトルを長押ししても、今までのタイトル全文などの表示が出なかった問題を直しました。", "設定の「起動時」の選択肢の並びと名前を、上から「一覧＋前回サイトなし」「前回サイト復元」「最後のサイト」になるようにしました。", "未来のタスク一覧で「また今度」区分の場所を、検索条件の下、明日の区分の上にしました。", "過去のタスク、未来のタスク、繰り返し、お掃除確認のプレビューの画面で「閉じる」の場所を右上から左上にしました。"]),
         ("7.154", ["一覧の「＋」メニューの並びを、上から「タスクを追加」「サイトを追加」「リンクで追加」になるように直しました。", "起動時に「最後のサイト」を開く設定で、最後に開いたサイトの記録が残っていないときも、開いたサイトの中で最終オープン日時が一番新しいサイトを開くようにし、記録の保存をまとめました。"]),
         ("7.153", ["ホーム画面のアイコン長押しで「今日の残り」「追加」「全更新」「ポモドーロ」を選べるようにし、長押しのタップが効かなかった問題を直しました。", "サイト画面で上のタイトルをタップすると開いているサイトの一覧が出て切り替えられるようにし、今までのタイトル全文などの表示は長押しで出すようにしました。"]),
         ("7.152", ["保存したページデータの内訳を、診断画面のスイッチをオンにしたときにドメインごとに測って診断記録に残せるようにしました。", "起動時に「最後のサイト」を開く処理を通常の開く処理にそろえ、診断記録に起動時判定を残すようにしました。", "小説の本文テキスト表示で目次を開いている間に、先取りで目次が作り直されてスクロール位置が戻らないようにしました。", "一覧の「＋」メニューの並びを「タスクを追加」「サイトを追加」「リンクで追加」の順に変えました。", "今日また今度にした単発タスクを、未来のタスク一覧の先頭の「また今度」区分に表示するようにしました。", "事前通知で選べる対象を、個別通知ルールの「対象」と同じ「全体・タグ・なし」のリストにしました。", "事前通知の行のゴミ箱を押しても消えなかった問題を直しました。", "タスクにもタスク用タグを複数付けられるようにし、一覧・通知・バッジ・傘タスクなどでも複数タグで判定するようにしました。", "通常の日・休みの日・追加した過ごし方の持ち方を統一し、休みの日の○日目と最後の日も選べるようにしました。"]),
@@ -34008,14 +34011,6 @@ private struct BrowserTitleButton: View {
     }
     @State private var presentedPopover:
         TitlePopover = .siteTitle
-    /// A long press has opened the title popup
-    /// and the button's own tap may still fire
-    /// when the finger lifts; that one tap is
-    /// swallowed so the opened-sites list never
-    /// appears together with the popup. Cleared
-    /// when the tap is swallowed, and also when
-    /// the popup closes without a tap arriving.
-    @State private var swallowNextTap = false
 
     /// The list is shown only when switching is
     /// possible and the shown site is in it
@@ -34031,54 +34026,83 @@ private struct BrowserTitleButton: View {
             }
     }
 
+    private func showSiteTitle() {
+        presentedPopover = .siteTitle
+        showingOpenedSites = false
+        showingSiteTitle = true
+    }
+
+    private func handleTap() {
+        if showsOpenedSitesOnTap {
+            presentedPopover = .openedSites
+            showingOpenedSites = true
+        } else {
+            showSiteTitle()
+        }
+    }
+
     var body: some View {
-        Button {
-            if swallowNextTap {
-                swallowNextTap = false
-                return
+        // Not a Button: the button's own tap
+        // handling took the touch and the long
+        // press attached outside it never
+        // arrived on the device (7.153). One
+        // exclusive gesture judges both, the
+        // same shape the tag bar uses: when
+        // the long press succeeds the tap
+        // cannot fire on release, so the list
+        // never opens together with the popup.
+        // The button trait, the default
+        // accessibility action and keyboard
+        // focus are put back explicitly so
+        // VoiceOver, Switch Control and an
+        // external keyboard reach it as
+        // before.
+        Text(item.title)
+            .font(.headline)
+            .lineLimit(1)
+            .surfaceTitleClipped()
+            .foregroundStyle(.primary)
+            .contentShape(Rectangle())
+            .gesture(
+                LongPressGesture(
+                    minimumDuration: 0.5)
+                    .exclusively(
+                        before: TapGesture())
+                    .onEnded { value in
+                        switch value {
+                        case .first:
+                            showSiteTitle()
+                        case .second:
+                            handleTap()
+                        }
+                    }
+            )
+            .focusable()
+            .onKeyPress(.return) {
+                handleTap()
+                return .handled
             }
-            if showsOpenedSitesOnTap {
-                presentedPopover = .openedSites
-                showingOpenedSites = true
-            } else {
-                presentedPopover = .siteTitle
-                showingSiteTitle = true
+            .onKeyPress(.space) {
+                handleTap()
+                return .handled
             }
-        } label: {
-            Text(item.title)
-                .font(.headline)
-                .lineLimit(1)
-                .surfaceTitleClipped()
-                .foregroundStyle(.primary)
-        }
-        .buttonStyle(.plain)
-        .onLongPressGesture {
-            swallowNextTap = true
-            presentedPopover = .siteTitle
-            showingOpenedSites = false
-            showingSiteTitle = true
-        }
-        .accessibilityLabel(
-            showsOpenedSitesOnTap
-                ? "\(item.title)。タップで開いているサイトの一覧を表示、長押しで全文を表示"
-                : "\(item.title)。タップまたは長押しで全文を表示")
-        .accessibilityAction(
-            named: "全文と登録を表示"
-        ) {
-            presentedPopover = .siteTitle
-            showingOpenedSites = false
-            showingSiteTitle = true
-        }
-        .onChange(of: showingSiteTitle) {
-            _, isShowing in
-            if !isShowing {
-                swallowNextTap = false
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel(
+                showsOpenedSitesOnTap
+                    ? "\(item.title)。タップで開いているサイトの一覧を表示、長押しで全文を表示"
+                    : "\(item.title)。タップまたは長押しで全文を表示")
+            .accessibilityAction {
+                handleTap()
             }
-        }
+            .accessibilityAction(
+                named: "全文と登録を表示"
+            ) {
+                showSiteTitle()
+            }
         // One popover for both: the tap list and
         // the long-press title popup never show
         // together, and two popover modifiers on
-        // one button would not both present.
+        // one view would not both present.
         .popover(
             isPresented: Binding(
                 get: {

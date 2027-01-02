@@ -8625,6 +8625,8 @@ final class NovelStore: ObservableObject {
                 outcome: .superseded,
                 updateOutcome: failed)
         }
+        let novelDomain = registeredDomain(
+            forHost: pageURL.host)
         let saved = await Task.detached(
             priority: .userInitiated
         ) {
@@ -8643,6 +8645,7 @@ final class NovelStore: ObservableObject {
                     && job.heldHasNovelText == true,
                 precomputedHTMLFingerprint:
                     htmlFingerprint,
+                novelDomain: novelDomain,
                 token: job.saveToken,
                 origin: .autoUpdate)
         }.value

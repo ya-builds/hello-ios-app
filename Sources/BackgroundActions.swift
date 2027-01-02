@@ -4253,7 +4253,10 @@ enum CombinedBackupBuilder {
                         entry.canonical.htmlFingerprint,
                     novelTextFingerprint:
                         entry.canonical
-                        .novelTextFingerprint),
+                        .novelTextFingerprint,
+                    sharedPartsDomain:
+                        entry.canonical
+                        .sharedPartsDomain),
                 fileURL: entry.canonical.hasArchive
                     ? entry.canonical.archiveURL : nil,
                 novelFileURL: entry.canonical.novelTextURL,
