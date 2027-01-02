@@ -317,6 +317,23 @@ struct NovelExtractedPage: Codable, Equatable {
         """
     }
 
+    /// The same display HTML assembled off the
+    /// main actor: a one-page novel's whole body
+    /// is one document, and assembling it (with
+    /// image data folded in) on the main actor
+    /// held the screen right after showing.
+    func displayHTMLOffMain(
+        showImages: Bool
+    ) async -> String {
+        let record = self
+        return await Task.detached(
+            priority: .userInitiated
+        ) {
+            record.displayHTML(
+                showImages: showImages)
+        }.value
+    }
+
     private static func escaped(_ text: String) -> String {
         text.replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "<", with: "&lt;")
@@ -1816,19 +1833,23 @@ enum NovelBodyExtractionService {
                 signature: snapshot.signature)
         }
         // The previous/next judgement, once for
-        // this HTML: its only entrance takes the
-        // main-actor store, so it stands on the
-        // main actor, and the result is carried
-        // into the extraction below as a value.
+        // this HTML, through the same off-main
+        // entrance as the save side; the result
+        // is carried into the extraction below
+        // as a value.
         let links: (previous: URL?, next: URL?)
         if let judgedLinks {
             links = judgedLinks
         } else {
-            let judged = await MainActor.run {
-                NovelLinkDetector.judgeHTML(
+            // The same off-main judgement entrance
+            // the save side uses: judging a whole
+            // one-page novel's HTML on the main
+            // actor held the screen for its length.
+            let judged = await NovelLinkDetector
+                .judgementOffMain(
                     html: html, currentURL: pageURL,
                     item: item, store: NovelStore.shared)
-            }
+                .links
             links = (previous: judged.previous,
                      next: judged.next)
         }
@@ -1946,11 +1967,11 @@ enum NovelBodyExtractionService {
                 record: nil,
                 message: "保存ページから本文を取り出せませんでした。")
         }
-        let links = await MainActor.run {
-            NovelLinkDetector.judgeHTML(
+        let links = await NovelLinkDetector
+            .judgementOffMain(
                 html: html, currentURL: pageURL,
                 item: item, store: NovelStore.shared)
-        }
+            .links
         let record = await Task.detached(
             priority: .userInitiated
         ) { () -> NovelExtractedPage? in

@@ -24,6 +24,7 @@ enum AppSettingID: String, CaseIterable {
     case displayMode, initialCategory, checkTiming, sortMode
     case startupMode, globalPageZoom
     case badgeDaySelectionsByTag, badgeCountMode
+    case defaultTagsTask, defaultTagsSite, defaultTagsNovel
     case siteSettingsSort, swipeSwapped, hideEmptyTags
     case scheduleFreeTimeMinutes
     case dayBoundaryMinutes, autoLockPreventMinutes, dayPeriods
@@ -412,6 +413,21 @@ enum AppSettings {
               defaultsKey: "pocketLink.badgeDaySelectionsByTag",
               defaultValue: .string(""), backup: .included,
               note: "空は対象なし。初期化でも空になる"),
+        .init(id: .defaultTagsTask,
+              label: "追加時の既定タグ（タスク）",
+              defaultsKey: "pocketLink.defaultTags.task",
+              defaultValue: .string(""), backup: .included,
+              note: "空は未設定（今の初期値）。タグ名のJSON配列は定義済みで、空配列は「タグなし」の定義"),
+        .init(id: .defaultTagsSite,
+              label: "追加時の既定タグ（サイト）",
+              defaultsKey: "pocketLink.defaultTags.site",
+              defaultValue: .string(""), backup: .included,
+              note: "空は未設定（今の初期値）。タグ名のJSON配列は定義済みで、空配列は「タグなし」の定義"),
+        .init(id: .defaultTagsNovel,
+              label: "追加時の既定タグ（小説サイト）",
+              defaultsKey: "pocketLink.defaultTags.novel",
+              defaultValue: .string(""), backup: .included,
+              note: "空は未設定（今の初期値）。タグ名のJSON配列は定義済みで、空配列は「タグなし」の定義"),
         .init(id: .badgeCountMode, label: "バッジの数",
               defaultsKey: "pocketLink.badgeCountMode",
               defaultValue: .string("unopened"),
@@ -1001,4 +1017,208 @@ enum AppSettings {
               note: "テーマ選択だけ初期化。ポイント・解放は消えない")
     ]
 
+}
+
+
+/// 追加時の既定タグ: the one place that decides the
+/// tags a newly added task / site / novel site starts
+/// with, shared by the add screens, the task-add link
+/// and Shortcut, and the share sheet (through the
+/// catalog the app publishes). Each kind is in one of
+/// three states: unset (nothing stored; the initial
+/// value each entrance had before this setting),
+/// defined as no tags, or defined with tags. The
+/// stored form is the setting's string: empty is
+/// unset, otherwise a JSON array of tag names (an
+/// empty array is the no-tags definition).
+enum DefaultTagKind: String, CaseIterable {
+    case task, site, novel
+
+    var settingID: AppSettingID {
+        switch self {
+        case .task: return .defaultTagsTask
+        case .site: return .defaultTagsSite
+        case .novel: return .defaultTagsNovel
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .task: return "タスク"
+        case .site: return "サイト（小説以外）"
+        case .novel: return "小説サイト"
+        }
+    }
+}
+
+enum DefaultTags {
+    /// The defined tags, or nil while unset. A stored
+    /// value that does not read as a tag-name array is
+    /// unset, so a broken value never invents tags.
+    static func defined(
+        _ kind: DefaultTagKind,
+        defaults: UserDefaults = .standard
+    ) -> [String]? {
+        decode(AppSettings.string(kind.settingID,
+                                  defaults: defaults))
+    }
+
+    static func decode(_ raw: String) -> [String]? {
+        let text = raw.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !text.isEmpty,
+              let data = text.data(using: .utf8),
+              let names = try? JSONDecoder().decode(
+                [String].self, from: data)
+        else { return nil }
+        return normalized(names)
+    }
+
+    static func encode(_ names: [String]?) -> String {
+        guard let names else { return "" }
+        let data = try? JSONEncoder().encode(
+            normalized(names))
+        return data.flatMap {
+            String(data: $0, encoding: .utf8)
+        } ?? "[]"
+    }
+
+    static func set(
+        _ names: [String]?, for kind: DefaultTagKind,
+        defaults: UserDefaults = .standard
+    ) {
+        AppSettings.set(.string(encode(names)),
+                        for: kind.settingID,
+                        defaults: defaults)
+    }
+
+    /// Trimmed, empties and the pseudo tags dropped,
+    /// duplicates removed keeping the first.
+    static func normalized(_ names: [String]) -> [String] {
+        var result: [String] = []
+        for name in names {
+            let trimmed = name.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, trimmed != "すべて",
+               trimmed != "なし",
+               !result.contains(trimmed) {
+                result.append(trimmed)
+            }
+        }
+        return result
+    }
+
+    /// The tags a new entry of this kind starts with.
+    /// Defined: the defined tags that still exist as
+    /// this kind's tags, in tag-list order. Unset: the
+    /// initial value from before this setting — no tag
+    /// for a task, the first tag for a site (or
+    /// `fallback` where the entrance had one, the site
+    /// add screen's 「勉強」 when no tag exists yet).
+    static func initialTags(
+        _ kind: DefaultTagKind,
+        available: [String],
+        fallback: String? = nil,
+        defaults: UserDefaults = .standard
+    ) -> [String] {
+        initialTags(defined: defined(kind,
+                                      defaults: defaults),
+                    kind: kind, available: available,
+                    fallback: fallback)
+    }
+
+    /// The same decision from an already-read
+    /// definition, for the share sheet, which receives
+    /// the definition through the catalog instead of
+    /// reading the setting.
+    static func initialTags(
+        defined: [String]?,
+        kind: DefaultTagKind,
+        available: [String],
+        fallback: String? = nil
+    ) -> [String] {
+        if let defined {
+            let wanted = Set(normalized(defined))
+            return available.filter {
+                wanted.contains($0)
+            }
+        }
+        switch kind {
+        case .task:
+            return []
+        case .site, .novel:
+            if let first = available.first {
+                return [first]
+            }
+            return fallback.map { [$0] } ?? []
+        }
+    }
+
+    /// Whether any of the URLs belongs to a novel
+    /// domain: an exact host match, or a subdomain of
+    /// a registered domain — the same judgement
+    /// `NovelSettings.registeredDomain` makes, kept
+    /// here so the share extension judges like the
+    /// app. The base page and the contents page both
+    /// count, so a contents page whose first episode
+    /// was not found still takes the novel defaults.
+    static func isNovel(
+        urlStrings: [String], domains: [String]
+    ) -> Bool {
+        let hosts = urlStrings.compactMap {
+            URL(string: $0.trimmingCharacters(
+                in: .whitespacesAndNewlines))?.host?
+                .lowercased()
+        }
+        return hosts.contains { host in
+            domains.contains { domain in
+                let domain = domain.lowercased()
+                return host == domain
+                    || host.hasSuffix("." + domain)
+            }
+        }
+    }
+
+    static func siteKind(
+        urlStrings: [String], domains: [String]
+    ) -> DefaultTagKind {
+        isNovel(urlStrings: urlStrings, domains: domains)
+            ? .novel : .site
+    }
+
+    /// Follows a tag rename / merge in every
+    /// definition that carries the old name. An unset
+    /// kind stays unset.
+    static func renameTag(
+        _ old: String, to new: String,
+        defaults: UserDefaults = .standard
+    ) {
+        for kind in DefaultTagKind.allCases {
+            guard let defined = defined(
+                kind, defaults: defaults),
+                  defined.contains(old) else { continue }
+            set(normalized(defined.map {
+                $0 == old ? new : $0
+            }), for: kind, defaults: defaults)
+        }
+    }
+
+    /// Drops a tag from the definitions it no longer
+    /// belongs to (deleted, or its kind changed away
+    /// from those kinds). A definition left empty
+    /// stays defined as no tags; it does not fall
+    /// back to unset.
+    static func removeTag(
+        _ name: String,
+        from kinds: [DefaultTagKind],
+        defaults: UserDefaults = .standard
+    ) {
+        for kind in kinds {
+            guard let defined = defined(
+                kind, defaults: defaults),
+                  defined.contains(name) else { continue }
+            set(defined.filter { $0 != name },
+                for: kind, defaults: defaults)
+        }
+    }
 }

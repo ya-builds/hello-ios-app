@@ -15,8 +15,10 @@ struct ShareSiteInboxEntry: Codable, Equatable, Identifiable {
 }
 
 /// What the app publishes for the share extension: the URLs already
-/// registered (for the duplicate check), the tag names (for the
-/// confirmation screen) and whether the confirmation screen is on.
+/// registered (for the duplicate check), the normal tag names (for
+/// the confirmation screen), whether the confirmation screen is
+/// on, the novel domains and the site / novel default tags
+/// (追加時の既定タグ).
 struct ShareSiteCatalog: Codable, Equatable {
     var urls: [String]
     var tags: [String]
@@ -25,6 +27,45 @@ struct ShareSiteCatalog: Codable, Equatable {
     /// Face ID lock on/off. Optional so catalogs published by older
     /// versions still decode; absent means the lock is off.
     var lockEnabled: Bool? = nil
+    /// Novel domains for the default-tag judgement.
+    /// Optional so catalogs published by older
+    /// versions still decode; absent means the
+    /// catalog predates default tags, and the
+    /// extension adds tagless, as before, until the
+    /// app opens and republishes.
+    var novelDomains: [String]? = nil
+    /// The site / novel default-tag definitions:
+    /// `Defined` false is unset (the old initial
+    /// value), true with an empty list is the
+    /// 「タグなし」 definition. Absent with the
+    /// domains above.
+    var siteDefaultTagsDefined: Bool? = nil
+    var siteDefaultTags: [String]? = nil
+    var novelDefaultTagsDefined: Bool? = nil
+    var novelDefaultTags: [String]? = nil
+
+    /// The tags a shared site starts with, through
+    /// the one `DefaultTags` decision. An older
+    /// catalog (no domains recorded) keeps the old
+    /// tagless start.
+    func initialTags(urlString: String) -> [String] {
+        guard let novelDomains else { return [] }
+        let kind = DefaultTags.siteKind(
+            urlStrings: [urlString],
+            domains: novelDomains)
+        let defined: [String]?
+        switch kind {
+        case .novel:
+            defined = novelDefaultTagsDefined == true
+                ? (novelDefaultTags ?? []) : nil
+        case .site, .task:
+            defined = siteDefaultTagsDefined == true
+                ? (siteDefaultTags ?? []) : nil
+        }
+        return DefaultTags.initialTags(
+            defined: defined, kind: kind,
+            available: tags)
+    }
 }
 
 /// The one URL identity used everywhere a page or a

@@ -4098,6 +4098,7 @@ enum PageArchiveStore {
                      novelDomain: String? = nil,
                      token: SaveToken? = nil,
                      origin: SaveOrigin = .unknown) -> Bool {
+        MainStallDiagnostic.note("保存")
         lock.lock()
         defer { lock.unlock() }
         // An extraction holding no readable body is
@@ -4186,6 +4187,9 @@ enum PageArchiveStore {
         let now = Date()
         let discarding = discardPageData
             && novelExtraction != nil
+        if discarding {
+            MainStallDiagnostic.note("破棄")
+        }
         let previousURLString =
             novelExtraction?.previousURLString
             ?? novelLinkRecord?.previousURL?.absoluteString
@@ -4632,6 +4636,7 @@ enum PageArchiveStore {
                     + (succeeded
                         ? "" : " 理由=記録更新")
                     + " 前[\(before?.text ?? "-")] 後[\(after.text)]"
+                    + " 破棄=\(discarding)"
                     + " 重複候補=\(candidateCount) 重複削除=\(duplicateDeleted)/\(duplicateBytes)"
                     + " 重複失敗=\(duplicateFailed) owners=\(ownersSucceeded)"
                     + " 目録更新=\(catalogAttempted)/\(catalogSucceeded)"
@@ -5772,9 +5777,23 @@ enum PageArchiveStore {
 
     /// Extracted novel body text held for this exact
     /// page, when the save extracted one.
+    /// Decoded body-text records kept for repeat
+    /// display entrances, keyed by the record
+    /// file's path with its modification date
+    /// and size: a rewritten record misses and
+    /// is read again, so a stale text is never
+    /// shown from here. Guarded by `lock`, like
+    /// every other store state.
+    private static var novelTextCache:
+        [String: (modified: Date, bytes: Int64,
+                  record: NovelExtractedPage)] = [:]
+    private static var novelTextCacheOrder:
+        [String] = []
+
     static func loadNovelText(
         itemID: UUID, registeredURL: URL?, pageURL: URL
     ) -> NovelExtractedPage? {
+        MainStallDiagnostic.note("本文読み込み")
         lock.lock()
         defer { lock.unlock() }
         let context = makeContext(
@@ -5782,8 +5801,22 @@ enum PageArchiveStore {
         let key = normalizedURLKey(pageURL)
         guard let page = savedPageLocked(
                 context: context, key: key),
-            page.hasNovelText,
-            let data = try? Data(
+            page.hasNovelText
+        else { return nil }
+        let cacheKey = page.novelTextURL.path
+        let attributes = try? FileManager.default
+            .attributesOfItem(atPath: cacheKey)
+        let modified = attributes?[
+            .modificationDate] as? Date
+        let bytes = (attributes?[.size]
+            as? NSNumber)?.int64Value
+        if let modified, let bytes,
+           let cached = novelTextCache[cacheKey],
+           cached.modified == modified,
+           cached.bytes == bytes {
+            return cached.record
+        }
+        guard let data = try? Data(
                 contentsOf: page.novelTextURL),
             var record = try? JSONDecoder().decode(
                 NovelExtractedPage.self, from: data)
@@ -5805,6 +5838,20 @@ enum PageArchiveStore {
             else { continue }
             record.blocks[index].imageDataBase64 =
                 bytes.base64EncodedString()
+        }
+        if let modified, let bytes {
+            if novelTextCache[cacheKey] == nil {
+                novelTextCacheOrder.append(cacheKey)
+                while novelTextCacheOrder.count > 8 {
+                    novelTextCache.removeValue(
+                        forKey:
+                            novelTextCacheOrder
+                            .removeFirst())
+                }
+            }
+            novelTextCache[cacheKey] = (
+                modified: modified, bytes: bytes,
+                record: record)
         }
         return record
     }

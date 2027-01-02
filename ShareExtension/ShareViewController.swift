@@ -70,14 +70,20 @@ final class ShareViewController: UIViewController {
         let title = shared.title?.trimmingCharacters(in: .whitespacesAndNewlines)
         let initialTitle = (title?.isEmpty == false) ? title! : fallbackTitle
 
+        // The starting tags follow the site / novel
+        // default tags in the catalog; an older
+        // catalog keeps the old tagless start.
+        let initialTags = catalog?.initialTags(
+            urlString: url.absoluteString) ?? []
         if catalog?.confirmation == true {
             showConfirmation(
                 title: initialTitle,
                 urlString: url.absoluteString,
-                tags: catalog?.tags ?? []
+                tags: catalog?.tags ?? [],
+                initialTags: initialTags
             )
         } else {
-            appendAndClose(title: initialTitle, urlString: url.absoluteString, tags: [])
+            appendAndClose(title: initialTitle, urlString: url.absoluteString, tags: initialTags)
         }
     }
 
@@ -106,11 +112,12 @@ final class ShareViewController: UIViewController {
     }
 
     @MainActor
-    private func showConfirmation(title: String, urlString: String, tags: [String]) {
+    private func showConfirmation(title: String, urlString: String, tags: [String], initialTags: [String]) {
         let form = ShareConfirmationView(
             title: title,
             urlString: urlString,
             availableTags: tags,
+            selectedTags: Set(initialTags),
             onAdd: { [weak self] editedTitle, selectedTags in
                 self?.appendAndClose(title: editedTitle, urlString: urlString, tags: selectedTags)
             },
@@ -123,7 +130,7 @@ final class ShareViewController: UIViewController {
         let host = UIHostingController(rootView: form)
         addChild(host)
         host.view.frame = view.bounds
-        host.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        host.view.autoresizingMask = [UIView.AutoresizingMask.flexibleWidth, .flexibleHeight]
         view.addSubview(host.view)
         host.didMove(toParent: self)
     }
@@ -175,9 +182,9 @@ private struct ShareConfirmationView: View {
     @State var title: String
     let urlString: String
     let availableTags: [String]
+    @State var selectedTags: Set<String>
     let onAdd: (String, [String]) -> Void
     let onCancel: () -> Void
-    @State private var selectedTags: Set<String> = []
 
     var body: some View {
         NavigationStack {

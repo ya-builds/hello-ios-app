@@ -1619,16 +1619,20 @@ enum SavedPagePendingProcessor {
             // prefetched page.
             if NovelStore.shared.isNovel(site) {
                 let store = NovelStore.shared
+                // One off-main judgement for the
+                // pair, like the save and
+                // extraction entrances: the two
+                // synchronous calls judged the
+                // whole HTML on the main actor.
+                let links = await NovelLinkDetector
+                    .judgementOffMain(
+                        html: loaded.html,
+                        currentURL: loaded.finalURL,
+                        store: store).links
                 store.recordEpisodeLinks(
                     itemID: site.id, current: loaded.finalURL,
-                    previous: NovelLinkDetector.previousURL(
-                        fromHTML: loaded.html,
-                        currentURL: loaded.finalURL,
-                        store: store),
-                    next: NovelLinkDetector.nextURL(
-                        fromHTML: loaded.html,
-                        currentURL: loaded.finalURL,
-                        store: store))
+                    previous: links.previous,
+                    next: links.next)
             }
             noteSavedPageArrived(for: site)
             return true

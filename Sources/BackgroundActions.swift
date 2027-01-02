@@ -2502,10 +2502,26 @@ enum ShareSiteImporter {
                 [item.urlString]
                     + item.registeredContentsURLStrings
             },
-            tags: linkStore.categories,
+            // Normal tags only: task tags never go on
+            // a site, so the confirmation screen does
+            // not offer them.
+            tags: linkStore.categories.filter {
+                CoreDatabase.loadTaskData()
+                    .tagKinds[$0] != .task
+            },
             confirmation: confirmation,
             updatedAt: Date(),
-            lockEnabled: lockEnabled
+            lockEnabled: lockEnabled,
+            novelDomains: NovelStore.storedSettings()
+                .domains,
+            siteDefaultTagsDefined:
+                DefaultTags.defined(.site) != nil,
+            siteDefaultTags:
+                DefaultTags.defined(.site) ?? [],
+            novelDefaultTagsDefined:
+                DefaultTags.defined(.novel) != nil,
+            novelDefaultTags:
+                DefaultTags.defined(.novel) ?? []
         ))
     }
 
@@ -4582,6 +4598,10 @@ enum CombinedBackupBuilder {
             photoCacheLimitMB: AppSettings.int(.photoCacheLimitMB),
             scheduleFreeTimeMinutes: AppSettings.int(.scheduleFreeTimeMinutes),
             autoLockPreventMinutes: AppSettings.int(.autoLockPreventMinutes),
+            defaultTags: DefaultTagsBackup(
+                task: DefaultTags.defined(.task),
+                site: DefaultTags.defined(.site),
+                novel: DefaultTags.defined(.novel)),
             backupSavedPagesFrequency: BackupSettingsStore.shared.savedPagesFrequency,
             backupSavedPagesEveryCount: BackupSettingsStore.shared.savedPagesEveryCount,
             deletedTags: deletedTags,

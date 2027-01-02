@@ -324,7 +324,7 @@ struct AddPocketLinkTaskIntent: AppIntent {
     @Parameter(title: "予定日（空なら日付なし）")
     var scheduledDate: Date?
 
-    @Parameter(title: "タグ（空ならタグなし）")
+    @Parameter(title: "タグ（空なら追加時の既定タグ）")
     var tag: PocketLinkTagEntity?
 
     @Parameter(title: "期限", default: PocketLinkTaskDeadline.none)

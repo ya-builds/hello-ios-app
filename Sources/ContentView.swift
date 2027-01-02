@@ -3941,6 +3941,12 @@ struct SettingsBackup: Codable {
     /// backup files still decode; missing keeps
     /// the current value.
     var autoLockPreventMinutes: Int? = nil
+    /// 追加時の既定タグ for the three kinds. Optional
+    /// so older backup files still decode; missing
+    /// means all three are unset. Inside, a missing
+    /// kind is unset and an empty list is the
+    /// 「タグなし」 definition.
+    var defaultTags: DefaultTagsBackup? = nil
     /// How often backups include every saved page, and the
     /// every-N count. Optional so older backup files still
     /// decode; missing keeps the current values.
@@ -3990,13 +3996,22 @@ struct SettingsBackup: Codable {
              backupIncludeCookies,
              backupCleanupAfterBackup, pointsRecordRetentionDays,
              photoCacheLimitMB, scheduleFreeTimeMinutes,
-             autoLockPreventMinutes,
+             autoLockPreventMinutes, defaultTags,
              backupSavedPagesFrequency,
              backupSavedPagesEveryCount, deletedTags,
              diagnosticEnabled, backgroundDiagnosticEnabled,
              backgroundDiagnosticIncludeInBackup,
              backgroundDiagnosticLines
     }
+}
+
+/// 追加時の既定タグ as written in a backup: one
+/// optional tag list per kind (nil = unset, empty =
+/// 「タグなし」 defined).
+struct DefaultTagsBackup: Codable {
+    var task: [String]? = nil
+    var site: [String]? = nil
+    var novel: [String]? = nil
 }
 
 /// One cookie from the in-app browser, as stored in a backup
@@ -4605,6 +4620,7 @@ extension SettingsBackup {
             photoCacheLimitMB: nil,
             scheduleFreeTimeMinutes: nil,
             autoLockPreventMinutes: nil,
+            defaultTags: nil,
             backupSavedPagesFrequency: nil,
             backupSavedPagesEveryCount: nil,
             deletedTags: nil,
@@ -4782,6 +4798,9 @@ extension SettingsBackup {
                     .autoLockPreventMinutes))
             autoLockPreventMinutes = nil
         }
+        defaultTags = container.tolerantOptional(
+            DefaultTagsBackup.self, forKey: .defaultTags,
+            label: "追加時の既定タグ")
         backupSavedPagesFrequency = container.tolerantOptional(
             String.self, forKey: .backupSavedPagesFrequency,
             label: AppSettings.label(
@@ -5294,6 +5313,12 @@ extension PendingBackup {
                 computed.append(AppSettings.label(
                     .badgeDaySelectionsByTag))
             }
+            if settings.defaultTags == nil {
+                // An older backup carries no 追加時の
+                // 既定タグ: replacing returns all three
+                // kinds to unset.
+                computed.append("追加時の既定タグ")
+            }
         }
         // Notification / novel single settings and the
         // addable rules, reminders and domains keep the
@@ -5353,7 +5378,8 @@ extension PendingBackup {
             if linkLabels.contains(label) {
                 return options.links != .skip
             }
-            if label == AppSettings.label(.hideEmptyTags) {
+            if label == AppSettings.label(.hideEmptyTags)
+                || label == "追加時の既定タグ" {
                 // A single setting: only a replace changes it.
                 return options.links == .replace
             }
@@ -5976,6 +6002,15 @@ struct ContentView: View {
     @State private var showingAppLockSettings = false
     /// Which behavior-settings heading is open (nil = all closed).
     @State private var expandedBehaviorSection: String?
+    /// Widget preview entries, calculated only
+    /// while the widget or Live Activity heading
+    /// is open and kept until it is reopened or
+    /// the tag / scope / optional choice changes:
+    /// calculating them on every behavior-tab
+    /// rebuild held scrolling even with every
+    /// heading closed.
+    @State private var cachedWidgetPreviewEntries:
+        [PhoneWidgetEntry] = []
     @State private var novelEditingDomain: String?
     @State private var pendingHealthSettingsExpansion = false
     @State private var pendingBehaviorSettingsExpansion: String?
@@ -6253,6 +6288,24 @@ struct ContentView: View {
     @State private var editingCategoryNameText = ""
     @State private var editingCategoryError: String?
     @State private var pendingTagDeletion: String?
+    /// 追加時の既定タグ being defined in its sheet,
+    /// with the sheet's working selection. The
+    /// selection starts from the definition, or from
+    /// the current initial value while unset; only a
+    /// change writes a definition, so opening and
+    /// closing the sheet keeps an unset kind unset.
+    @State private var editingDefaultTagKind: DefaultTagKind?
+    @State private var editingDefaultTags: Set<String> = []
+    @State private var editingDefaultNewTag = ""
+    @AppStorage(AppSettings.key(.defaultTagsTask))
+    private var defaultTagsTaskRaw =
+        AppSettings.defaultString(.defaultTagsTask)
+    @AppStorage(AppSettings.key(.defaultTagsSite))
+    private var defaultTagsSiteRaw =
+        AppSettings.defaultString(.defaultTagsSite)
+    @AppStorage(AppSettings.key(.defaultTagsNovel))
+    private var defaultTagsNovelRaw =
+        AppSettings.defaultString(.defaultTagsNovel)
     @State private var pendingTagRenameOld: String?
     @State private var pendingTagRenameNew: String?
     @State private var pendingRepeatTagSave: TaskDefinition?
@@ -8728,6 +8781,14 @@ struct ContentView: View {
                 publishShareSiteCatalog()
                 refreshNotifications()
             }
+            .onChange(of: taskStore.tagKinds) { _, _ in
+                publishShareSiteCatalog()
+            }
+            .onReceive(
+                novelStore.$settings.dropFirst()
+            ) { _ in
+                publishShareSiteCatalog()
+            }
             .onChange(of: snapshot.tagBarOrder) { _, _ in
                 reconcileTagSelectionWithTagBar()
             }
@@ -10605,6 +10666,7 @@ struct ContentView: View {
     }
 
     private var widgetPreviewEntries: [PhoneWidgetEntry] {
+        MainStallDiagnostic.note("ウィジェット見本")
         let snapshot = phoneWidgetSnapshot
         guard let day = snapshot.days.first else { return [] }
         return day.entries.filter { entry in
@@ -12606,6 +12668,15 @@ struct ContentView: View {
         )
     }
 
+    private func refreshWidgetPreviewEntriesIfOpen() {
+        guard expandedBehaviorSection == "widget"
+                || expandedBehaviorSection
+                    == "liveActivity"
+        else { return }
+        cachedWidgetPreviewEntries =
+            widgetPreviewEntries
+    }
+
     private var behaviorSettingsForm: some View {
     Form {
         Section {
@@ -12632,10 +12703,25 @@ struct ContentView: View {
                 themeColorRaw: themeColorRaw,
                 accessoryID: bearAccessory,
                 scarfColor: bearScarfColor,
-                previewEntries: widgetPreviewEntries,
+                previewEntries: cachedWidgetPreviewEntries,
                 widgetPhoto: widgetPhotoBinding,
-                liveActivityPhoto: liveActivityPhotoBinding
-            ) { publishWidgetSnapshot() } onPhotoChange: { refreshNotifications() }
+                liveActivityPhoto: liveActivityPhotoBinding,
+                onChange: { publishWidgetSnapshot() },
+                onPhotoChange: { refreshNotifications() }
+            )
+            .onAppear { refreshWidgetPreviewEntriesIfOpen() }
+            .onChange(of: expandedBehaviorSection) { _, _ in
+                refreshWidgetPreviewEntriesIfOpen()
+            }
+            .onChange(of: widgetTag) { _, _ in
+                refreshWidgetPreviewEntriesIfOpen()
+            }
+            .onChange(of: widgetScopeRaw) { _, _ in
+                refreshWidgetPreviewEntriesIfOpen()
+            }
+            .onChange(of: widgetIncludeOptional) { _, _ in
+                refreshWidgetPreviewEntriesIfOpen()
+            }
             DisclosureGroup("Apple Watch", isExpanded: behaviorExpansion("watch")) {
                 Picker("表示範囲", selection: $watchScopeRaw) {
                     ForEach(AppSettings.choices(.watchScope),
@@ -13031,6 +13117,15 @@ struct ContentView: View {
             SettingsExplanationView("空タグを隠す：対象がないタグだけ隠します。オンにすると、通常一覧のタグ選択で対象のサイトもタスクもないタグを隠します。「なし」も対象で、「すべて」は常に出ます。選択中のタグがなくなったら「すべて」に戻ります。")
         }
         Section {
+            ForEach(DefaultTagKind.allCases, id: \.self) { kind in
+                defaultTagSettingsRow(kind)
+            }
+        } header: {
+            Text("追加時の既定タグ")
+        } footer: {
+            SettingsExplanationView("追加時の既定タグ：タスク・サイト・小説サイトを追加するときに、最初から選ばれるタグです。未設定の間は今の初期値（タスクはタグなし、サイトと小説サイトは通常タグの先頭1件）のままです。全部外すと「タグなし」の定義になり、未設定とは区別されます。既に登録済みのものには付きません。")
+        }
+        Section {
             ForEach(order, id: \.self) { category in
                 tagSettingsRow(
                     category, count: counts[category] ?? 0)
@@ -13049,6 +13144,168 @@ struct ContentView: View {
         }
     }
     .environment(\.editMode, .constant(.active))
+    }
+
+    /// The stored definition of one kind, read from
+    /// the @AppStorage mirror so the row follows
+    /// changes made in the sheet, a reset and a
+    /// restore alike.
+    private func defaultTagDefinition(
+        _ kind: DefaultTagKind
+    ) -> [String]? {
+        switch kind {
+        case .task: return DefaultTags.decode(defaultTagsTaskRaw)
+        case .site: return DefaultTags.decode(defaultTagsSiteRaw)
+        case .novel: return DefaultTags.decode(defaultTagsNovelRaw)
+        }
+    }
+
+    private func setDefaultTagDefinition(
+        _ names: [String]?, for kind: DefaultTagKind
+    ) {
+        let raw = DefaultTags.encode(names)
+        switch kind {
+        case .task: defaultTagsTaskRaw = raw
+        case .site: defaultTagsSiteRaw = raw
+        case .novel: defaultTagsNovelRaw = raw
+        }
+        publishShareSiteCatalog()
+    }
+
+    private func defaultTagOptions(
+        _ kind: DefaultTagKind
+    ) -> [String] {
+        kind == .task ? taskCategories : normalCategories
+    }
+
+    /// One 追加時の既定タグ row: the kind on the
+    /// left, its state on the right in one line —
+    /// 未設定, タグなし, or the defined tag names.
+    @ViewBuilder
+    private func defaultTagSettingsRow(
+        _ kind: DefaultTagKind
+    ) -> some View {
+        let defined = defaultTagDefinition(kind)
+        let options = defaultTagOptions(kind)
+        let value: String = defined.map { defined in
+            let names = options.filter {
+                defined.contains($0)
+            }
+            return names.isEmpty
+                ? "タグなし"
+                : names.joined(separator: "、")
+        } ?? "未設定（今の初期値）"
+        Button {
+            editingDefaultTags = Set(DefaultTags.initialTags(
+                defined: defined, kind: kind,
+                available: options, fallback: "勉強"))
+            editingDefaultNewTag = ""
+            editingDefaultTagKind = kind
+        } label: {
+            HStack(spacing: 8) {
+                Text(kind.label)
+                    .lineLimit(1)
+                    .fixedSize()
+                Spacer(minLength: 4)
+                Text(value)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(
+            "\(kind.label)の追加時の既定タグ、\(value)")
+    }
+
+    /// The definition sheet for one kind: the same
+    /// chip selection as the task / site editors.
+    /// Changing the selection writes the definition
+    /// at once (all off is the タグなし definition);
+    /// 「未設定に戻す」 returns to the old initial
+    /// value. A brand-new name registers as a tag of
+    /// this kind, like saving an editor does.
+    @ViewBuilder
+    private func defaultTagEditSheetView(
+        _ kind: DefaultTagKind
+    ) -> some View {
+        let options = defaultTagOptions(kind)
+        let defined = defaultTagDefinition(kind)
+        NavigationStack {
+            Form {
+                Section {
+                    TagChipSelectionView(
+                        options: options,
+                        selected: Binding(
+                            get: { editingDefaultTags },
+                            set: { selection in
+                                saveDefaultTagSelection(
+                                    selection, kind: kind)
+                            }),
+                        newTag: $editingDefaultNewTag)
+                } header: {
+                    Text(kind.label)
+                } footer: {
+                    Text(defined == nil
+                        ? "未設定です。今の初期値が選ばれた状態で出しています。変えると定義になります。"
+                        : defined!.isEmpty
+                            ? "「タグなし」と定義されています。"
+                            : "定義したタグだけが、追加するときに最初から選ばれます。")
+                }
+                if defined != nil {
+                    Section {
+                        Button("未設定に戻す") {
+                            setDefaultTagDefinition(
+                                nil, for: kind)
+                            editingDefaultTags = Set(
+                                DefaultTags.initialTags(
+                                    defined: nil, kind: kind,
+                                    available: options,
+                                    fallback: "勉強"))
+                        }
+                    }
+                }
+            }
+            .navigationTitle("追加時の既定タグ")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("閉じる") {
+                        editingDefaultTagKind = nil
+                    }
+                }
+            }
+        }
+        .preferredColorScheme(appearanceColorScheme)
+    }
+
+    private func saveDefaultTagSelection(
+        _ selection: Set<String>, kind: DefaultTagKind
+    ) {
+        var names: [String] = []
+        for name in DefaultTags.normalized(Array(selection)) {
+            if store.categories.contains(name) {
+                let isTask = taskStore.isTaskTag(name)
+                if (kind == .task) == isTask {
+                    names.append(name)
+                }
+            } else {
+                store.addCategory(name)
+                taskStore.setKind(
+                    kind == .task ? .task : .normal,
+                    for: name)
+                names.append(name)
+            }
+        }
+        let ordered = defaultTagOptions(kind).filter {
+            names.contains($0)
+        }
+        editingDefaultTags = Set(ordered)
+        setDefaultTagDefinition(ordered, for: kind)
     }
 
     private func toggleTagBarVisibility(_ category: String) {
@@ -13260,6 +13517,11 @@ struct ContentView: View {
                                             taskTagsInOrder:
                                                 taskCategories)
                                     taskStore.setKind(newKind, for: category)
+                                    DefaultTags.removeTag(
+                                        category,
+                                        from: newKind == .task
+                                            ? [.site, .novel]
+                                            : [.task])
                                     if newKind == .normal {
                                         weatherTasks
                                             .removeTaskTag(category)
@@ -13417,6 +13679,10 @@ struct ContentView: View {
                         taskStore.setKind(
                             becomesNormal ? .normal : .task,
                             for: category)
+                        DefaultTags.removeTag(
+                            category,
+                            from: becomesNormal
+                                ? [.task] : [.site, .novel])
                         if becomesNormal {
                             weatherTasks.removeTaskTag(category)
                         }
@@ -13542,6 +13808,7 @@ struct ContentView: View {
         }
         if initialCategory == old { initialCategory = new }
         renameBadgeSelectionTag(old, to: new)
+        DefaultTags.renameTag(old, to: new)
         notificationStore.renameTag(old, to: new)
         reconcileTagSelectionWithTagBar()
         editingCategoryError = nil
@@ -13566,6 +13833,8 @@ struct ContentView: View {
         // stay. Only this tag comes off a template and
         // the umbrella selection; their other tags stay.
         notificationStore.deleteTag(category)
+        DefaultTags.removeTag(
+            category, from: DefaultTagKind.allCases)
         taskStore.clearTemplateTag(category)
         selectedTags.remove(category)
         if initialCategory == category { initialCategory = "すべて" }
@@ -13847,7 +14116,7 @@ struct ContentView: View {
             }
         }
     } message: {
-        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの表示倍率、タグごとの対象の日（対象タグはなくなります）、過ごし方の期間、過ごし方ごとの通知開始時刻、休みの日の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・また今度の表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み、空き時間を表示する間隔、自動ロックを止める時間）、キャラクター・アクセントカラー・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ（プリセットも消えます）、ヘルスケア、天気、未完了通知ルール、時報（全部消えます）、日替わり処理で昨日分の通知を消す設定、リマインダー（全部消えます）、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、診断の記録（全体と裏処理、バックアップに含めるかどうか）、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説の文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 過ごし方（名前・色・印と、増やした過ごし方の登録先カレンダー・予定名）、登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）、ダウンロード済みのポモドーロ環境音。")
+        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの表示倍率、タグごとの対象の日（対象タグはなくなります）、過ごし方の期間、過ごし方ごとの通知開始時刻、休みの日の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・また今度の表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み、空き時間を表示する間隔、自動ロックを止める時間、追加時の既定タグ）、キャラクター・アクセントカラー・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ（プリセットも消えます）、ヘルスケア、天気、未完了通知ルール、時報（全部消えます）、日替わり処理で昨日分の通知を消す設定、リマインダー（全部消えます）、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、診断の記録（全体と裏処理、バックアップに含めるかどうか）、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説の文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 過ごし方（名前・色・印と、増やした過ごし方の登録先カレンダー・予定名）、登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）、ダウンロード済みのポモドーロ環境音。")
     }
     .onAppear {
         pageDiagnosticText = PageDiagnostic.text
@@ -14000,6 +14269,13 @@ struct ContentView: View {
             set: { if !$0 { editingCategory = nil } })) {
             if let category = editingCategory {
                 tagEditSheetView(category)
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { editingDefaultTagKind != nil && showingSettings },
+            set: { if !$0 { editingDefaultTagKind = nil } })) {
+            if let kind = editingDefaultTagKind {
+                defaultTagEditSheetView(kind)
             }
         }
         .sheet(item: presentedItemBinding($pendingBackup, fromSettings: true)) { backup in importBackupSheetView(backup) }
@@ -17070,6 +17346,11 @@ struct ContentView: View {
             AppSettings.resetInt(.scheduleFreeTimeMinutes)
         autoLockPreventMinutes =
             AppSettings.resetInt(.autoLockPreventMinutes)
+        // 追加時の既定タグ returns to unset for all
+        // three kinds.
+        setDefaultTagDefinition(nil, for: .task)
+        setDefaultTagDefinition(nil, for: .site)
+        setDefaultTagDefinition(nil, for: .novel)
         watchScopeRaw = AppSettings.resetString(.watchScope)
         watchIncludeOptional = AppSettings.resetBool(.watchIncludeOptional)
         widgetTag = AppSettings.resetString(.widgetTag)
@@ -19451,6 +19732,21 @@ struct ContentView: View {
                     if let hideEmpty = settings.hideEmptyTags {
                         hideEmptyTags = hideEmpty
                     }
+                    // 追加時の既定タグ follows the links
+                    // choice like the tags themselves:
+                    // replacing takes the file's
+                    // definitions (an older backup with
+                    // none returns all three to unset),
+                    // adding keeps this device's.
+                    setDefaultTagDefinition(
+                        settings.defaultTags?.task,
+                        for: .task)
+                    setDefaultTagDefinition(
+                        settings.defaultTags?.site,
+                        for: .site)
+                    setDefaultTagDefinition(
+                        settings.defaultTags?.novel,
+                        for: .novel)
                     if let order = settings.tagDisplayOrder {
                         saveTagDisplayOrder(order)
                     } else {
@@ -19665,6 +19961,22 @@ struct ContentView: View {
                     }
                     taskStore.setKind(tag.kind, for: name)
                     store.deleteCategory(name)
+                }
+            }
+            // A definition naming a tag this restore
+            // deleted, or whose kind no longer matches,
+            // drops that tag and stays defined (empty
+            // included); unset stays unset.
+            for kind in DefaultTagKind.allCases {
+                if let defined = defaultTagDefinition(kind) {
+                    let options = defaultTagOptions(kind)
+                    let kept = options.filter {
+                        defined.contains($0)
+                    }
+                    if kept != defined {
+                        setDefaultTagDefinition(
+                            kept, for: kind)
+                    }
                 }
             }
         }
@@ -22624,7 +22936,8 @@ enum BackupImportFileShape {
             "novelEpisodeChainEnds", "novelContentsRecords",
             "appearance", "behavior", "tasks",
             "notifications", "taskAddPermissions",
-            "appLock", "backupMain", "backupSync"
+            "appLock", "backupMain", "backupSync",
+            "defaultTags"
         ]
         for (key, value) in object {
             if value is NSNull { continue }
@@ -23081,6 +23394,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.161", ["設定のタグ画面に「追加時の既定タグ」を追加し、タスク・サイト・小説サイトを追加するときに最初から選ばれるタグを定義できるようにしました。", "小説のテキスト表示直後や設定の動作タブで画面が固まることがある問題を直しました。"]),
         ("7.160", ["一覧の更新中に画面が固まって無反応になることがある問題を直しました。", "起動時に行っていた過ごし方の形式変換を削除しました。古い形式で保存された通常の日・休みの日の設定は読み込めなくなります。"]),
         ("7.159", ["一覧で個別更新を押したとき、同じホストのサイトが更新中なら順番待ちにして、1サイトずつ確認と先取りを行うようにしました。", "設定の基本動作に「自動ロックを止める時間」を追加し、最後の操作から10分から60分まで5分刻みで自動ロックを止められるようにしました。項目名をタップすると説明が出ます。"]),
         ("7.158", ["タスクの「新規タスクを作成」を、単発タスクでは「流用して新規タスクを作成」、繰り返しタスクでは「流用して1回分を作成」に変更し、開く画面のタイトルにも「流用」を入れるようにしました。", "予定一覧で、経過・実績・目安時間が60分以上のとき、時間と分で表示するようにしました。経過時間は分までの表示にしました。", "設定の「起動時」の行の文字色を通常の色にしました。"]),
@@ -26033,6 +26347,16 @@ final class LinkEditDraft: ObservableObject {
     @Published var isOptional: Bool
     @Published var isUpdateExcluded: Bool
     @Published var selectedTags: Set<String>
+    /// Whether the user has touched the tag selection
+    /// (or typed a new tag name) on a new-site screen.
+    /// Until then, crossing between a novel domain
+    /// and an ordinary one swaps the default tags
+    /// (追加時の既定タグ) between the site and novel
+    /// definitions; after that the selection is the
+    /// user's and URL changes never overwrite it. An
+    /// existing site starts touched, so editing its
+    /// URL to a novel site never changes its tags.
+    var tagsTouched: Bool
     @Published var checkTimingRaw: String
     @Published var hasStartTime: Bool
     @Published var startTime: Date
@@ -26102,7 +26426,27 @@ final class LinkEditDraft: ObservableObject {
         isOptional = item?.isOptionalSite
             ?? LinkItem.newSiteIsOptional
         isUpdateExcluded = item?.isUpdateExcludedSite ?? false
-        selectedTags = Set(item?.tagNames ?? [categories.first ?? "勉強"])
+        if let item {
+            selectedTags = Set(item.tagNames)
+            tagsTouched = true
+        } else {
+            // A new registration starts with the
+            // default tags of its kind: novel when
+            // the base page or a contents page
+            // belongs to a novel domain, ordinary
+            // site otherwise. Unset keeps the old
+            // start (the first tag, or 「勉強」 when
+            // no tag exists yet).
+            let kind = DefaultTags.siteKind(
+                urlStrings: [initialURLString]
+                    + initialContentsURLStrings,
+                domains: NovelStore.shared.settings
+                    .domains)
+            selectedTags = Set(DefaultTags.initialTags(
+                kind, available: categories,
+                fallback: "勉強"))
+            tagsTouched = false
+        }
         checkTimingRaw = item?.checkTiming ?? "inherit"
         hasStartTime = item?.hasStartTime ?? false
         startTime = Calendar.current.date(
@@ -26131,6 +26475,22 @@ final class LinkEditDraft: ObservableObject {
         actualCompletedAt = initialCompletedAt
         initialActualStartedAt = initialStartedAt
         initialActualCompletedAt = initialCompletedAt
+    }
+
+    /// Re-decides the starting tags while the user
+    /// has not touched them: the kind follows the
+    /// entered base / contents URLs against the
+    /// current novel domains, through the one
+    /// `DefaultTags` decision.
+    func refreshDefaultTags(categories: [String]) {
+        guard !tagsTouched else { return }
+        let kind = DefaultTags.siteKind(
+            urlStrings: [urlString] + contentsURLStrings
+                + [newContentsURLString],
+            domains: NovelStore.shared.settings.domains)
+        selectedTags = Set(DefaultTags.initialTags(
+            kind, available: categories,
+            fallback: "勉強"))
     }
 }
 
@@ -26207,6 +26567,20 @@ struct LinkEditView: View {
                 NovelStore.shared.$settings.dropFirst()
             ) { _ in
                 novelSettingsRevision += 1
+                draft.refreshDefaultTags(
+                    categories: categories)
+            }
+            .onChange(of: draft.urlString) { _, _ in
+                draft.refreshDefaultTags(
+                    categories: categories)
+            }
+            .onChange(of: draft.contentsURLStrings) { _, _ in
+                draft.refreshDefaultTags(
+                    categories: categories)
+            }
+            .onChange(of: draft.newContentsURLString) { _, _ in
+                draft.refreshDefaultTags(
+                    categories: categories)
             }
             .navigationTitle(original == nil ? "サイトを追加" : "サイトを編集")
             .navigationBarTitleDisplayMode(.inline)
@@ -26278,8 +26652,22 @@ struct LinkEditView: View {
                     // the task editors, in tag-list order.
                     TagChipSelectionView(
                         options: categories,
-                        selected: $draft.selectedTags,
-                        newTag: $draft.newTag)
+                        selected: Binding(
+                            get: { draft.selectedTags },
+                            set: {
+                                draft.selectedTags = $0
+                                draft.tagsTouched = true
+                            }),
+                        newTag: Binding(
+                            get: { draft.newTag },
+                            set: {
+                                draft.newTag = $0
+                                if !$0.trimmingCharacters(
+                                    in: .whitespacesAndNewlines)
+                                    .isEmpty {
+                                    draft.tagsTouched = true
+                                }
+                            }))
                 }
                 Section {
                     Toggle(SiteIndividualSettings.pinnedTitle, isOn: $draft.isPinned)
@@ -30937,6 +31325,35 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// Shows extracted body text in place of the
     /// page. Never saved back: the page data (or its
     /// absence) stays exactly as held.
+    /// Issues the body-text display load with
+    /// the HTML assembled off the main actor.
+    /// The generation and shown-page checks
+    /// keep a load assembled for a display the
+    /// user has already left from replacing the
+    /// page now shown; assembling used to be
+    /// synchronous, so no such race stood.
+    private func loadNovelTextDisplay(
+        _ record: NovelExtractedPage, pageURL: URL,
+        showImages: Bool, generation: Int
+    ) {
+        MainStallDiagnostic.note("テキスト表示")
+        Task { @MainActor [weak self] in
+            let html = await record
+                .displayHTMLOffMain(
+                    showImages: showImages)
+            guard let self,
+                  self.displayLoadGeneration
+                      == generation,
+                  self.showingNovelText,
+                  self.archivePageURL == pageURL
+            else { return }
+            self.installStorageBridge(for: pageURL)
+            self.issueLoad(self.webView
+                .loadHTMLString(
+                    html, baseURL: pageURL))
+        }
+    }
+
     func showNovelText(
         _ record: NovelExtractedPage, pageURL: URL,
         showImages: Bool
@@ -30960,10 +31377,10 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         allowNextLocalArchiveNavigation = true
         isLoading = true
         loadFailed = false
-        installStorageBridge(for: pageURL)
-        issueLoad(webView.loadHTMLString(
-            record.displayHTML(showImages: showImages),
-            baseURL: pageURL))
+        loadNovelTextDisplay(
+            record, pageURL: pageURL,
+            showImages: showImages,
+            generation: displayLoadGeneration)
     }
 
     /// Back from body text to the page itself.
@@ -31365,6 +31782,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        MainStallDiagnostic.note("表示完了後")
         // A superseded load finishing late must
         // not save over, decide the display of,
         // or lift the gate of the load that
@@ -32164,11 +32582,10 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             guard let self,
                   self.displayLoadGeneration
                     == generation else { return }
-            self.installStorageBridge(for: url)
-            self.issueLoad(self.webView.loadHTMLString(
-                record.displayHTML(
-                    showImages: showImages),
-                baseURL: url))
+            self.loadNovelTextDisplay(
+                record, pageURL: url,
+                showImages: showImages,
+                generation: generation)
         }
         if isOpeningDisplay {
             issueDisplayLoad()
@@ -32302,12 +32719,12 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             }
             let showImages = decision.showsImages
             updateWebViewBackgroundForDisplay()
-            installStorageBridge(for: novelText.pageURL)
             supersedeDisplayCoverIfCovered()
-            issueLoad(webView.loadHTMLString(
-                novelText.record.displayHTML(
-                    showImages: showImages),
-                baseURL: novelText.pageURL))
+            loadNovelTextDisplay(
+                novelText.record,
+                pageURL: novelText.pageURL,
+                showImages: showImages,
+                generation: displayLoadGeneration)
             return true
         }
         guard let saved = groupSavedPage(
@@ -32342,12 +32759,12 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             }
             let showImages = decision.showsImages
             updateWebViewBackgroundForDisplay()
-            installStorageBridge(for: novelText.pageURL)
             supersedeDisplayCoverIfCovered()
-            issueLoad(webView.loadHTMLString(
-                novelText.record.displayHTML(
-                    showImages: showImages),
-                baseURL: novelText.pageURL))
+            loadNovelTextDisplay(
+                novelText.record,
+                pageURL: novelText.pageURL,
+                showImages: showImages,
+                generation: displayLoadGeneration)
             return true
         }
         showingFailureContent = false

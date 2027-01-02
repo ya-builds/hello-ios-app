@@ -2956,10 +2956,13 @@ struct TaskAddParameters {
     var scheduledDay: Date?
     /// One tag name as specified (a Shortcut, or the
     /// single `tag` of a link). Nil means unspecified,
-    /// which adds the task with no tag, like the
-    /// ordinary add screen. A specified tag that does
-    /// not exist as a task tag is ignored and the task
-    /// is added with no tag; no new tag is created.
+    /// which takes the task default tags
+    /// (追加時の既定タグ), like the ordinary add
+    /// screen; an empty name is the explicit
+    /// 「タグなし」 and stays tagless. A specified tag
+    /// that does not exist as a task tag is ignored
+    /// and the task is added with no tag; no new tag
+    /// is created and the defaults are not applied.
     var tag: String?
     /// The whole tag combination a send link carries.
     /// When present it decides the tags (each name the
@@ -3219,16 +3222,25 @@ struct TaskAddParameters {
     /// names held as task tags here are attached, in
     /// this side's tag-list order; a missing or normal
     /// tag is dropped and no new tag is created.
-    /// Unspecified tags mean タグなし.
+    /// Unspecified tags (neither `tags` nor `tag`
+    /// given) take the task default tags through the
+    /// one `DefaultTags` decision; a specified empty
+    /// tag stays タグなし.
     func makeDefinition(taskTagsInOrder: [String], now: Date = Date()) -> TaskDefinition {
-        let specified = tags ?? tag.map { [$0] } ?? []
-        let resolvedTags = TaskTags.ordered(
-            specified.filter {
-                taskTagsInOrder.contains(
-                    $0.trimmingCharacters(
-                        in: .whitespacesAndNewlines))
-            },
-            by: taskTagsInOrder)
+        let resolvedTags: [String]
+        if tags == nil, tag == nil {
+            resolvedTags = DefaultTags.initialTags(
+                .task, available: taskTagsInOrder)
+        } else {
+            let specified = tags ?? tag.map { [$0] } ?? []
+            resolvedTags = TaskTags.ordered(
+                specified.filter {
+                    taskTagsInOrder.contains(
+                        $0.trimmingCharacters(
+                            in: .whitespacesAndNewlines))
+                },
+                by: taskTagsInOrder)
+        }
         // Outside parameters are validated before they become a
         // task: lengths are capped, numbers are clamped to sane
         // ranges, and dates are kept within ten years either way.
@@ -4417,9 +4429,9 @@ final class TaskStore: ObservableObject {
     /// a Shortcut / Siri intent works while the app is not running.
     /// This is the same addition as manual entry with the fields
     /// filled in from the parameters: no duplicate check, so
-    /// running it again adds another copy. When no task tag exists
-    /// at all and none was specified, the task is added with no
-    /// tag; no default tag is created.
+    /// running it again adds another copy. When none was
+    /// specified, the task default tags apply; no tag is
+    /// created for them.
     nonisolated static func addTaskFromParameters(
         _ parameters: TaskAddParameters, at date: Date = Date()
     ) -> ShortcutTaskAddResult? {
@@ -8615,14 +8627,19 @@ struct TaskDefinitionEditView: View {
         _text = State(initialValue: definition?.text ?? "")
         _memo = State(initialValue: definition?.memo ?? "")
         _shortcutName = State(initialValue: definition?.shortcutName ?? "")
-        // A brand-new task starts with no tag selected,
-        // whatever tag the list is showing; an existing
-        // task, a confirmation draft, a new-task draft
-        // and a template start from the tags they carry,
-        // and a tagless one stays tagless instead of
+        // A brand-new task starts with the task
+        // default tags selected (追加時の既定タグ;
+        // unset keeps the old no-tag start), whatever
+        // tag the list is showing; an existing task, a
+        // confirmation draft, a new-task draft and a
+        // template start from the tags they carry, and
+        // a tagless one stays tagless instead of
         // silently taking the first task tag.
+        let initialTags = definition?.tags
+            ?? DefaultTags.initialTags(
+                .task, available: taskTags)
         _selectedTags = State(
-            initialValue: Set(definition?.tags ?? []))
+            initialValue: Set(initialTags))
         _newTag = State(initialValue: "")
         _time = State(initialValue: calendar.date(bySettingHour: initialHour,
                                                   minute: initialMinute,
@@ -8689,7 +8706,7 @@ struct TaskDefinitionEditView: View {
                 text: definition?.text ?? "",
                 memo: definition?.memo ?? "",
                 shortcutName: definition?.shortcutName ?? "",
-                selectedTags: Set(definition?.tags ?? []),
+                selectedTags: Set(initialTags),
                 newTag: "",
                 hour: initialHour,
                 minute: initialMinute,
