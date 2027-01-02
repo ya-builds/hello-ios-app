@@ -27,7 +27,7 @@ enum AppSettingID: String, CaseIterable {
     case badgeDaySelectionsByTag, badgeCountMode
     case siteSettingsSort, swipeSwapped, hideEmptyTags
     case scheduleFreeTimeMinutes
-    case dayBoundaryMinutes, dayPeriods
+    case dayBoundaryMinutes, autoLockPreventMinutes, dayPeriods
     case holidayCalendarEventTitle, holidayCalendarID
     case holidayCalendarName, dayKindNotificationStarts, dayStyles
     // Permissions / share sheet / Face ID lock
@@ -463,6 +463,24 @@ enum AppSettings {
               defaultValue: .int(0), backup: .included,
               reset: .value(.int(240)),
               note: "真夜中からの分。判定はDayBoundary。既存インストールで未保存は0:00。新規と初期化は4:00"),
+        .init(id: .autoLockPreventMinutes,
+              label: "自動ロックを止める時間",
+              defaultsKey: "pocketLink.autoLockPreventMinutes",
+              defaultValue: .int(0),
+              choices: [choice("0", "止めない"),
+                        choice("10", "10分"),
+                        choice("15", "15分"),
+                        choice("20", "20分"),
+                        choice("25", "25分"),
+                        choice("30", "30分"),
+                        choice("35", "35分"),
+                        choice("40", "40分"),
+                        choice("45", "45分"),
+                        choice("50", "50分"),
+                        choice("55", "55分"),
+                        choice("60", "60分")],
+              backup: .included,
+              note: "0は止めない。最後の操作から選んだ時間だけ画面の自動ロックを止める。Face IDロックとは別"),
         .init(id: .dayStyles, label: "過ごし方",
               defaultsKey: "pocketLink.dayStyles",
               defaultValue: nil,

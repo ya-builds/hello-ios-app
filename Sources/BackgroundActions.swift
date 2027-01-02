@@ -4536,6 +4536,7 @@ enum CombinedBackupBuilder {
             pointsRecordRetentionDays: AppSettings.int(.pointsRecordRetentionDays),
             photoCacheLimitMB: AppSettings.int(.photoCacheLimitMB),
             scheduleFreeTimeMinutes: AppSettings.int(.scheduleFreeTimeMinutes),
+            autoLockPreventMinutes: AppSettings.int(.autoLockPreventMinutes),
             backupSavedPagesFrequency: BackupSettingsStore.shared.savedPagesFrequency,
             backupSavedPagesEveryCount: BackupSettingsStore.shared.savedPagesEveryCount,
             deletedTags: deletedTags,

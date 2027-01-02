@@ -61,6 +61,89 @@ struct SettingsExplanationView: View {
     }
 }
 
+/// A settings row whose name carries a small
+/// ⓘ: tapping the name (or the ⓘ) shows the
+/// explanation under the row and tapping again
+/// hides it, while tapping the value on the
+/// right opens the choices. Unlike
+/// `SettingsExplanationView`, which keeps the
+/// explanation's first line visible under its
+/// setting, nothing shows here until the name
+/// is tapped — the two share only the caption
+/// styling of the explanation text, because
+/// their visible forms differ on purpose. The
+/// first user is 自動ロックを止める時間; other
+/// settings can take the same row later.
+struct SettingsInfoPickerRow<Value: Hashable>: View {
+    let label: String
+    let explanation: String
+    @Binding var selection: Value
+    let choices: [(value: Value, label: String)]
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Button {
+                    withAnimation(.easeInOut) {
+                        expanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(label)
+                            .lineLimit(1)
+                        Image(systemName: "info.circle")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(label)の説明")
+                .accessibilityValue(
+                    expanded ? "表示中" : "非表示")
+                .accessibilityHint(
+                    expanded
+                        ? "タップすると説明を隠します"
+                        : "タップすると説明を表示します")
+                Spacer()
+                Menu {
+                    Picker(label, selection: $selection) {
+                        ForEach(choices, id: \.value) { choice in
+                            Text(choice.label)
+                                .tag(choice.value)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Text(choices.first {
+                                $0.value == selection
+                            }?.label ?? "")
+                            .lineLimit(1)
+                            .foregroundStyle(.primary)
+                        Image(systemName:
+                            "chevron.up.chevron.down")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .tint(.primary)
+                .accessibilityLabel(label)
+            }
+            if expanded {
+                Text(explanation)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(
+                        horizontal: false,
+                        vertical: true)
+            }
+        }
+    }
+}
+
 /// The one web-URL reading for the site editor, its
 /// contents fields and 「リンクで追加」: surrounding
 /// whitespace is ignored and only http / https URLs
@@ -3862,6 +3945,12 @@ struct SettingsBackup: Codable {
     /// Optional so older backup files still decode;
     /// missing keeps the current value.
     var scheduleFreeTimeMinutes: Int? = nil
+    /// How long the screen's automatic lock is
+    /// held off after the last operation, in
+    /// minutes (0 = 止めない). Optional so older
+    /// backup files still decode; missing keeps
+    /// the current value.
+    var autoLockPreventMinutes: Int? = nil
     /// How often backups include every saved page, and the
     /// every-N count. Optional so older backup files still
     /// decode; missing keeps the current values.
@@ -3912,6 +4001,7 @@ struct SettingsBackup: Codable {
              backupIncludeCookies,
              backupCleanupAfterBackup, pointsRecordRetentionDays,
              photoCacheLimitMB, scheduleFreeTimeMinutes,
+             autoLockPreventMinutes,
              backupSavedPagesFrequency,
              backupSavedPagesEveryCount, deletedTags,
              diagnosticEnabled, backgroundDiagnosticEnabled,
@@ -4534,6 +4624,7 @@ extension SettingsBackup {
             pointsRecordRetentionDays: nil,
             photoCacheLimitMB: nil,
             scheduleFreeTimeMinutes: nil,
+            autoLockPreventMinutes: nil,
             backupSavedPagesFrequency: nil,
             backupSavedPagesEveryCount: nil,
             deletedTags: nil,
@@ -4719,6 +4810,20 @@ extension SettingsBackup {
                 label: AppSettings.label(
                     .scheduleFreeTimeMinutes),
                 range: 1...10080)
+        autoLockPreventMinutes =
+            container.tolerantOptionalInt(
+                forKey: .autoLockPreventMinutes,
+                label: AppSettings.label(
+                    .autoLockPreventMinutes),
+                range: 0...60)
+        if let minutes = autoLockPreventMinutes,
+           !AppSettings.choices(.autoLockPreventMinutes)
+            .contains(where: { Int($0.value) == minutes }) {
+            decoder.decodeIssues?.recordUnreadable(
+                AppSettings.label(
+                    .autoLockPreventMinutes))
+            autoLockPreventMinutes = nil
+        }
         backupSavedPagesFrequency = container.tolerantOptional(
             String.self, forKey: .backupSavedPagesFrequency,
             label: AppSettings.label(
@@ -5450,6 +5555,7 @@ extension PendingBackup {
                 AppSettings.label(.swipeSwapped),
                 AppSettings.label(.badgeCountMode),
                 AppSettings.label(.scheduleFreeTimeMinutes),
+                AppSettings.label(.autoLockPreventMinutes),
                 "見た目設定", "動作設定",
                 AppSettings.label(.shareSiteConfirmation),
                 "同期コピー設定", "同期コピー先",
@@ -6123,6 +6229,17 @@ struct ContentView: View {
         [UUID: LinkItem] = [:]
     @State private var priorityUpdateAccessConfirmed:
         Set<UUID> = []
+    /// Individual list updates waiting for their
+    /// host's turn, by work ID, and whether
+    /// mobile-data access was already confirmed
+    /// for that press. The works themselves are
+    /// the common ledger's `queued` units, so
+    /// the clock mark and stopping read them
+    /// exactly like a queued bulk target.
+    @State private var individualQueuedItems:
+        [UUID: LinkItem] = [:]
+    @State private var individualQueuedAccessConfirmed:
+        Set<UUID> = []
     @State private var stoppedUpdateWorkIDs:
         Set<UUID> = []
     @State private var priorityRetryTask:
@@ -6364,6 +6481,9 @@ struct ContentView: View {
     @AppStorage(AppSettings.key(.scheduleFreeTimeMinutes))
     private var scheduleFreeTimeMinutes =
         AppSettings.defaultInt(.scheduleFreeTimeMinutes)
+    @AppStorage(AppSettings.key(.autoLockPreventMinutes))
+    private var autoLockPreventMinutes =
+        AppSettings.defaultInt(.autoLockPreventMinutes)
     @AppStorage("pocketLink.defaultTaskTagEnsured") private var defaultTaskTagEnsured = false
     @State private var pendingCheckAllIDs: Set<UUID>?
     @State private var showingCharacter = false
@@ -8773,6 +8893,7 @@ struct ContentView: View {
             }
             .onChange(of: browserSession.isWiFi) { _, _ in
                 attemptPriorityUpdates()
+                attemptIndividualQueuedUpdates()
             }
             .toolbar { mainToolbar(snapshot) }
         }
@@ -12757,6 +12878,17 @@ struct ContentView: View {
                         taskStore.setDayBoundaryMinutes((parts.hour ?? 0) * 60 + (parts.minute ?? 0))
                     }
                 ), displayedComponents: .hourAndMinute)
+                SettingsInfoPickerRow(
+                    label: AppSettings.label(
+                        .autoLockPreventMinutes),
+                    explanation: "最後に操作した時刻から数え直します。選んだ時間が過ぎると、iPhoneの通常の自動ロックに戻ります",
+                    selection: $autoLockPreventMinutes,
+                    choices: AppSettings.choices(
+                        .autoLockPreventMinutes
+                    ).map {
+                        (value: Int($0.value) ?? 0,
+                         label: $0.label)
+                    })
                 Button { showingDayPeriods = true } label: { Label("過ごし方", systemImage: "calendar.badge.clock") }
                 Button { showingAppLockSettings = true } label: { Label("Face IDロック", systemImage: "faceid") }
                 Button { showingReminders = true } label: { Label("通知設定", systemImage: "bell") }
@@ -13822,7 +13954,7 @@ struct ContentView: View {
             }
         }
     } message: {
-        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの表示倍率、バッジの対象とタグごとの過ごし方、過ごし方の期間、過ごし方ごとの通知開始時刻、休みの日の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・また今度の表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み、空き時間を表示する間隔）、キャラクター・アクセントカラー・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ（プリセットも消えます）、ヘルスケア、天気、未完了通知ルール、時報（全部消えます）、日替わり処理で昨日分の通知を消す設定、リマインダー（全部消えます）、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、診断の記録（全体と裏処理、バックアップに含めるかどうか）、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説の文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 過ごし方（名前・色・印と、増やした過ごし方の登録先カレンダー・予定名）、登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）、ダウンロード済みのポモドーロ環境音。")
+        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの表示倍率、バッジの対象とタグごとの過ごし方、過ごし方の期間、過ごし方ごとの通知開始時刻、休みの日の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・また今度の表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み、空き時間を表示する間隔、自動ロックを止める時間）、キャラクター・アクセントカラー・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ（プリセットも消えます）、ヘルスケア、天気、未完了通知ルール、時報（全部消えます）、日替わり処理で昨日分の通知を消す設定、リマインダー（全部消えます）、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、診断の記録（全体と裏処理、バックアップに含めるかどうか）、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説の文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 過ごし方（名前・色・印と、増やした過ごし方の登録先カレンダー・予定名）、登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）、ダウンロード済みのポモドーロ環境音。")
     }
     .onAppear {
         pageDiagnosticText = PageDiagnostic.text
@@ -17046,6 +17178,8 @@ struct ContentView: View {
             AppSettings.resetInt(.photoCacheLimitMB)
         scheduleFreeTimeMinutes =
             AppSettings.resetInt(.scheduleFreeTimeMinutes)
+        autoLockPreventMinutes =
+            AppSettings.resetInt(.autoLockPreventMinutes)
         watchScopeRaw = AppSettings.resetString(.watchScope)
         watchIncludeOptional = AppSettings.resetBool(.watchIncludeOptional)
         widgetTag = AppSettings.resetString(.widgetTag)
@@ -17331,6 +17465,8 @@ struct ContentView: View {
         }
         priorityUpdateItems[workID] = nil
         priorityUpdateAccessConfirmed.remove(workID)
+        individualQueuedItems[workID] = nil
+        individualQueuedAccessConfirmed.remove(workID)
         if wasPriority {
             novelPrefetch.endPriorityUpdate(siteID)
         }
@@ -17438,6 +17574,25 @@ struct ContentView: View {
             PageDiagnostic.record(
                 "更新停止 優先待ちを取り消し")
             attemptPriorityUpdates()
+            attemptIndividualQueuedUpdates()
+            startQueuedChecks()
+            flushDeferredSurfaceRebuildsIfSiteUpdateFinished()
+            return
+        }
+        // An individual update waiting for its
+        // host stops by leaving the queue: it
+        // never fetched, so no result is counted
+        // for it, and the next in line (or the
+        // bulk queue behind it) may start.
+        if let queued = works.first(where: {
+            $0.kind == .individual
+                && $0.stage == .queued
+        }) {
+            finishUpdateWork(queued.id, siteID: item.id)
+            PageDiagnostic.record(
+                "更新停止 個別順番待ちを取り消し")
+            attemptPriorityUpdates()
+            attemptIndividualQueuedUpdates()
             startQueuedChecks()
             flushDeferredSurfaceRebuildsIfSiteUpdateFinished()
             return
@@ -17457,6 +17612,7 @@ struct ContentView: View {
             }
             refreshCheckBatchProgress()
             attemptPriorityUpdates()
+            attemptIndividualQueuedUpdates()
             startQueuedChecks()
         }
         let running = works.filter {
@@ -17492,6 +17648,14 @@ struct ContentView: View {
         }
         // Priority waits leave the queue.
         for work in center.priorityQueuedWorks {
+            finishUpdateWork(work.id, siteID: work.siteID)
+        }
+        // Individual updates waiting for their
+        // host leave the queue too, uncounted:
+        // they never fetched.
+        for work in center.screenWorks where
+            work.kind == .individual
+                && work.stage == .queued {
             finishUpdateWork(work.id, siteID: work.siteID)
         }
         // Every visible screen unit's fetching
@@ -18012,10 +18176,16 @@ struct ContentView: View {
             else { break }
             // One unit per host across every
             // entrance, not only inside the batch.
+            // A pressed individual update waiting
+            // for this host goes before the bulk
+            // queue's same-host targets, so those
+            // hosts count as busy here too.
             let movingHosts = Set(center.works.values
                 .filter {
                     $0.stage == .running
                         || $0.stage == .preparing
+                        || ($0.kind == .individual
+                            && $0.stage == .queued)
                 }
                 .map(\.hostKey))
             guard let index = checkBatchQueue.firstIndex(
@@ -18314,6 +18484,7 @@ struct ContentView: View {
         // A priority update waiting behind this
         // batch goes next, before any later bulk.
         attemptPriorityUpdates()
+        attemptIndividualQueuedUpdates()
     }
 
     /// The one entrance for turning health steps on or
@@ -19957,6 +20128,14 @@ struct ContentView: View {
                minutes >= 1 {
                 scheduleFreeTimeMinutes = minutes
             }
+            if let minutes =
+                settings.autoLockPreventMinutes,
+               AppSettings.choices(.autoLockPreventMinutes)
+                .contains(where: {
+                    Int($0.value) == minutes
+                }) {
+                autoLockPreventMinutes = minutes
+            }
             BackupSettingsStore.shared.importSavedPagesFrequency(
                 frequency: settings.backupSavedPagesFrequency,
                 everyCount: settings.backupSavedPagesEveryCount)
@@ -20435,9 +20614,20 @@ struct ContentView: View {
     /// (any entrance, background included), a
     /// queued bulk target for it, or a priority
     /// update waiting ahead all answer
-    /// 更新中です with the reason recorded; a
-    /// started update registers its common work
-    /// before claiming the site mark.
+    /// 更新中です with the reason recorded. When
+    /// another site on the same host is updating
+    /// — or an earlier individual press is
+    /// already waiting for that host — the press
+    /// joins the host's queue instead of running
+    /// beside it, so one host's sites update one
+    /// at a time, check and prefetch together,
+    /// in press order. A different host starts
+    /// at once, and a queued bulk target on the
+    /// host does not hold the press back: the
+    /// pressed update goes first and the bulk
+    /// queue waits behind it. A started update
+    /// registers its common work before claiming
+    /// the site mark.
     private func startSiteUpdate(
         _ item: LinkItem, accessConfirmed: Bool = false
     ) -> SiteUpdateRequestOutcome {
@@ -20459,6 +20649,30 @@ struct ContentView: View {
             && !accessConfirmed {
             return .needsAccessConfirmation
         }
+        let hostBusy = center.works.values.contains {
+            $0.hostKey == item.updateHostKey
+                && ($0.stage == .running
+                    || $0.stage == .preparing
+                    || ($0.kind == .individual
+                        && $0.stage == .queued))
+        }
+        if hostBusy {
+            let workID = center.begin(
+                siteID: item.id, kind: .individual,
+                stage: .queued,
+                hostKey: item.updateHostKey,
+                visibleInList: false)
+            individualQueuedItems[workID] = item
+            if accessConfirmed {
+                individualQueuedAccessConfirmed
+                    .insert(workID)
+            }
+            individualUpdateWorkIDs[item.id] = workID
+            freezeSiteSortOrder(for: item)
+            PageDiagnostic.record(
+                "更新開始 個別更新を順番待ちへ")
+            return .queued
+        }
         let workID = center.begin(
             siteID: item.id, kind: .individual,
             stage: .running, hostKey: item.updateHostKey,
@@ -20468,6 +20682,71 @@ struct ContentView: View {
             item, individual: true, manual: true,
             existingWorkID: workID)
             ? .started : .alreadyUpdating
+    }
+
+    /// Starts individual updates waiting for
+    /// their host, in press order, one site per
+    /// host: the earliest wait on a host whose
+    /// sites are all still, ahead of the bulk
+    /// queue's same-host targets and behind the
+    /// novel screen's priority wait. A wait
+    /// whose fetch condition no longer holds
+    /// (Wi-Fi-only and Wi-Fi lost while waiting,
+    /// with no mobile-data confirmation) stays
+    /// queued untouched, and so does one whose
+    /// site mark is still held outside the
+    /// common works; both retry at the next
+    /// update ending.
+    private func attemptIndividualQueuedUpdates() {
+        let center = SiteUpdateActivityCenter.shared
+        guard !center.hasPriorityQueuedWork else { return }
+        let queued = center.screenWorks
+            .filter {
+                $0.kind == .individual
+                    && $0.stage == .queued
+            }
+            .sorted { $0.startedAt < $1.startedAt }
+        var hostsStarted: Set<String> = []
+        for work in queued {
+            guard let item = individualQueuedItems[work.id]
+            else {
+                finishUpdateWork(
+                    work.id, siteID: work.siteID)
+                continue
+            }
+            if hostsStarted.contains(work.hostKey) {
+                continue
+            }
+            let hostBusy = center.works.values.contains {
+                $0.id != work.id
+                    && $0.hostKey == work.hostKey
+                    && ($0.stage == .running
+                        || $0.stage == .preparing)
+            }
+            if hostBusy { continue }
+            browserSession.refreshWiFiJudgement()
+            let timing = store.effectiveTiming(
+                for: item, global: globalCheckTiming)
+            if timing == .wifiOnly
+                && !browserSession.isWiFi
+                && !individualQueuedAccessConfirmed
+                    .contains(work.id) {
+                continue
+            }
+            hostsStarted.insert(work.hostKey)
+            if performCheck(
+                item, individual: true, manual: true,
+                existingWorkID: work.id,
+                requeueOnCannotStart: true) {
+                individualQueuedItems[work.id] = nil
+                individualQueuedAccessConfirmed
+                    .remove(work.id)
+            } else {
+                center.transition(
+                    work.id, stage: .queued,
+                    visibleInList: false)
+            }
+        }
     }
 
     private func requestCheck(_ item: LinkItem) {
@@ -20552,6 +20831,15 @@ struct ContentView: View {
             && !accessConfirmed {
             return .needsAccessConfirmation
         }
+        // The same site waiting as a pressed
+        // individual update is promoted to the
+        // priority wait, never registered twice.
+        if let queued = center.queuedWork(for: item.id),
+           queued.kind == .individual {
+            return promoteIndividualQueuedUpdate(
+                item, workID: queued.id,
+                accessConfirmed: accessConfirmed)
+        }
         if center.queuedWork(for: item.id) != nil {
             promoteQueuedBulkTarget(item)
         }
@@ -20597,6 +20885,39 @@ struct ContentView: View {
             && checkBatchQueue.isEmpty {
             finishCheckBatch()
         }
+    }
+
+    /// Moves a pressed individual update that
+    /// is waiting for its host up to the novel
+    /// screen's priority wait: the same work,
+    /// so no duplicate registration, and the
+    /// mobile-data confirmation already given
+    /// for the list press carries over.
+    private func promoteIndividualQueuedUpdate(
+        _ item: LinkItem, workID: UUID,
+        accessConfirmed: Bool
+    ) -> SiteUpdateRequestOutcome {
+        let center = SiteUpdateActivityCenter.shared
+        individualQueuedItems[workID] = nil
+        if individualQueuedAccessConfirmed
+            .remove(workID) != nil || accessConfirmed {
+            priorityUpdateAccessConfirmed.insert(workID)
+        }
+        center.transition(
+            workID, stage: .priorityQueued,
+            visibleInList: true)
+        priorityUpdateItems[workID] = item
+        individualUpdateWorkIDs[item.id] = workID
+        freezeSiteSortOrder(for: item)
+        novelPrefetch.beginPriorityUpdate(item.id)
+        showCheckResult("更新中です")
+        PageDiagnostic.record(
+            "更新開始 個別順番待ちを優先更新へ繰り上げ")
+        attemptPriorityUpdates()
+        if center.work(id: workID)?.stage == .running {
+            return .started
+        }
+        return .queued
     }
 
     private func enqueuePriorityUpdate(
@@ -20731,7 +21052,8 @@ struct ContentView: View {
         _ item: LinkItem, individual: Bool = true,
         manual: Bool = true, priority: Bool = false,
         existingWorkID: UUID? = nil,
-        startQueuedAfterSkip: Bool = true
+        startQueuedAfterSkip: Bool = true,
+        requeueOnCannotStart: Bool = false
     ) -> Bool {
         let center = SiteUpdateActivityCenter.shared
         let workID = existingWorkID ?? center.begin(
@@ -20748,6 +21070,12 @@ struct ContentView: View {
         freezeSiteSortOrder(for: item)
 
         func cannotStart(reason: String) -> Bool {
+            if requeueOnCannotStart {
+                PageDiagnostic.record(
+                    "更新開始 個別順番待ちへ戻る 理由="
+                        + reason)
+                return false
+            }
             if priority {
                 PageDiagnostic.record(
                     "更新開始 優先更新は順番待ちへ戻る 理由="
@@ -20956,6 +21284,7 @@ struct ContentView: View {
                 browserSession.releaseChecking(
                     item.id, token: workID)
                 attemptPriorityUpdates()
+                attemptIndividualQueuedUpdates()
                 if !checkAllIDs.isEmpty {
                     startQueuedChecks()
                 }
@@ -21053,6 +21382,7 @@ struct ContentView: View {
                     workID, siteID: item.id,
                     releaseSort: false)
                 attemptPriorityUpdates()
+                attemptIndividualQueuedUpdates()
                 if !checkAllIDs.isEmpty {
                     startQueuedChecks()
                 }
@@ -21248,6 +21578,7 @@ struct ContentView: View {
             releaseSiteSortOrder(ownerID: id)
         }
         attemptPriorityUpdates()
+        attemptIndividualQueuedUpdates()
         if !checkAllIDs.isEmpty {
             startQueuedChecks()
         }
@@ -22488,6 +22819,7 @@ enum BackupImportFileShape {
             "signingHour", "signingMinute", "globalPageZoom",
             "pointsRecordRetentionDays", "photoCacheLimitMB",
             "scheduleFreeTimeMinutes",
+            "autoLockPreventMinutes",
             "backupSavedPagesEveryCount"
         ]
         let arrayKeys: Set<String> = [
@@ -22964,6 +23296,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.159", ["一覧で個別更新を押したとき、同じホストのサイトが更新中なら順番待ちにして、1サイトずつ確認と先取りを行うようにしました。", "設定の基本動作に「自動ロックを止める時間」を追加し、最後の操作から10分から60分まで5分刻みで自動ロックを止められるようにしました。項目名をタップすると説明が出ます。"]),
         ("7.158", ["タスクの「新規タスクを作成」を、単発タスクでは「流用して新規タスクを作成」、繰り返しタスクでは「流用して1回分を作成」に変更し、開く画面のタイトルにも「流用」を入れるようにしました。", "予定一覧で、経過・実績・目安時間が60分以上のとき、時間と分で表示するようにしました。経過時間は分までの表示にしました。", "設定の「起動時」の行の文字色を通常の色にしました。"]),
         ("7.157", ["設定の「起動時」の選択肢の名前を、上から「一覧＋前回サイトなし」「一覧＋前回サイトあり」「最後に見たサイト」にし、折り返さず1行で見えるようにしました。"]),
         ("7.156", ["予定一覧で、開始中の予定がなく次の予定まで空いているときに「次の予定までの時間」を表示するようにしました。"]),

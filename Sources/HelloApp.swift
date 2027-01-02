@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         WatchSyncManager.shared.activate()
         NetworkActivityOverlay.installIfNeeded()
         ThermalDiagnosticMonitor.shared.start()
+        AutoLockPreventer.shared.start()
         RemainingNotificationActionHandler.registerCategories()
         DiagnosticRecordingStore.mirrorCurrentValue()
         UNUserNotificationCenter.current().delegate = self
@@ -29,6 +30,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         // The scene may not have existed at launch; the
         // overlay also installs itself on scene activation.
         NetworkActivityOverlay.installIfNeeded()
+        AutoLockPreventer.shared.start()
         guard !StartupGuard.blocksDerivedRebuild else { return }
         // Launch / foreground return: an auto-started phase
         // is saved and synced to every surface here, even
@@ -363,6 +365,214 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             StartedEntryLiveActivityActionHandler.syncCurrentStored()
             await BackgroundHomeUpdater.runIfAppNotActive()
         }
+    }
+}
+
+/// 「自動ロックを止める時間」: while the app is
+/// in the foreground, the screen's automatic
+/// lock (the idle timer) is held off for the
+/// chosen minutes after the last user
+/// operation, then handed back to iOS's usual
+/// auto-lock. Nothing is force-locked at the
+/// end, and leaving the app hands it back at
+/// once. This is the screen's idle timer only;
+/// it has nothing to do with the Face ID lock,
+/// the lock screen or Live Activity.
+///
+/// An operation is a touch anywhere in the app
+/// (the novel screen's WebView and sheets
+/// included, through one recognizer on each
+/// window that never cancels or delays the
+/// touch), a key press, or text changing in a
+/// text field / text view (the software
+/// keyboard's own window is outside the app,
+/// so its taps never reach the recognizer;
+/// the text they produce does). Movement the
+/// user did not make — auto-scroll and the
+/// like — is not an operation and never
+/// restarts the count.
+@MainActor
+final class AutoLockPreventer {
+    static let shared = AutoLockPreventer()
+
+    private var started = false
+    private var expiryTimer: Timer?
+    private var lastKnownMinutes: Int?
+    private var recognizers: [ObjectIdentifier: UserOperationRecognizer] = [:]
+
+    private init() {}
+
+    /// Idempotent: the app delegate starts it at
+    /// launch and again on becoming active, so a
+    /// window that did not exist yet at launch
+    /// still gets its recognizer.
+    func start() {
+        installRecognizers()
+        guard !started else { return }
+        started = true
+        let center = NotificationCenter.default
+        center.addObserver(
+            self,
+            selector: #selector(applicationDidBecomeActive),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil)
+        center.addObserver(
+            self,
+            selector: #selector(applicationWillResignActive),
+            name: UIApplication.willResignActiveNotification,
+            object: nil)
+        center.addObserver(
+            self,
+            selector: #selector(userDefaultsDidChange),
+            name: UserDefaults.didChangeNotification,
+            object: nil)
+        center.addObserver(
+            self,
+            selector: #selector(noteUserOperation),
+            name: UITextField.textDidChangeNotification,
+            object: nil)
+        center.addObserver(
+            self,
+            selector: #selector(noteUserOperation),
+            name: UITextView.textDidChangeNotification,
+            object: nil)
+        restartCounting()
+    }
+
+    private var minutes: Int {
+        let value = AppSettings.int(.autoLockPreventMinutes)
+        return AppSettings.choices(.autoLockPreventMinutes)
+            .contains { Int($0.value) == value } ? value : 0
+    }
+
+    @objc private func applicationDidBecomeActive() {
+        installRecognizers()
+        restartCounting()
+    }
+
+    @objc private func applicationWillResignActive() {
+        stopPreventing()
+    }
+
+    /// The setting itself changing (the settings
+    /// row, a reset, a restore) restarts the
+    /// count from that moment. Other defaults
+    /// writes leave the count alone.
+    @objc private func userDefaultsDidChange() {
+        guard minutes != lastKnownMinutes else { return }
+        restartCounting()
+    }
+
+    @objc func noteUserOperation() {
+        guard UIApplication.shared.applicationState == .active
+        else { return }
+        restartCounting()
+    }
+
+    private func restartCounting() {
+        lastKnownMinutes = minutes
+        expiryTimer?.invalidate()
+        expiryTimer = nil
+        guard minutes > 0,
+              UIApplication.shared.applicationState == .active
+        else {
+            UIApplication.shared.isIdleTimerDisabled = false
+            return
+        }
+        UIApplication.shared.isIdleTimerDisabled = true
+        let timer = Timer(
+            timeInterval: TimeInterval(minutes * 60),
+            repeats: false
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.stopPreventing()
+            }
+        }
+        // The common modes keep the expiry exact
+        // while a scroll is tracking.
+        RunLoop.main.add(timer, forMode: .common)
+        expiryTimer = timer
+    }
+
+    private func stopPreventing() {
+        expiryTimer?.invalidate()
+        expiryTimer = nil
+        UIApplication.shared.isIdleTimerDisabled = false
+    }
+
+    private func installRecognizers() {
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene
+            else { continue }
+            for window in windowScene.windows {
+                let key = ObjectIdentifier(window)
+                if recognizers[key] == nil {
+                    let recognizer = UserOperationRecognizer {
+                        [weak self] in
+                        self?.noteUserOperation()
+                    }
+                    window.addGestureRecognizer(recognizer)
+                    recognizers[key] = recognizer
+                }
+            }
+        }
+        // Drop recognizers whose window is gone.
+        recognizers = recognizers.filter {
+            $0.value.view != nil
+        }
+    }
+}
+
+/// Reports every touch and key press without
+/// taking part in them: it never cancels,
+/// delays or recognises, so scrolling, taps
+/// and the WebView's own gestures run exactly
+/// as before, beside it.
+private final class UserOperationRecognizer:
+    UIGestureRecognizer, UIGestureRecognizerDelegate {
+    private let onOperation: () -> Void
+
+    init(onOperation: @escaping () -> Void) {
+        self.onOperation = onOperation
+        super.init(target: nil, action: nil)
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+        delegate = self
+    }
+
+    override func touchesBegan(
+        _ touches: Set<UITouch>, with event: UIEvent
+    ) {
+        fire()
+    }
+
+    override func touchesMoved(
+        _ touches: Set<UITouch>, with event: UIEvent
+    ) {
+        fire()
+    }
+
+    override func pressesBegan(
+        _ presses: Set<UIPress>, with event: UIPressesEvent
+    ) {
+        fire()
+        super.pressesBegan(presses, with: event)
+    }
+
+    private func fire() {
+        // Reported by hand while the recognizer
+        // stays in the possible state, so it can
+        // report again for the next touch
+        // without a reset cycle.
+        onOperation()
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+    ) -> Bool {
+        true
     }
 }
 
