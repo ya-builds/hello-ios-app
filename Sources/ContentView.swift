@@ -2641,10 +2641,33 @@ final class LinkStore: ObservableObject {
 
     private func stripTag(_ name: String, from list: inout [LinkItem]) {
         for index in list.indices {
-            let remaining = list[index].tagNames.filter { $0 != name }
-            if remaining != list[index].tagNames {
-                list[index].tags = remaining
-                list[index].category = remaining.first
+            stripTag(name, from: &list[index])
+        }
+    }
+
+    /// The one remaining-tags calculation behind
+    /// removing a tag from a site: the other tags
+    /// keep their order and the first of them
+    /// becomes `category`; removing the last tag
+    /// leaves the site untagged. Tag deletion,
+    /// task-tag removal and dropping a site onto
+    /// the tag it is shown under all come through
+    /// here, so no entrance computes it its own way.
+    private func stripTag(_ name: String, from item: inout LinkItem) {
+        let remaining = item.tagNames.filter { $0 != name }
+        if remaining != item.tagNames {
+            item.tags = remaining
+            item.category = remaining.first
+        }
+    }
+
+    /// Removes one tag from one site, keeping its
+    /// other tags. Used when a site is dropped
+    /// onto the tag it is currently shown under.
+    func removeTag(_ name: String, fromSite id: UUID) {
+        performBatch {
+            if let index = items.firstIndex(where: { $0.id == id }) {
+                stripTag(name, from: &items[index])
             }
         }
     }
@@ -5642,6 +5665,90 @@ final class CheckResultTextHolder: ObservableObject {
     @Published var text: String?
 }
 
+extension UTType {
+    /// A site dragged from a list row onto a tag
+    /// in the tag bar. The payload is the site ID
+    /// alone (no name, no URL), registered for
+    /// this process only, so dropping it on
+    /// another app hands that app nothing.
+    static let siteTagDrag = UTType(
+        exportedAs: "com.example.helloapp.site-tag-drag")
+}
+
+/// What dropping a site on a tag does. The one
+/// judgement behind the 「＋」/「×」 marks, the
+/// drop target's acceptance and the drop
+/// itself, so the three cannot disagree.
+enum TagDropAction {
+    case add
+    case remove
+    case notDroppable
+
+    /// - 「すべて」「なし」 and task tags never
+    ///   take a drop.
+    /// - The tag the list is shown under (a
+    ///   selected tag) removes that one tag.
+    /// - A tag the site already has, but is not
+    ///   shown under, does not come off: 「小説」
+    ///   shown, dropping on 「勉強」 keeps
+    ///   「勉強」. Under 「すべて」 and 「なし」
+    ///   nothing is selected, so nothing comes
+    ///   off there either.
+    /// - Any other normal tag is added, keeping
+    ///   the site's other tags.
+    static func judge(
+        siteTags: Set<String>,
+        droppedTag: String,
+        selectedTags: Set<String>,
+        showUntaggedOnly: Bool,
+        isTaskTag: Bool
+    ) -> TagDropAction {
+        if droppedTag == "すべて" || droppedTag == "なし"
+            || isTaskTag {
+            return .notDroppable
+        }
+        if !showUntaggedOnly,
+           selectedTags.contains(droppedTag) {
+            return siteTags.contains(droppedTag)
+                ? .remove : .notDroppable
+        }
+        return siteTags.contains(droppedTag)
+            ? .notDroppable : .add
+    }
+}
+
+/// The tag bar's drop target for one tag, as
+/// closures so the judgement and the state it
+/// reads stay in `ContentView`.
+private struct TagDropDelegate: DropDelegate {
+    let isDroppable: Bool
+    let onEntered: () -> Void
+    let onExited: () -> Void
+    let onPerform: ([NSItemProvider]) -> Bool
+
+    func validateDrop(info: DropInfo) -> Bool {
+        isDroppable
+            && info.hasItemsConforming(to: [.siteTagDrag])
+    }
+
+    func dropEntered(info: DropInfo) {
+        if isDroppable { onEntered() }
+    }
+
+    func dropExited(info: DropInfo) {
+        onExited()
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(
+            operation: isDroppable ? .copy : .forbidden)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        onPerform(info.itemProviders(for: [.siteTagDrag]))
+    }
+}
+
 struct ContentView: View {
     @StateObject private var store = LinkStore()
     @StateObject private var browserSession = BrowserSession()
@@ -5946,6 +6053,25 @@ struct ContentView: View {
     private var globalCheckTiming: CheckTiming { CheckTiming(rawValue: globalCheckTimingRaw) ?? .always }
     @State private var selectedTags: Set<String> = []
     @State private var showUntaggedOnly = false
+    /// The site being dragged from a list row
+    /// toward the tag bar, with its tags and the
+    /// selection at drag start: the 「＋」/「×」
+    /// marks and the drop judgement read this
+    /// one snapshot. Screen-only, never saved.
+    /// The standard drag has no reliable
+    /// drag-ended signal, so this is cleared on
+    /// a drop and on the next tag tap or site
+    /// opening; cancelling a drag away from the
+    /// tag bar may leave the marks until then
+    /// (device check).
+    @State private var tagDragSiteID: UUID?
+    @State private var tagDragSiteTags: Set<String> = []
+    @State private var tagDragSelectedTags: Set<String> = []
+    @State private var tagDragShowUntaggedOnly = false
+    /// The droppable tag the drag is over, for
+    /// its stronger frame. Cleared when the
+    /// drag leaves it or is dropped.
+    @State private var tagDropTargetCategory: String?
     @State private var didApplyInitialCategory = false
     @State private var showingAddCategory = false
     @State private var pendingCheckItem: LinkItem?
@@ -14344,6 +14470,143 @@ struct ContentView: View {
         return order.first { selectedTags.contains($0) } ?? "すべて"
     }
 
+    /// What dropping the dragged site on this
+    /// tag would do, or nil while no site is
+    /// being dragged toward the tag bar. The
+    /// marks, the acceptance and the drop all
+    /// read this one judgement.
+    private func tagDropAction(
+        for category: String
+    ) -> TagDropAction? {
+        guard tagDragSiteID != nil else { return nil }
+        return TagDropAction.judge(
+            siteTags: tagDragSiteTags,
+            droppedTag: category,
+            selectedTags: tagDragSelectedTags,
+            showUntaggedOnly: tagDragShowUntaggedOnly,
+            isTaskTag: taskStore.isTaskTag(category))
+    }
+
+    /// Whether this tag takes a drop right now.
+    /// With no drag snapshot held (the snapshot
+    /// is set a beat after the drag starts), a
+    /// normal tag still accepts and the drop
+    /// itself judges the real site; 「すべて」
+    /// 「なし」 and task tags never accept.
+    private func isTagDroppable(_ category: String) -> Bool {
+        if let action = tagDropAction(for: category) {
+            return action != .notDroppable
+        }
+        return category != "すべて" && category != "なし"
+            && !taskStore.isTaskTag(category)
+    }
+
+    private func clearTagDrag() {
+        guard tagDragSiteID != nil
+            || tagDropTargetCategory != nil else { return }
+        tagDragSiteID = nil
+        tagDragSiteTags = []
+        tagDragSelectedTags = []
+        tagDragShowUntaggedOnly = false
+        tagDropTargetCategory = nil
+    }
+
+    /// Starts dragging a site row toward the tag
+    /// bar. Only list-form site rows carry this;
+    /// cards, bookshelves and tasks do not. The
+    /// payload is the site ID alone, for this
+    /// process only. The snapshot for the marks
+    /// is set on the next run-loop turn so the
+    /// re-render does not disturb the drag
+    /// starting.
+    private func beginTagDrag(
+        _ item: LinkItem
+    ) -> NSItemProvider {
+        let siteTags = Set(item.tagNames)
+        let selection = selectedTags
+        let untaggedOnly = showUntaggedOnly
+        DispatchQueue.main.async {
+            tagDragSiteID = item.id
+            tagDragSiteTags = siteTags
+            tagDragSelectedTags = selection
+            tagDragShowUntaggedOnly = untaggedOnly
+            tagDropTargetCategory = nil
+        }
+        let provider = NSItemProvider()
+        provider.registerDataRepresentation(
+            forTypeIdentifier: UTType.siteTagDrag.identifier,
+            visibility: .ownProcess
+        ) { completion in
+            completion(Data(item.id.uuidString.utf8), nil)
+            return nil
+        }
+        return provider
+    }
+
+    /// A site dropped on a tag: judge the real
+    /// site (it must still exist) against the
+    /// selection held from drag start, then add
+    /// through the bulk-tagging path or remove
+    /// through the tag-removal calculation,
+    /// undoable like the other row actions. The
+    /// selected tag itself is not changed, so a
+    /// removed site comes back to the same list
+    /// on undo.
+    private func performTagDrop(
+        category: String,
+        providers: [NSItemProvider]
+    ) -> Bool {
+        guard isTagDroppable(category),
+              let provider = providers.first else {
+            clearTagDrag()
+            return false
+        }
+        let selection = tagDragSelectedTags
+        let untaggedOnly = tagDragShowUntaggedOnly
+        let hadSnapshot = tagDragSiteID != nil
+        clearTagDrag()
+        provider.loadDataRepresentation(
+            forTypeIdentifier: UTType.siteTagDrag.identifier
+        ) { data, _ in
+            guard let data,
+                  let text = String(
+                    data: data, encoding: .utf8),
+                  let id = UUID(uuidString: text)
+            else { return }
+            DispatchQueue.main.async {
+                guard let item = store.items.first(
+                    where: { $0.id == id }) else { return }
+                // Without a drag snapshot the
+                // selection is the current one.
+                let action = TagDropAction.judge(
+                    siteTags: Set(item.tagNames),
+                    droppedTag: category,
+                    selectedTags: hadSnapshot
+                        ? selection : selectedTags,
+                    showUntaggedOnly: hadSnapshot
+                        ? untaggedOnly : showUntaggedOnly,
+                    isTaskTag: taskStore.isTaskTag(category))
+                switch action {
+                case .add:
+                    performUndoable(
+                        message: "\(item.title)に『\(category)』を付けました"
+                    ) {
+                        store.applyTags([category], to: [id])
+                    }
+                case .remove:
+                    performUndoable(
+                        message: "\(item.title)から『\(category)』を外しました"
+                    ) {
+                        store.removeTag(category, fromSite: id)
+                    }
+                case .notDroppable:
+                    break
+                }
+            }
+        }
+        return true
+    }
+
     private func categoryBar(
         _ snapshot: ListRenderSnapshot
     ) -> some View {
@@ -14356,6 +14619,19 @@ struct ContentView: View {
                     let isSelected = category == "なし"
                         ? showUntaggedOnly
                         : (!showUntaggedOnly && (category == "すべて" ? selectedTags.isEmpty : selectedTags.contains(category)))
+                    // While a site is dragged toward
+                    // the bar: 「＋」 where dropping
+                    // adds this tag, 「×」 where it
+                    // removes it, no mark where it
+                    // cannot be dropped. The mark
+                    // rides on the corner as an
+                    // overlay, so the tag's own width
+                    // and height never change and the
+                    // drop targets do not shift.
+                    let dropAction = tagDropAction(for: category)
+                    let isDropTarget = tagDropTargetCategory == category
+                        && dropAction != nil
+                        && dropAction != .notDroppable
                     Text((isSelected ? "✓ " : "") + (initialCategory == category ? "★ " : "") + category + " " + String(count))
                         .fontWeight(isSelected ? .semibold : .regular)
                         .foregroundStyle(isSelected ? Color.white : themePalette.text)
@@ -14365,13 +14641,48 @@ struct ContentView: View {
                                                : themePalette.card.opacity(0.94),
                                     in: RoundedRectangle(cornerRadius: 8))
                         .overlay(RoundedRectangle(cornerRadius: 8)
-                            .stroke(tagTint(category, selected: true).opacity(isSelected ? 0 : 0.55),
-                                    lineWidth: 1))
+                            .stroke(tagTint(category, selected: true)
+                                .opacity(isDropTarget ? 1
+                                         : (isSelected ? 0 : 0.55)),
+                                    lineWidth: isDropTarget ? 2.5 : 1))
+                        .overlay(alignment: .topTrailing) {
+                            if dropAction == .add || dropAction == .remove {
+                                Text(dropAction == .add ? "＋" : "×")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(Color.white)
+                                    .padding(3)
+                                    .background(
+                                        tagTint(category, selected: true),
+                                        in: Circle())
+                                    .offset(x: 4, y: -4)
+                                    .accessibilityHidden(true)
+                            }
+                        }
                         .contentShape(Rectangle())
+                        .onDrop(of: [.siteTagDrag], delegate: TagDropDelegate(
+                            isDroppable: isTagDroppable(category),
+                            onEntered: {
+                                tagDropTargetCategory = category
+                            },
+                            onExited: {
+                                if tagDropTargetCategory == category {
+                                    tagDropTargetCategory = nil
+                                }
+                            },
+                            onPerform: { providers in
+                                performTagDrop(
+                                    category: category,
+                                    providers: providers)
+                            }))
                         .gesture(
                             LongPressGesture(minimumDuration: 0.45)
                                 .exclusively(before: TapGesture())
                                 .onEnded { value in
+                                    // A cancelled drag may
+                                    // have left its marks;
+                                    // choosing a tag ends
+                                    // that state.
+                                    clearTagDrag()
                                     switch value {
                                     case .first:
                                         if category == "すべて" {
@@ -14403,7 +14714,7 @@ struct ContentView: View {
                         )
                         .accessibilityAddTraits(.isButton)
                         .accessibilityLabel(category == "なし" ? "タグなしのサイトだけ表示" : category)
-                        .accessibilityHint(category == "すべて" ? "タップですべて表示" : (category == "なし" ? "タップでタグなしのサイトだけ表示" : "タップでこのタグだけ表示、長押しでAND検索に追加"))
+                        .accessibilityHint(category == "すべて" ? "タップですべて表示" : (category == "なし" ? "タップでタグなしのサイトだけ表示" : "タップでこのタグだけ表示、長押しでAND検索に追加。一覧のサイトをドラッグして落とすとタグを付け外しできます"))
                         .id(category)
                 }
             }
@@ -14937,6 +15248,28 @@ struct ContentView: View {
                             }
                         }
                         .contextMenu { itemMenu(item, deleteScope: snapshot.savedPageDeleteScopes[item.id]) }
+                        // List forms only (一覧・シンプル・
+                        // 予定一覧 share this list): a
+                        // long press lifts the site toward
+                        // the tag bar. Cards, bookshelves
+                        // and task rows carry no drag.
+                        // Whether this, the long-press
+                        // menu and manual-order moving
+                        // divide up cleanly is a device
+                        // check; none of them is removed
+                        // here.
+                        .onDrag {
+                            beginTagDrag(item)
+                        } preview: {
+                            Text(item.title)
+                                .lineLimit(1)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(
+                                    themePalette.card.opacity(0.96),
+                                    in: RoundedRectangle(
+                                        cornerRadius: 8))
+                        }
                     case .task(let card):
                         Button {
                             openTaskOccurrence(
@@ -21109,6 +21442,9 @@ struct ContentView: View {
     }
 
     private func open(_ item: LinkItem) {
+        // A cancelled tag drag may have left its
+        // marks on the tag bar.
+        clearTagDrag()
         store.markOpened(item)
         browserSession.open(
             item, timing: effectiveTiming(for: item)
@@ -22097,6 +22433,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.150", ["一覧・シンプル・予定一覧でサイトを上部のタグへドラッグして、タグを付けたり外したりできるようにしました。"]),
         ("7.149", ["「今日はやらない」の操作名を「また今度」に、戻す操作名「やらない解除」を「今やる」に変えました。"]),
         ("7.148", ["繰り返しではないタスクの「今日はやらない」を、終了させず今日だけ対象から外して明日また未完了で戻るようにしました。"]),
         ("7.147", ["小説画面のメニューから、今読んでいる話のWebページを別画面で見られるようにしました。"]),
