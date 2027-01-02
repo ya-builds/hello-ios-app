@@ -1107,15 +1107,19 @@ struct NovelSettings: Codable, Equatable {
     var autoMode: String = "off" // off / page / time
     var autoSeconds: Int = 30
     var fontScale: Double = 0 // 0 = 変更しない
-
     /// The one 小説の文字サイズ choice list, shared
     /// by the settings screen and the novel screen
     /// menu so the entrances cannot drift apart.
+    /// These coefficients are the novel text's
+    /// own: サイトの表示倍率 and the widget icon
+    /// size keep their separate values, so 大 and
+    /// 特大 intentionally mean different
+    /// multipliers there.
     static let fontScaleOptions:
         [(value: Double, label: String)] = [
         (0.0, "変更しない"), (0.85, "小"),
-        (1.0, "標準"), (1.15, "大"),
-        (1.3, "特大"), (1.5, "最大"),
+        (1.0, "標準"), (1.2, "大"),
+        (1.5, "特大"), (2.0, "最大"),
     ]
     var background: String = "default" // default / white / cream / mint / dark
 
@@ -1260,8 +1264,19 @@ struct NovelSettings: Codable, Equatable {
             label: "小説の文字サイズ")
         if !Self.fontScaleOptions.contains(
             where: { $0.value == fontScale }) {
-            decoder.decodeIssues?.recordUnreadable(
-                "小説の文字サイズ")
+            // 7.145で大・特大の係数を変えたため、
+            // 旧「大」1.15と旧「特大」1.3は選択肢に
+            // ない。変換はせず「変更しない」として
+            // 読むが、読めない記録は残さない。
+            // 記録すると小説設定の変更が保存され
+            // なくなり、選び直しも保存できないため。
+            // 旧「最大」1.5は新しい「特大」として
+            // そのまま読まれる。その他の値は
+            // 現行の保護どおり読めない記録を残す。
+            if fontScale != 1.15 && fontScale != 1.3 {
+                decoder.decodeIssues?.recordUnreadable(
+                    "小説の文字サイズ")
+            }
             fontScale = 0
         }
         background = container.tolerant(
@@ -12752,17 +12767,17 @@ struct NovelBarView: View {
     private var settings: NovelSettings {
         settingsObservation.settings
     }
-    // Base sizes for the text contents, scaled by
-    // the app's text size first; 小説の文字サイズ
-    // multiplies them in contentsFont below.
-    @ScaledMetric(relativeTo: .headline)
-    private var contentsTitleBaseSize = 17.0
-    @ScaledMetric(relativeTo: .subheadline)
-    private var contentsChapterBaseSize = 15.0
-    @ScaledMetric(relativeTo: .body)
-    private var contentsRowBaseSize = 17.0
-    @ScaledMetric(relativeTo: .caption)
-    private var contentsMarkBaseSize = 12.0
+    // Base sizes for the text contents. The app's
+    // text size (Dynamic Type) does not stack on
+    // top here: 小説の文字サイズ alone decides
+    // the size, multiplied in contentsFont below.
+    // The row base matches the body text's 16, so
+    // episode numbers and titles read at the same
+    // size as the body.
+    private let contentsTitleBaseSize = 17.0
+    private let contentsChapterBaseSize = 15.0
+    private let contentsRowBaseSize = 16.0
+    private let contentsMarkBaseSize = 12.0
 
     /// 小説の文字サイズ for the text contents:
     /// 「変更しない」 keeps the app's own size.
@@ -12782,9 +12797,27 @@ struct NovelBarView: View {
     @State private var showingSeconds = false
     @State private var showingEpisodeJump = false
     @State private var showingSavedContents = false
-    @State private var pendingUnsavedEntry:
+    /// The contents row waiting on the move
+    /// confirmation, with its wording and
+    /// whether confirming it also approves
+    /// fetching an unsaved episode over mobile
+    /// data (so the mobile-data confirmation
+    /// is not asked a second time).
+    @State private var pendingContentsEntry:
         NovelStore.SavedContentsEntry?
-    @State private var pendingUnsavedMessage: String?
+    @State private var pendingContentsMessage: String?
+    @State private var pendingContentsMobileConfirmed =
+        false
+    /// Whether episode titles and chapter
+    /// headings wrap in full in the text
+    /// contents. Not remembered: every opening
+    /// starts from the one-line display.
+    @State private var contentsWrapsTitles = false
+    /// The episode whose state bubble
+    /// （抽出済み / 未抽出 / 未保存 / 抽出失敗）
+    /// is showing beside its state icon.
+    @State private var markBubbleEpisode: Int?
+    @State private var markBubbleTask: Task<Void, Never>?
     @State private var contentsError: String?
     @State private var episodeText = ""
     @State private var episodeSliderValue = 1.0
@@ -12816,6 +12849,8 @@ struct NovelBarView: View {
                 ) {
                     if controller.isTextDisplay {
                         contentsError = nil
+                        contentsWrapsTitles = false
+                        markBubbleEpisode = nil
                         showingSavedContents = true
                     } else {
                         controller.goTop()
@@ -13098,6 +13133,9 @@ struct NovelBarView: View {
                                         .font(contentsFont(
                                             contentsChapterBaseSize,
                                             weight: .semibold))
+                                        .lineLimit(
+                                            contentsWrapsTitles
+                                                ? nil : 1)
                                         .foregroundStyle(
                                             .secondary)
                                         .accessibilityLabel(
@@ -13118,6 +13156,48 @@ struct NovelBarView: View {
                                         current,
                                         anchor: .center)
                                 }
+                            }
+                        }
+                        .toolbar {
+                            ToolbarItem(
+                                placement: .topBarTrailing
+                            ) {
+                                Button {
+                                    contentsWrapsTitles
+                                        .toggle()
+                                    // Keep the episode
+                                    // being read on
+                                    // screen across
+                                    // the row heights
+                                    // changing.
+                                    if let current =
+                                        controller
+                                            .currentEpisode {
+                                        DispatchQueue.main
+                                            .async {
+                                                proxy.scrollTo(
+                                                    current,
+                                                    anchor:
+                                                        .center)
+                                            }
+                                    }
+                                } label: {
+                                    Image(
+                                        systemName:
+                                            contentsWrapsTitles
+                                            ? "text.justify"
+                                            : "text.alignleft")
+                                        .foregroundStyle(
+                                            contentsWrapsTitles
+                                                ? Color.accentColor
+                                                : Color.secondary)
+                                }
+                                .accessibilityLabel(
+                                    "話タイトルと章見出しの折り返し")
+                                .accessibilityValue(
+                                    contentsWrapsTitles
+                                        ? "折り返して全部表示"
+                                        : "1行で表示")
                             }
                         }
                     }
@@ -13145,30 +13225,35 @@ struct NovelBarView: View {
                 }
             }
             .alert(
-                "アクセスしますか？",
+                "移動しますか？",
                 isPresented: Binding(
-                    get: { pendingUnsavedEntry != nil },
+                    get: { pendingContentsEntry != nil },
                     set: {
                         if !$0 {
-                            cancelPendingUnsavedEntry()
+                            cancelPendingContentsEntry()
                         }
                     })
             ) {
                 Button("やめる", role: .cancel) {
-                    cancelPendingUnsavedEntry()
+                    cancelPendingContentsEntry()
                 }
-                Button("アクセスする") {
-                    if let entry = pendingUnsavedEntry {
-                        pendingUnsavedEntry = nil
-                        pendingUnsavedMessage = nil
+                Button("移動する") {
+                    if let entry =
+                        pendingContentsEntry {
+                        let mobileConfirmed =
+                            pendingContentsMobileConfirmed
+                        pendingContentsEntry = nil
+                        pendingContentsMessage = nil
+                        pendingContentsMobileConfirmed =
+                            false
                         openContentsEntry(
                             entry,
-                            mobileFetchConfirmed: true)
+                            mobileFetchConfirmed:
+                                mobileConfirmed)
                     }
                 }
             } message: {
-                Text(pendingUnsavedMessage
-                    ?? "モバイル通信で未保存の話を取得しますか？")
+                Text(pendingContentsMessage ?? "")
             }
         }
     }
@@ -13183,6 +13268,15 @@ struct NovelBarView: View {
             : entry.hasNovelText ? "抽出済み"
             : entry.extractionFailed ? "抽出失敗"
             : "未抽出"
+        // The state by shape, not colour alone:
+        // a page with lines of text, a blank
+        // page, a cloud with a down arrow.
+        let markIcon: String = !entry.isSaved
+            ? "icloud.and.arrow.down"
+            : entry.hasNovelText ? "doc.text"
+            : entry.extractionFailed
+                ? "exclamationmark.circle"
+            : "doc"
         var rowLabel = "\(entry.episode)話"
         if let title = entry.title {
             rowLabel += " \(title)"
@@ -13191,74 +13285,146 @@ struct NovelBarView: View {
         if isCurrent {
             rowLabel += " 今読んでいる話"
         }
-        if entry.url == nil {
+        if entry.url == nil, !isCurrent {
             rowLabel +=
                 " 移動先が分からないため開けません"
         }
-        return Button {
-            if !entry.isSaved, let entryURL = entry.url,
-               let message = controller
-                .unsavedMoveConfirmationMessage(
-                    to: entryURL) {
-                // Mobile-data confirmation by fetch
-                // condition; cancelling queues the
-                // page as saved-pending and stays on
-                // the episode being read.
-                pendingUnsavedMessage = message
-                pendingUnsavedEntry = entry
-            } else {
-                openContentsEntry(entry)
-            }
-        } label: {
-            HStack(spacing: 8) {
-                Text("\(entry.episode)話")
-                    .font(contentsFont(
-                        contentsRowBaseSize,
-                        weight: isCurrent
-                            ? .bold : .regular))
-                    .monospacedDigit()
-                    .fixedSize(
-                        horizontal: true,
-                        vertical: false)
-                if let title = entry.title {
-                    Text(title)
+        return HStack(spacing: 8) {
+            Button {
+                tapContentsEntry(
+                    entry, isCurrent: isCurrent)
+            } label: {
+                HStack(spacing: 8) {
+                    // The episode being read is
+                    // underlined on its episode
+                    // number alone; no checkmark
+                    // and no bold.
+                    Text("\(entry.episode)話")
                         .font(contentsFont(
-                            contentsRowBaseSize,
-                            weight: isCurrent
-                                ? .bold : .regular))
-                        .lineLimit(1)
+                            contentsRowBaseSize))
+                        .underline(isCurrent)
+                        .monospacedDigit()
+                        .fixedSize(
+                            horizontal: true,
+                            vertical: false)
+                    if let title = entry.title {
+                        Text(title)
+                            .font(contentsFont(
+                                contentsRowBaseSize))
+                            .lineLimit(
+                                contentsWrapsTitles
+                                    ? nil : 1)
+                            .frame(
+                                maxWidth: .infinity,
+                                alignment: .leading)
+                    } else {
+                        Spacer(minLength: 0)
+                    }
                 }
-                Spacer(minLength: 8)
-                Text(mark)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(entry.url == nil && !isCurrent)
+            .opacity(
+                entry.url == nil && !isCurrent
+                    ? 0.45 : 1)
+            .accessibilityLabel(rowLabel)
+            // The state icon alone: tapping it
+            // neither moves nor asks, it shows
+            // the state word in a small bubble
+            // for two seconds, overlaid so the
+            // row and the title keep their size.
+            Button {
+                showMarkBubble(for: entry.episode)
+            } label: {
+                Image(systemName: markIcon)
                     .font(contentsFont(
-                        contentsMarkBaseSize))
+                        contentsMarkBaseSize + 3))
                     .foregroundStyle(.secondary)
-                    .fixedSize(
-                        horizontal: true,
-                        vertical: false)
-                if isCurrent {
-                    Image(systemName: "checkmark")
-                        .foregroundStyle(.tint)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(
+                "\(mark)。タップで状態を表示")
+            .overlay(alignment: .topTrailing) {
+                if markBubbleEpisode == entry.episode {
+                    Text(mark)
+                        .font(contentsFont(
+                            contentsMarkBaseSize))
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            .regularMaterial,
+                            in: Capsule())
+                        .shadow(radius: 3)
+                        .offset(x: 4, y: -30)
+                        .accessibilityHidden(true)
                 }
             }
-            .contentShape(Rectangle())
+            .zIndex(
+                markBubbleEpisode == entry.episode
+                    ? 1 : 0)
         }
-        .buttonStyle(.plain)
-        .disabled(entry.url == nil)
-        .opacity(entry.url == nil ? 0.45 : 1)
-        .accessibilityLabel(rowLabel)
     }
 
-    private func cancelPendingUnsavedEntry() {
-        guard let entry = pendingUnsavedEntry else {
+    /// A contents row was tapped. The episode
+    /// being read only closes the contents,
+    /// back to the place being read. Any other
+    /// episode asks first, saved or not; for an
+    /// unsaved episode the same one
+    /// confirmation also covers fetching it,
+    /// and over mobile data under a fetch
+    /// condition that confirms first, it says
+    /// so instead of asking twice. Cancelling
+    /// neither fetches nor moves (and does not
+    /// queue the page as saved-pending).
+    private func tapContentsEntry(
+        _ entry: NovelStore.SavedContentsEntry,
+        isCurrent: Bool
+    ) {
+        if isCurrent {
+            showingSavedContents = false
             return
         }
-        pendingUnsavedEntry = nil
-        pendingUnsavedMessage = nil
-        if let url = entry.url {
-            controller.queueUnsavedMoveOnCancel(
-                to: url)
+        guard let entryURL = entry.url else {
+            return
         }
+        let titlePart = entry.title.map {
+            "『\($0)』"
+        } ?? ""
+        let mobileConfirmed = !entry.isSaved
+            && controller
+                .unsavedMoveConfirmationMessage(
+                    to: entryURL) != nil
+        pendingContentsMessage = entry.isSaved
+            ? "\(entry.episode)話\(titlePart)へ移動しますか？"
+            : mobileConfirmed
+                ? "\(entry.episode)話\(titlePart)は未保存です。モバイル通信で取得して移動しますか？"
+                : "\(entry.episode)話\(titlePart)は未保存です。取得して移動しますか？"
+        pendingContentsMobileConfirmed =
+            mobileConfirmed
+        pendingContentsEntry = entry
+    }
+
+    private func showMarkBubble(for episode: Int) {
+        markBubbleTask?.cancel()
+        markBubbleEpisode = episode
+        markBubbleTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled,
+               markBubbleEpisode == episode {
+                markBubbleEpisode = nil
+            }
+        }
+    }
+
+    private func cancelPendingContentsEntry() {
+        pendingContentsEntry = nil
+        pendingContentsMessage = nil
+        pendingContentsMobileConfirmed = false
     }
 
     private func openContentsEntry(

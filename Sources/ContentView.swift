@@ -5624,6 +5624,17 @@ final class ListMeasurementCounters {
     var cardDidChangeDeferredCount = 0
 }
 
+/// The site-update result line, held apart so
+/// the novel screen's bottom line can observe
+/// it alone: passing the text itself into the
+/// novel screen redrew that screen (toolbar
+/// and open menu included) when a bulk update
+/// reported its result behind the page.
+@MainActor
+final class CheckResultTextHolder: ObservableObject {
+    @Published var text: String?
+}
+
 struct ContentView: View {
     @StateObject private var store = LinkStore()
     @StateObject private var browserSession = BrowserSession()
@@ -6004,7 +6015,11 @@ struct ContentView: View {
     /// each failed site contributes one reason.
     @State private var checkBatchFailureReasons:
         [UUID: UpdateFailureReason] = [:]
-    @State private var checkResultText: String?
+    @StateObject private var checkResultHolder =
+        CheckResultTextHolder()
+    private var checkResultText: String? {
+        checkResultHolder.text
+    }
     @State private var checkResultToken = UUID()
     @State private var lastPrefetchSkippedNoticeDay = ""
     @State private var showingBulkTags = false
@@ -9200,7 +9215,8 @@ struct ContentView: View {
                     SameURLSiteGroup.deleteHardness(of: $0) < SameURLSiteGroup.deleteHardness(of: $1)
                 } ?? "all"
                 return (scope, group.map(\.id))
-            }, onCardChanged: { cardDidChange() }, latestItem: { id in store.allRegistrations.first { $0.id == id } }, updateResultText: checkResultText, requestSiteUpdate: { requestSiteUpdateFromNovelScreen($0) }, confirmSiteUpdate: { confirmSiteUpdateFromNovelScreen($0) }, requestAllSitesUpdate: { requestAllSitesUpdateFromNovelScreen() }, confirmAllSitesUpdate: { confirmAllSitesUpdateFromNovelScreen(includeWiFiOnly: $0) })
+            }, onCardChanged: { cardDidChange() }, latestItem: { id in store.allRegistrations.first { $0.id == id } }, updateResultTextHolder: checkResultHolder, requestSiteUpdate: { requestSiteUpdateFromNovelScreen($0) }, confirmSiteUpdate: { confirmSiteUpdateFromNovelScreen($0) }, requestAllSitesUpdate: { requestAllSitesUpdateFromNovelScreen() }, confirmAllSitesUpdate: { confirmAllSitesUpdateFromNovelScreen(includeWiFiOnly: $0) })
+                .equatable()
                 .preferredColorScheme(appearanceColorScheme)
         }
         .fullScreenCover(
@@ -9246,7 +9262,7 @@ struct ContentView: View {
                         $0.id == id
                     }
                 },
-                updateResultText: checkResultText,
+                updateResultTextHolder: checkResultHolder,
                 requestSiteUpdate: {
                     requestSiteUpdateFromNovelScreen($0)
                 },
@@ -9261,6 +9277,7 @@ struct ContentView: View {
                         includeWiFiOnly: $0)
                 },
                 unregisteredPreview: preview)
+                .equatable()
                 .id(preview.id)
                 .preferredColorScheme(
                     appearanceColorScheme)
@@ -17617,12 +17634,14 @@ struct ContentView: View {
     }
 
     private func showCheckResult(_ text: String) {
-        checkResultText = text
+        checkResultHolder.text = text
         let token = UUID()
         checkResultToken = token
         Task {
             try? await Task.sleep(for: .seconds(5))
-            if checkResultToken == token { checkResultText = nil }
+            if checkResultToken == token {
+                checkResultHolder.text = nil
+            }
         }
     }
 
@@ -22058,6 +22077,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.145", ["テキスト版の目次で話をタップしたときに移動前に確認するようにし、保存状態をアイコンで表示して、話タイトルの折り返し表示も切り替えられるようにしました。", "テキスト版の目次の話数と話タイトルを、本文と同じ文字の大きさにしました。", "小説の文字サイズの「大」「特大」「最大」を、今までより大きくしました。", "小説画面で先取り中にメニューがちらちらし、スクロール位置が一番上へ戻る問題を直しました。"]),
         ("7.144", ["小説画面右上の再読み込みボタンで続き位置が1話目へ戻らないよう、登録済み小説では「このサイトを更新」と同じ処理を行うようにしました。", "更新や本文テキスト抽出の途中で端末の熱状態が変わったとき、診断記録に実行中・順番待ち・通信中・抽出中・抽出待ちと作業内容を残すようにしました。", "起動時に「最後のサイト」が開かない原因を調べられるよう、起動時判定と入口処理後の状態を診断記録に残すようにしました。", "予定一覧でも検索でサイトとタスクを絞り込み、積み上げ・空き時間・合計などを表示されている分だけで計算するようにしました。", "一括タグ付けで「適用」を押しても画面を閉じず、サイトの選択だけを外して続けてタグ付けできるようにしました。", "一括タグ付け画面の小説サイトに、現在の話数と総数、必要なときは保存済みの先も表示するようにしました。"]),
         ("7.143", ["予定一覧では、開始中のものを一番上に実際の開始時刻順で表示するようにしました。", "予定一覧で時間帯が重なっているものは、右端の縦線を赤く表示するようにしました。"]),
         ("7.142", ["小説の登録直後や画面を開き直したときも、選んだ表示方法で表示するようにしました。", "診断記録に、先取りで新しく保存できたページ数を出すようにしました。", "診断記録に、更新に失敗した理由の内訳を出すようにしました。"]),
@@ -27502,10 +27522,53 @@ enum PageDiagnostic {
     }
 }
 
+/// The opened-sites slice of `BrowserSession`:
+/// the only part the novel screen's body reads
+/// (which site is shown, whether 前のサイト /
+/// 次のサイト can move). The screen observes
+/// this alone, so the session's checking state
+/// changing site by site during a bulk update
+/// -- and its connectivity judgements -- do
+/// not redraw the screen (toolbar and open
+/// menu included) behind the page being read.
+/// Same shape as `NovelSettingsObservation`.
+@MainActor
+final class BrowserSessionOpenedObservation:
+    ObservableObject
+{
+    @Published private(set) var openedIDs: [UUID] = []
+    @Published private(set) var currentID: UUID?
+
+    func update(openedIDs: [UUID], currentID: UUID?) {
+        if self.openedIDs != openedIDs {
+            self.openedIDs = openedIDs
+        }
+        if self.currentID != currentID {
+            self.currentID = currentID
+        }
+    }
+}
+
 @MainActor
 final class BrowserSession: ObservableObject {
-    @Published private(set) var openedIDs: [UUID] = [] { didSet { saveOpened() } }
-    @Published var currentID: UUID? { didSet { saveOpened() } }
+    let openedObservation =
+        BrowserSessionOpenedObservation()
+    @Published private(set) var openedIDs: [UUID] = [] {
+        didSet {
+            saveOpened()
+            openedObservation.update(
+                openedIDs: openedIDs,
+                currentID: currentID)
+        }
+    }
+    @Published var currentID: UUID? {
+        didSet {
+            saveOpened()
+            openedObservation.update(
+                openedIDs: openedIDs,
+                currentID: currentID)
+        }
+    }
     @Published private(set) var checkingIDs: Set<UUID> = []
     /// Extra work (the unified novel check,
     /// prefetch, display entrance) that keeps
@@ -27567,6 +27630,8 @@ final class BrowserSession: ObservableObject {
         if let string = UserDefaults.standard.string(forKey: "pocketLink.currentID") {
             currentID = UUID(uuidString: string)
         }
+        openedObservation.update(
+            openedIDs: openedIDs, currentID: currentID)
         pathMonitor.pathUpdateHandler = { [weak self] path in
             // With a VPN (e.g. an ad-blocker) the default path uses the
             // tunnel interface even on Wi-Fi, so also watch a path
@@ -31660,7 +31725,72 @@ enum SiteUpdateRequestOutcome: Equatable {
     case needsAccessConfirmation
 }
 
-struct BrowserView: View {
+struct BrowserView: View, Equatable {
+    /// The list behind this screen redraws for
+    /// every site's update stamps during a bulk
+    /// update and hands this screen a fresh site
+    /// list each time. Rebuilding this screen
+    /// for that rebuilds its toolbar, and an
+    /// open site menu with it (flicker, scroll
+    /// back to the top) -- whether the prefetch
+    /// is this site's or another site's. So this
+    /// screen rebuilds only when what it shows
+    /// changes: the site list apart from the
+    /// stamps an update writes
+    /// (`strippingUpdateMetadata`, plus the
+    /// display magnification the menu shows),
+    /// the zoom, the sequence state, the edit
+    /// categories. The result line arrives
+    /// through its holder, observed by the
+    /// bottom line alone. The closures are
+    /// rebuilt by the list every redraw and are
+    /// not compared: they reach the site store
+    /// object and the list's state storage, and
+    /// operations look the site up fresh
+    /// through `latestItem`, so an older copy
+    /// never rolls stamps back. Moving to
+    /// another site still rebuilds through the
+    /// opened-sites observation below.
+    static func == (
+        lhs: BrowserView, rhs: BrowserView
+    ) -> Bool {
+        func sameSite(
+            _ a: LinkItem, _ b: LinkItem
+        ) -> Bool {
+            a == b
+                || (a.strippingUpdateMetadata()
+                    == b.strippingUpdateMetadata()
+                    && a.pageZoom == b.pageZoom)
+        }
+        // The whole list, apart from update
+        // stamps: which site is shown is the
+        // session's state, read through the
+        // opened-sites observation, so a move
+        // rebuilds through that instead.
+        guard lhs.items.count == rhs.items.count,
+              zip(lhs.items, rhs.items).allSatisfy({
+                  sameSite($0, $1)
+              })
+        else { return false }
+        return lhs.session === rhs.session
+            && sameSite(lhs.item, rhs.item)
+            && lhs.globalPageZoom
+                == rhs.globalPageZoom
+            && lhs.sequenceRemaining
+                == rhs.sequenceRemaining
+            && (lhs.onSequenceAction == nil)
+                == (rhs.onSequenceAction == nil)
+            && lhs.editCategories
+                == rhs.editCategories
+            && lhs.updateResultTextHolder
+                === rhs.updateResultTextHolder
+            && lhs.unregisteredPreview?.id
+                == rhs.unregisteredPreview?.id
+            && lhs.unregisteredPreview?
+                .registeredName
+                == rhs.unregisteredPreview?
+                    .registeredName
+    }
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     /// Settings alone, observed: this screen's
@@ -31684,7 +31814,16 @@ struct BrowserView: View {
     // NovelBarView observes the controller.
     @State private var novelController = NovelBrowserController()
     let item: LinkItem
-    @ObservedObject var session: BrowserSession
+    /// Held without observing the whole session:
+    /// its checking state changes site by site
+    /// during a bulk update, and observing it
+    /// redrew this screen (toolbar and open
+    /// menu included) for every other site.
+    /// Only the opened-sites slice below is
+    /// observed, which is all this body reads.
+    let session: BrowserSession
+    @ObservedObject private var openedObservation:
+        BrowserSessionOpenedObservation
     let items: [LinkItem]
     /// Effective fetch condition (strictest among
     /// same-URL registrations), resolved by the owner of
@@ -31716,7 +31855,8 @@ struct BrowserView: View {
     /// with the list's bottom notice: an update
     /// started from the novel screen reports at the
     /// bottom of the novel screen in the same words.
-    var updateResultText: String? = nil
+    var updateResultTextHolder:
+        CheckResultTextHolder? = nil
     /// このサイトを更新 / 一覧のサイトを全部更新 on
     /// the novel screen, run by the list's owner so
     /// they share the list's update entrances and
@@ -31757,6 +31897,82 @@ struct BrowserView: View {
     @State private var registeringPage:
         RegisteringPage?
 
+    init(
+        item: LinkItem,
+        session: BrowserSession,
+        items: [LinkItem],
+        effectiveTiming:
+            @escaping (LinkItem) -> CheckTiming,
+        globalPageZoom: Double,
+        sequenceRemaining: Int = 0,
+        onSequenceAction:
+            ((SequenceAction) -> Void)? = nil,
+        onExitSequence: @escaping () -> Void = {},
+        onChecked:
+            @escaping (UUID, Date, CheckFetchKind)
+                -> Void,
+        onZoomChanged:
+            @escaping (UUID, Double?) -> Void,
+        onUpdateItem:
+            @escaping (LinkItem) -> Void = { _ in },
+        editCategories: [String] = [],
+        editGroupInfo:
+            @escaping (LinkItem) -> (String, [UUID]) = {
+                _ in ("all", [])
+            },
+        onCardChanged: @escaping () -> Void = {},
+        latestItem:
+            @escaping (UUID) -> LinkItem? = {
+                _ in nil
+            },
+        updateResultTextHolder:
+            CheckResultTextHolder? = nil,
+        requestSiteUpdate:
+            @escaping (LinkItem)
+                -> SiteUpdateRequestOutcome = {
+                    _ in .started
+                },
+        confirmSiteUpdate:
+            @escaping (LinkItem) -> Void = { _ in },
+        requestAllSitesUpdate:
+            @escaping ()
+                -> SiteUpdateRequestOutcome = {
+                    .started
+                },
+        confirmAllSitesUpdate:
+            @escaping (Bool) -> Void = { _ in },
+        unregisteredPreview:
+            UnregisteredPagePreview? = nil
+    ) {
+        self.item = item
+        self.session = session
+        self._openedObservation = ObservedObject(
+            wrappedValue: session.openedObservation)
+        self.items = items
+        self.effectiveTiming = effectiveTiming
+        self.globalPageZoom = globalPageZoom
+        self.sequenceRemaining = sequenceRemaining
+        self.onSequenceAction = onSequenceAction
+        self.onExitSequence = onExitSequence
+        self.onChecked = onChecked
+        self.onZoomChanged = onZoomChanged
+        self.onUpdateItem = onUpdateItem
+        self.editCategories = editCategories
+        self.editGroupInfo = editGroupInfo
+        self.onCardChanged = onCardChanged
+        self.latestItem = latestItem
+        self.updateResultTextHolder =
+            updateResultTextHolder
+        self.requestSiteUpdate = requestSiteUpdate
+        self.confirmSiteUpdate = confirmSiteUpdate
+        self.requestAllSitesUpdate =
+            requestAllSitesUpdate
+        self.confirmAllSitesUpdate =
+            confirmAllSitesUpdate
+        self.unregisteredPreview =
+            unregisteredPreview
+    }
+
     private var isUnregisteredPreview: Bool {
         unregisteredPreview != nil
             && registeredAfterPreviewItem == nil
@@ -31773,7 +31989,9 @@ struct BrowserView: View {
             return unregisteredPreview.item
         }
         return items.first(
-            where: { $0.id == session.currentID }) ?? item
+            where: {
+                $0.id == openedObservation.currentID
+            }) ?? item
     }
 
     /// Fetch condition on this screen: an
@@ -32074,7 +32292,6 @@ struct BrowserView: View {
                         .id(currentItem.id)
                     FailureUpdatingOverlay(
                         page: page,
-                        session: session,
                         item: currentItem)
                         .id(currentItem.id)
                     SavedPageFallbackBanner(page: page)
@@ -32086,10 +32303,11 @@ struct BrowserView: View {
                         page: page,
                         itemID: currentItem.id,
                         bottomMessage: bottomMessage,
-                        updateResultText:
+                        updateResultTextHolder:
                             isNovel
                             && !isUnregisteredPreview
-                            ? updateResultText : nil)
+                            ? updateResultTextHolder
+                            : nil)
                 }
                 if isNovel && settingsObservation.settings.barPosition != "top" {
                     NovelBarView(
@@ -32216,84 +32434,81 @@ struct BrowserView: View {
             }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        onExitSequence()
-                        if !isUnregisteredPreview {
-                            session.leaveCurrentPage()
+                    BrowserBackButton(
+                        isUnregisteredPreview:
+                            isUnregisteredPreview) {
+                            onExitSequence()
+                            if !isUnregisteredPreview {
+                                session
+                                    .leaveCurrentPage()
+                            }
+                            dismiss()
                         }
-                        dismiss()
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 17, weight: .semibold))
-                    }
-                    .accessibilityLabel("一覧へ戻る")
+                    .equatable()
                 }
                 ToolbarItem(placement: .principal) {
-                    HStack(spacing: 10) {
-                        Button {
-                            session.move(by: -1)
-                        } label: {
-                            Image(systemName: "chevron.left")
-                        }
-                        .disabled(unregisteredPreview != nil || session.openedIDs.count < 2 || sequenceRemaining > 0)
-                        .accessibilityLabel("前のサイト")
-                        .fixedSize()
-                        .layoutPriority(1)
-                        BrowserTitleButton(
-                            item: currentItem,
-                            isNovel: isNovel,
-                            isUnregisteredPreview:
-                                isUnregisteredPreview,
-                            controller: novelController,
-                            page: page,
-                            showingSiteTitle:
-                                $showingSiteTitle,
-                            onUpdateItem: onUpdateItem,
-                            onRegisterPage: {
-                                beginRegistration($0)
-                            })
-                        Button {
-                            session.move(by: 1)
-                        } label: {
-                            Image(systemName: "chevron.right")
-                        }
-                        .disabled(unregisteredPreview != nil || session.openedIDs.count < 2 || sequenceRemaining > 0)
-                        .accessibilityLabel("次のサイト")
-                        .fixedSize()
-                        .layoutPriority(1)
-                    }
+                    BrowserPrincipalToolbarView(
+                        item: currentItem,
+                        isNovel: isNovel,
+                        isUnregisteredPreview:
+                            isUnregisteredPreview,
+                        canMove:
+                            unregisteredPreview == nil
+                            && openedObservation.openedIDs.count >= 2
+                            && sequenceRemaining == 0,
+                        controller: novelController,
+                        page: page,
+                        showingSiteTitle:
+                            $showingSiteTitle,
+                        onMove: { session.move(by: $0) },
+                        onUpdateItem: onUpdateItem,
+                        onRegisterPage: {
+                            beginRegistration($0)
+                        })
+                    .equatable()
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        if isNovel
-                            && !isUnregisteredPreview {
-                            // A registered novel: this
-                            // button is the shortcut for
-                            // the menu's このサイトを更新,
-                            // the same entrance, so the
-                            // reading position never
-                            // moves. Reloading the shown
-                            // address instead fetched
-                            // the base page out of the
-                            // undetermined-position fixed
-                            // display and overwrote the
-                            // position with episode 1.
-                            if requestSiteUpdate(
-                                latestItem(currentItem.id)
-                                    ?? currentItem)
-                                == .needsAccessConfirmation {
-                                showingSiteUpdateAccessPrompt =
+                    BrowserReloadButton(
+                        itemID: currentItem.id,
+                        isNovel: isNovel,
+                        isUnregisteredPreview:
+                            isUnregisteredPreview,
+                        timing: timing(for: currentItem),
+                        page: page) {
+                            if isNovel
+                                && !isUnregisteredPreview {
+                                // A registered novel:
+                                // this button is the
+                                // shortcut for the
+                                // menu's このサイトを更新,
+                                // the same entrance,
+                                // so the reading
+                                // position never
+                                // moves. Reloading
+                                // the shown address
+                                // instead fetched the
+                                // base page out of the
+                                // undetermined-position
+                                // fixed display and
+                                // overwrote the
+                                // position with
+                                // episode 1.
+                                if requestSiteUpdate(
+                                    latestItem(
+                                        currentItem.id)
+                                        ?? currentItem)
+                                    == .needsAccessConfirmation {
+                                    showingSiteUpdateAccessPrompt =
+                                        true
+                                }
+                            } else if needsNetworkConfirmation() {
+                                showingReloadAccessPrompt =
                                     true
+                            } else {
+                                page.loadFromNetwork()
                             }
-                        } else if needsNetworkConfirmation() {
-                            showingReloadAccessPrompt = true
-                        } else {
-                            page.loadFromNetwork()
                         }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .accessibilityLabel("再読み込み")
+                    .equatable()
 
                     BrowserSiteMenuView(
                         item: currentItem,
@@ -32522,15 +32737,39 @@ struct RegisteringPage: Identifiable {
 /// for some other reason (another site's
 /// episode numbers, before); `BrowserView`
 /// itself does not observe the page. The
-/// other two lines arrive as values, so their
-/// changes still come through `BrowserView`.
+/// result line is observed here through its
+/// holder alone, for the same reason.
 private struct BrowserBottomMessageView: View {
     @ObservedObject var page: WebPage
+    @ObservedObject private var resultHolder:
+        CheckResultTextHolder
+
+    init(
+        page: WebPage,
+        itemID: UUID,
+        bottomMessage: String?,
+        updateResultTextHolder:
+            CheckResultTextHolder?
+    ) {
+        self._page = ObservedObject(wrappedValue: page)
+        self.itemID = itemID
+        self.bottomMessage = bottomMessage
+        self.updateResultTextHolder =
+            updateResultTextHolder
+        self._resultHolder = ObservedObject(
+            wrappedValue: updateResultTextHolder
+                ?? CheckResultTextHolder())
+    }
     @ObservedObject private var activity =
         SiteUpdateActivityCenter.shared
     let itemID: UUID
     let bottomMessage: String?
-    let updateResultText: String?
+    /// Observed here alone, so a bulk update's
+    /// result line appearing behind the page
+    /// redraws only this line, never the
+    /// toolbar or an open menu above it.
+    var updateResultTextHolder:
+        CheckResultTextHolder?
 
     var body: some View {
         if let extractionFailureMessage =
@@ -32547,7 +32786,8 @@ private struct BrowserBottomMessageView: View {
             // as long as they stand, not only for
             // the result line's five seconds.
             BottomOneLineMessage(text: "更新中です")
-        } else if let updateResultText {
+        } else if let updateResultText =
+            resultHolder.text {
             BottomOneLineMessage(
                 text: updateResultText)
         }
@@ -32586,12 +32826,143 @@ private struct BottomOneLineMessage: View {
 /// the popup's buttons. This small view holds
 /// the novel controller for the popup;
 /// BrowserView itself does not observe it.
+/// Toolbar items that must not be rebuilt by
+/// the redraws behind the page being read
+/// (prefetch and update publishes, other
+/// sites' stamps): rebuilding a toolbar item
+/// rebuilds the open site menu with it, which
+/// flickers and scrolls it back to the top.
+/// Each compares only what it shows; the
+/// closures are rebuilt by the parent every
+/// redraw and are not compared. The site
+/// itself is compared by identity and title,
+/// so moving to another site rebuilds them,
+/// while an update stamp changing behind the
+/// page does not.
+private struct BrowserBackButton: View, Equatable {
+    static func == (
+        lhs: BrowserBackButton,
+        rhs: BrowserBackButton
+    ) -> Bool {
+        lhs.isUnregisteredPreview
+            == rhs.isUnregisteredPreview
+    }
+    let isUnregisteredPreview: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "chevron.left")
+                .font(
+                    .system(size: 17, weight: .semibold))
+        }
+        .accessibilityLabel("一覧へ戻る")
+    }
+}
+
+private struct BrowserPrincipalToolbarView:
+    View, Equatable
+{
+    static func == (
+        lhs: BrowserPrincipalToolbarView,
+        rhs: BrowserPrincipalToolbarView
+    ) -> Bool {
+        lhs.item.id == rhs.item.id
+            && lhs.item.title == rhs.item.title
+            && lhs.isNovel == rhs.isNovel
+            && lhs.isUnregisteredPreview
+                == rhs.isUnregisteredPreview
+            && lhs.canMove == rhs.canMove
+            && lhs.controller === rhs.controller
+            && lhs.page === rhs.page
+            && lhs.showingSiteTitle
+                == rhs.showingSiteTitle
+    }
+    let item: LinkItem
+    let isNovel: Bool
+    let isUnregisteredPreview: Bool
+    let canMove: Bool
+    let controller: NovelBrowserController
+    let page: WebPage
+    @Binding var showingSiteTitle: Bool
+    let onMove: (Int) -> Void
+    let onUpdateItem: (LinkItem) -> Void
+    let onRegisterPage: (RegisteringPage) -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button {
+                onMove(-1)
+            } label: {
+                Image(systemName: "chevron.left")
+            }
+            .disabled(!canMove)
+            .accessibilityLabel("前のサイト")
+            .fixedSize()
+            .layoutPriority(1)
+            BrowserTitleButton(
+                item: item,
+                isNovel: isNovel,
+                isUnregisteredPreview:
+                    isUnregisteredPreview,
+                controller: controller,
+                page: page,
+                showingSiteTitle: $showingSiteTitle,
+                onUpdateItem: onUpdateItem,
+                onRegisterPage: onRegisterPage)
+            Button {
+                onMove(1)
+            } label: {
+                Image(systemName: "chevron.right")
+            }
+            .disabled(!canMove)
+            .accessibilityLabel("次のサイト")
+            .fixedSize()
+            .layoutPriority(1)
+        }
+    }
+}
+
+private struct BrowserReloadButton: View, Equatable {
+    static func == (
+        lhs: BrowserReloadButton,
+        rhs: BrowserReloadButton
+    ) -> Bool {
+        lhs.itemID == rhs.itemID
+            && lhs.isNovel == rhs.isNovel
+            && lhs.isUnregisteredPreview
+                == rhs.isUnregisteredPreview
+            && lhs.timing == rhs.timing
+            && lhs.page === rhs.page
+    }
+    let itemID: UUID
+    let isNovel: Bool
+    let isUnregisteredPreview: Bool
+    let timing: CheckTiming
+    let page: WebPage
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "arrow.clockwise")
+        }
+        .accessibilityLabel("再読み込み")
+    }
+}
+
 private struct BrowserTitleButton: View {
     let item: LinkItem
     let isNovel: Bool
     let isUnregisteredPreview: Bool
-    @ObservedObject var controller:
-        NovelBrowserController
+    /// Held without observing: the button shows
+    /// only the title, and observing the
+    /// controller redrew this toolbar item on
+    /// every prefetch publish behind the page,
+    /// which rebuilt the open site menu beside
+    /// it (flicker, scroll back to the top).
+    /// The popup below is the view that
+    /// observes the controller.
+    let controller: NovelBrowserController
     let page: WebPage
     @Binding var showingSiteTitle: Bool
     let onUpdateItem: (LinkItem) -> Void
@@ -33504,8 +33875,13 @@ struct LoadingIndicator: View {
 /// text sizes instead of shrinking or
 /// truncating.
 struct FailureUpdatingOverlay: View {
+    // The session is not observed here: this
+    // overlay reads the page and the update
+    // activity alone, and the session's
+    // checking state changing site by site
+    // during a bulk update must not redraw
+    // anything on the reading screen.
     @ObservedObject var page: WebPage
-    @ObservedObject var session: BrowserSession
     @ObservedObject private var activity =
         SiteUpdateActivityCenter.shared
     @ObservedObject private var episodeProgress =
