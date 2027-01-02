@@ -5749,6 +5749,36 @@ private struct TagDropDelegate: DropDelegate {
     }
 }
 
+/// The three kinds of addition, in the one order
+/// both entrances show them: the list's 「＋」 menu
+/// and the home-icon long-press 「追加」 choice.
+/// Names and icons live here only, so the two
+/// entrances cannot drift apart; opening each kind
+/// is ContentView.openAddMenuItem.
+private enum AddMenuItem: CaseIterable, Identifiable {
+    case task
+    case site
+    case link
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .task: return "タスクを追加"
+        case .site: return "サイトを追加"
+        case .link: return "リンクで追加"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .task: return "checklist"
+        case .site: return "link"
+        case .link: return "doc.on.clipboard"
+        }
+    }
+}
+
 struct ContentView: View {
     @StateObject private var store = LinkStore()
     @StateObject private var browserSession = BrowserSession()
@@ -5849,6 +5879,11 @@ struct ContentView: View {
     @State private var showingAdd = false
     @State private var showingAddTask = false
     @State private var showingPasteLink = false
+    /// The home-icon long-press 「追加」 choice, and
+    /// the kind chosen in it, opened once the choice
+    /// sheet has finished closing.
+    @State private var showingAddChoice = false
+    @State private var pendingAddMenuItem: AddMenuItem?
     @State private var pastedLinkText = ""
     @State private var pastedLinkMessage: String?
     /// A website opened from 「リンクで追加」 before
@@ -9234,6 +9269,18 @@ struct ContentView: View {
             pasteLinkSheet
                 .preferredColorScheme(appearanceColorScheme)
         }
+        .sheet(isPresented: $showingAddChoice, onDismiss: {
+            // The chosen kind opens only after this
+            // sheet has closed; cancelling leaves
+            // nothing pending and lands on the list.
+            if let item = pendingAddMenuItem {
+                pendingAddMenuItem = nil
+                openAddMenuItem(item)
+            }
+        }) {
+            addChoiceSheet
+                .preferredColorScheme(appearanceColorScheme)
+        }
         .sheet(item: $pendingTaskConfirmation, onDismiss: { refreshListNow() }) { definition in
             TaskDefinitionEditView(
                 definition: definition,
@@ -10993,6 +11040,7 @@ struct ContentView: View {
             || browsingItem != nil
             || showingSettings || showingPomodoro
             || showingAdd || showingAddTask
+            || showingAddChoice
             || pendingTaskConfirmation != nil
             || sequenceTaskCard != nil
     }
@@ -14636,13 +14684,14 @@ struct ContentView: View {
             .buttonStyle(.plain)
             .accessibilityLabel("並び替え")
             Menu {
-                Button { showingAddTask = true } label: { Label("タスクを追加", systemImage: "checklist") }
-                Button { showingAdd = true } label: { Label("サイトを追加", systemImage: "link") }
-                Button {
-                    pastedLinkText = ""
-                    pastedLinkMessage = nil
-                    showingPasteLink = true
-                } label: { Label("リンクで追加", systemImage: "doc.on.clipboard") }
+                ForEach(AddMenuItem.allCases) { item in
+                    Button {
+                        openAddMenuItem(item)
+                    } label: {
+                        Label(item.title,
+                              systemImage: item.systemImage)
+                    }
+                }
             } label: {
                 Image(systemName: "plus")
                     .font(.system(size: 16, weight: .semibold))
@@ -21665,6 +21714,52 @@ struct ContentView: View {
         }
     }
 
+    /// Opens one kind of addition. The 「＋」 menu,
+    /// the long-press 「追加」 choice and the old
+    /// addTask / addSite actions all come through
+    /// here, so each kind opens the same screen
+    /// from every entrance.
+    private func openAddMenuItem(_ item: AddMenuItem) {
+        switch item {
+        case .task:
+            showingAddTask = true
+        case .site:
+            showingAdd = true
+        case .link:
+            pastedLinkText = ""
+            pastedLinkMessage = nil
+            showingPasteLink = true
+        }
+    }
+
+    /// The home-icon long-press 「追加」 choice: the
+    /// same three kinds, names, order and icons as
+    /// the list's 「＋」 menu, from the one
+    /// AddMenuItem definition.
+    private var addChoiceSheet: some View {
+        NavigationStack {
+            List(AddMenuItem.allCases) { item in
+                Button {
+                    pendingAddMenuItem = item
+                    showingAddChoice = false
+                } label: {
+                    Label(item.title,
+                          systemImage: item.systemImage)
+                }
+            }
+            .navigationTitle("追加")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("キャンセル") {
+                        showingAddChoice = false
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+
     private func handlePendingIntentAction() {
         let defaults = UserDefaults.standard
         guard let action = defaults.string(forKey: "pocketLink.pendingIntentAction") else { return }
@@ -21692,12 +21787,15 @@ struct ContentView: View {
             selectedTags = []
             showUntaggedOnly = false
             showingTodayRemainingOnly = true
+        case "add":
+            browsingItem = nil
+            showingAddChoice = true
         case "addTask":
             browsingItem = nil
-            showingAddTask = true
+            openAddMenuItem(.task)
         case "addSite":
             browsingItem = nil
-            showingAdd = true
+            openAddMenuItem(.site)
         default:
             break
         }
@@ -22713,6 +22811,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.153", ["ホーム画面のアイコン長押しで「今日の残り」「追加」「全更新」「ポモドーロ」を選べるようにし、長押しのタップが効かなかった問題を直しました。", "サイト画面で上のタイトルをタップすると開いているサイトの一覧が出て切り替えられるようにし、今までのタイトル全文などの表示は長押しで出すようにしました。"]),
         ("7.152", ["保存したページデータの内訳を、診断画面のスイッチをオンにしたときにドメインごとに測って診断記録に残せるようにしました。", "起動時に「最後のサイト」を開く処理を通常の開く処理にそろえ、診断記録に起動時判定を残すようにしました。", "小説の本文テキスト表示で目次を開いている間に、先取りで目次が作り直されてスクロール位置が戻らないようにしました。", "一覧の「＋」メニューの並びを「タスクを追加」「サイトを追加」「リンクで追加」の順に変えました。", "今日また今度にした単発タスクを、未来のタスク一覧の先頭の「また今度」区分に表示するようにしました。", "事前通知で選べる対象を、個別通知ルールの「対象」と同じ「全体・タグ・なし」のリストにしました。", "事前通知の行のゴミ箱を押しても消えなかった問題を直しました。", "タスクにもタスク用タグを複数付けられるようにし、一覧・通知・バッジ・傘タスクなどでも複数タグで判定するようにしました。", "通常の日・休みの日・追加した過ごし方の持ち方を統一し、休みの日の○日目と最後の日も選べるようにしました。"]),
         ("7.151", ["未来のタスク一覧で、同じ日の中では開始時刻順に並び、開始時刻のないタスクはその日の最後に表示されるようにしました。", "繰り返しタスクの定義を、繰り返し設定の編集画面と繰り返しタスク一覧の長押しからリンクで送れるようにしました。", "個別通知ルールに事前通知の組み合わせを登録し、開始時刻の前に通知できるようにしました。"]),
         ("7.150", ["一覧・シンプル・予定一覧でサイトを上部のタグへドラッグして、タグを付けたり外したりできるようにしました。"]),
@@ -28780,9 +28879,25 @@ final class BrowserSession: ObservableObject {
 
     func move(by offset: Int) {
         guard let currentID, let index = openedIDs.firstIndex(of: currentID), !openedIDs.isEmpty else { return }
-        refreshWiFiJudgement()
         let next = (index + offset + openedIDs.count) % openedIDs.count
-        let nextID = openedIDs[next]
+        switchSite(to: openedIDs[next])
+    }
+
+    /// The one opened-site switch, shared by
+    /// 前のサイト / 次のサイト and the title-tap
+    /// list of opened sites: leave the current
+    /// page, drop a failed retained page of the
+    /// next site, make it current, and give its
+    /// saved-page pending entries their
+    /// site-opened opportunity. Opening a site
+    /// from the list (`open`) is a different
+    /// entrance (it also runs the display update
+    /// check), so it stays separate.
+    func switchSite(to nextID: UUID) {
+        guard let currentID,
+              openedIDs.contains(nextID)
+        else { return }
+        refreshWiFiJudgement()
         // Switching sites leaves the current page and
         // opens the next one.
         if nextID != currentID, let leaving = pages[currentID] {
@@ -33133,14 +33248,32 @@ struct BrowserView: View, Equatable {
                         isUnregisteredPreview:
                             isUnregisteredPreview,
                         canMove:
-                            unregisteredPreview == nil
+                            !isUnregisteredPreview
                             && openedObservation.openedIDs.count >= 2
+                            && sequenceRemaining == 0,
+                        openedSites:
+                            openedObservation.openedIDs
+                            .compactMap { id in
+                                items.first(
+                                    where: {
+                                        $0.id == id
+                                    }).map {
+                                        BrowserOpenedSiteEntry(
+                                            id: $0.id,
+                                            title: $0.title)
+                                    }
+                            },
+                        canSwitchSites:
+                            !isUnregisteredPreview
                             && sequenceRemaining == 0,
                         controller: novelController,
                         page: page,
                         showingSiteTitle:
                             $showingSiteTitle,
                         onMove: { session.move(by: $0) },
+                        onSwitchSite: {
+                            session.switchSite(to: $0)
+                        },
                         onUpdateItem: onUpdateItem,
                         onRegisterPage: {
                             beginRegistration($0)
@@ -33567,6 +33700,19 @@ private struct BrowserBackButton: View, Equatable {
     }
 }
 
+/// One row of the title-tap list of opened
+/// sites: only what the list shows (the site
+/// and its title), so the equatable toolbar
+/// rebuilds when the opened sites or a title
+/// change, and not for update stamps changing
+/// behind the page being read.
+private struct BrowserOpenedSiteEntry:
+    Equatable, Identifiable
+{
+    let id: UUID
+    let title: String
+}
+
 private struct BrowserPrincipalToolbarView:
     View, Equatable
 {
@@ -33580,6 +33726,9 @@ private struct BrowserPrincipalToolbarView:
             && lhs.isUnregisteredPreview
                 == rhs.isUnregisteredPreview
             && lhs.canMove == rhs.canMove
+            && lhs.openedSites == rhs.openedSites
+            && lhs.canSwitchSites
+                == rhs.canSwitchSites
             && lhs.controller === rhs.controller
             && lhs.page === rhs.page
             && lhs.showingSiteTitle
@@ -33589,10 +33738,23 @@ private struct BrowserPrincipalToolbarView:
     let isNovel: Bool
     let isUnregisteredPreview: Bool
     let canMove: Bool
+    /// The opened sites in the order they were
+    /// opened, the same order 前のサイト /
+    /// 次のサイト cycle through.
+    let openedSites: [BrowserOpenedSiteEntry]
+    /// Whether switching between opened sites
+    /// is possible on this screen at all: not
+    /// while an unregistered preview is shown
+    /// and not while 順番にやる is running. The
+    /// title tap shows the opened-sites list
+    /// only then; otherwise it shows the title
+    /// popup, like the long press.
+    let canSwitchSites: Bool
     let controller: NovelBrowserController
     let page: WebPage
     @Binding var showingSiteTitle: Bool
     let onMove: (Int) -> Void
+    let onSwitchSite: (UUID) -> Void
     let onUpdateItem: (LinkItem) -> Void
     let onRegisterPage: (RegisteringPage) -> Void
 
@@ -33612,9 +33774,12 @@ private struct BrowserPrincipalToolbarView:
                 isNovel: isNovel,
                 isUnregisteredPreview:
                     isUnregisteredPreview,
+                openedSites: openedSites,
+                canSwitchSites: canSwitchSites,
                 controller: controller,
                 page: page,
                 showingSiteTitle: $showingSiteTitle,
+                onSwitchSite: onSwitchSite,
                 onUpdateItem: onUpdateItem,
                 onRegisterPage: onRegisterPage)
             Button {
@@ -33661,6 +33826,8 @@ private struct BrowserTitleButton: View {
     let item: LinkItem
     let isNovel: Bool
     let isUnregisteredPreview: Bool
+    let openedSites: [BrowserOpenedSiteEntry]
+    let canSwitchSites: Bool
     /// Held without observing: the button shows
     /// only the title, and observing the
     /// controller redrew this toolbar item on
@@ -33672,12 +33839,56 @@ private struct BrowserTitleButton: View {
     let controller: NovelBrowserController
     let page: WebPage
     @Binding var showingSiteTitle: Bool
+    let onSwitchSite: (UUID) -> Void
     let onUpdateItem: (LinkItem) -> Void
     let onRegisterPage: (RegisteringPage) -> Void
+    @State private var showingOpenedSites = false
+    /// Which of the two the one popover is
+    /// showing, kept while it dismisses so
+    /// closing the list does not flash the
+    /// title popup in its place.
+    private enum TitlePopover {
+        case openedSites
+        case siteTitle
+    }
+    @State private var presentedPopover:
+        TitlePopover = .siteTitle
+    /// A long press has opened the title popup
+    /// and the button's own tap may still fire
+    /// when the finger lifts; that one tap is
+    /// swallowed so the opened-sites list never
+    /// appears together with the popup. Cleared
+    /// when the tap is swallowed, and also when
+    /// the popup closes without a tap arriving.
+    @State private var swallowNextTap = false
+
+    /// The list is shown only when switching is
+    /// possible and the shown site is in it
+    /// (so its row can carry the check). With
+    /// one opened site the list is that one
+    /// checked row. Otherwise -- an
+    /// unregistered preview, 順番にやる running
+    /// -- the tap shows the title popup.
+    private var showsOpenedSitesOnTap: Bool {
+        canSwitchSites
+            && openedSites.contains {
+                $0.id == item.id
+            }
+    }
 
     var body: some View {
         Button {
-            showingSiteTitle = true
+            if swallowNextTap {
+                swallowNextTap = false
+                return
+            }
+            if showsOpenedSitesOnTap {
+                presentedPopover = .openedSites
+                showingOpenedSites = true
+            } else {
+                presentedPopover = .siteTitle
+                showingSiteTitle = true
+            }
         } label: {
             Text(item.title)
                 .font(.headline)
@@ -33686,20 +33897,134 @@ private struct BrowserTitleButton: View {
                 .foregroundStyle(.primary)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(
-            "\(item.title)。タップで全文を表示")
-        .popover(isPresented: $showingSiteTitle) {
-            BrowserSiteTitleView(
-                item: item,
-                isNovel: isNovel,
-                isUnregisteredPreview:
-                    isUnregisteredPreview,
-                controller: controller,
-                page: page,
-                isPresented: $showingSiteTitle,
-                onUpdateItem: onUpdateItem,
-                onRegisterPage: onRegisterPage)
+        .onLongPressGesture {
+            swallowNextTap = true
+            presentedPopover = .siteTitle
+            showingOpenedSites = false
+            showingSiteTitle = true
         }
+        .accessibilityLabel(
+            showsOpenedSitesOnTap
+                ? "\(item.title)。タップで開いているサイトの一覧を表示、長押しで全文を表示"
+                : "\(item.title)。タップまたは長押しで全文を表示")
+        .accessibilityAction(
+            named: "全文と登録を表示"
+        ) {
+            presentedPopover = .siteTitle
+            showingOpenedSites = false
+            showingSiteTitle = true
+        }
+        .onChange(of: showingSiteTitle) {
+            _, isShowing in
+            if !isShowing {
+                swallowNextTap = false
+            }
+        }
+        // One popover for both: the tap list and
+        // the long-press title popup never show
+        // together, and two popover modifiers on
+        // one button would not both present.
+        .popover(
+            isPresented: Binding(
+                get: {
+                    showingOpenedSites
+                        || showingSiteTitle
+                },
+                set: { isPresented in
+                    if !isPresented {
+                        showingOpenedSites = false
+                        showingSiteTitle = false
+                    }
+                })
+        ) {
+            if presentedPopover == .openedSites {
+                BrowserOpenedSitesView(
+                    openedSites: openedSites,
+                    currentID: item.id,
+                    isPresented:
+                        $showingOpenedSites,
+                    onSwitchSite: onSwitchSite)
+            } else {
+                BrowserSiteTitleView(
+                    item: item,
+                    isNovel: isNovel,
+                    isUnregisteredPreview:
+                        isUnregisteredPreview,
+                    controller: controller,
+                    page: page,
+                    isPresented: $showingSiteTitle,
+                    onUpdateItem: onUpdateItem,
+                    onRegisterPage: onRegisterPage)
+            }
+        }
+    }
+}
+
+/// The title-tap list of opened sites, in the
+/// order they were opened. The shown site
+/// carries a check; tapping another site
+/// closes the list and switches to it through
+/// the same switch 前のサイト / 次のサイト
+/// use, and tapping the shown site only
+/// closes the list. There is no way to close
+/// a site from this list. Titles show up to
+/// two lines; the full title is the long-press
+/// popup's. This view observes nothing, so
+/// updates behind the page being read never
+/// rebuild the open list.
+private struct BrowserOpenedSitesView: View {
+    let openedSites: [BrowserOpenedSiteEntry]
+    let currentID: UUID
+    @Binding var isPresented: Bool
+    let onSwitchSite: (UUID) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(openedSites) { site in
+                Button {
+                    isPresented = false
+                    if site.id != currentID {
+                        onSwitchSite(site.id)
+                    }
+                } label: {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(
+                            systemName: "checkmark"
+                        )
+                        .font(
+                            .body.weight(.semibold))
+                        .opacity(
+                            site.id == currentID
+                                ? 1 : 0)
+                        .accessibilityHidden(true)
+                        Text(site.title)
+                            .lineLimit(2)
+                            .multilineTextAlignment(
+                                .leading)
+                            .fixedSize(
+                                horizontal: false,
+                                vertical: true)
+                            .frame(
+                                maxWidth: .infinity,
+                                alignment: .leading)
+                    }
+                    .contentShape(Rectangle())
+                    .padding(.vertical, 10)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(
+                    site.id == currentID
+                        ? "\(site.title)、表示中"
+                        : site.title)
+                if site.id != openedSites.last?.id {
+                    Divider()
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .frame(width: 320, alignment: .leading)
+        .presentationCompactAdaptation(.popover)
     }
 }
 

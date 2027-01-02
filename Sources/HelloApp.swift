@@ -14,14 +14,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         UNUserNotificationCenter.current().delegate = self
         application.shortcutItems = [
             UIApplicationShortcutItem(type: "todayRemaining", localizedTitle: "今日の残り", localizedSubtitle: nil, icon: UIApplicationShortcutIcon(systemImageName: "pawprint.fill")),
-            UIApplicationShortcutItem(type: "addTask", localizedTitle: "タスクを追加", localizedSubtitle: nil, icon: UIApplicationShortcutIcon(systemImageName: "checklist")),
-            UIApplicationShortcutItem(type: "addSite", localizedTitle: "サイトを追加", localizedSubtitle: nil, icon: UIApplicationShortcutIcon(systemImageName: "link")),
-            UIApplicationShortcutItem(type: "refreshAll", localizedTitle: "全更新", localizedSubtitle: nil, icon: UIApplicationShortcutIcon(systemImageName: "arrow.clockwise"))
+            UIApplicationShortcutItem(type: "add", localizedTitle: "追加", localizedSubtitle: nil, icon: UIApplicationShortcutIcon(systemImageName: "plus")),
+            UIApplicationShortcutItem(type: "refreshAll", localizedTitle: "全更新", localizedSubtitle: nil, icon: UIApplicationShortcutIcon(systemImageName: "arrow.clockwise")),
+            UIApplicationShortcutItem(type: "pomodoro", localizedTitle: "ポモドーロ", localizedSubtitle: nil, icon: UIApplicationShortcutIcon(systemImageName: "timer"))
         ]
-        if let shortcutItem = launchOptions?[.shortcutItem] as? UIApplicationShortcutItem {
-            handleShortcut(shortcutItem)
-            return false
-        }
         return true
     }
 
@@ -47,13 +43,52 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         CoreDatabase.invalidatePreparationCache()
     }
 
-    func application(_ application: UIApplication, performActionFor shortcutItem: UIApplicationShortcutItem, completionHandler: @escaping (Bool) -> Void) {
-        handleShortcut(shortcutItem)
-        completionHandler(true)
+    /// This app is scene-based (SwiftUI WindowGroup),
+    /// so iOS delivers home-icon long-press taps to
+    /// the scene, not to the app delegate: a cold
+    /// launch carries the item in the connecting
+    /// options and a warm one calls the scene
+    /// delegate's performActionFor. The old
+    /// app-delegate receivers (launchOptions /
+    /// application performActionFor) never fired
+    /// here, so they are removed rather than kept
+    /// as a second, misleading route.
+    func application(
+        _ application: UIApplication,
+        configurationForConnecting connectingSceneSession: UISceneSession,
+        options: UIScene.ConnectionOptions
+    ) -> UISceneConfiguration {
+        let configuration = UISceneConfiguration(
+            name: nil,
+            sessionRole: connectingSceneSession.role)
+        configuration.delegateClass = SceneDelegate.self
+        return configuration
     }
 
-    private func handleShortcut(_ shortcutItem: UIApplicationShortcutItem) {
+    /// The one route every home-icon long-press tap
+    /// takes, cold or warm. ポモドーロ joins the
+    /// existing pendingOpenPomodoro route (the same
+    /// one a Pomodoro notification takes, Face ID
+    /// hold included); the rest join
+    /// pendingIntentAction, which ContentView
+    /// already holds while locked.
+    static func handleShortcut(
+        _ shortcutItem: UIApplicationShortcutItem
+    ) {
+        PageDiagnostic.record(
+            "ホームアイコン長押し 種別="
+                + shortcutItem.type)
         let defaults = UserDefaults.standard
+        if shortcutItem.type == "pomodoro" {
+            defaults.set(
+                true,
+                forKey: "pocketLink.pendingOpenPomodoro")
+            NotificationCenter.default.post(
+                name: Notification.Name(
+                    "pocketLink.openPomodoro"),
+                object: nil)
+            return
+        }
         defaults.set(shortcutItem.type, forKey: "pocketLink.pendingIntentAction")
         defaults.set("", forKey: "pocketLink.pendingIntentValue")
         NotificationCenter.default.post(name: Notification.Name("pocketLink.pendingIntentAction"), object: nil)
@@ -328,6 +363,34 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             StartedEntryLiveActivityActionHandler.syncCurrentStored()
             await BackgroundHomeUpdater.runIfAppNotActive()
         }
+    }
+}
+
+/// Receives home-icon long-press taps for the
+/// SwiftUI scene: the connecting options on a cold
+/// launch, performActionFor while the app is in
+/// the background. Both hand the item to the one
+/// AppDelegate.handleShortcut route. SwiftUI still
+/// creates and owns the window; this delegate
+/// creates nothing.
+final class SceneDelegate: NSObject, UIWindowSceneDelegate {
+    func scene(
+        _ scene: UIScene,
+        willConnectTo session: UISceneSession,
+        options connectionOptions: UIScene.ConnectionOptions
+    ) {
+        if let shortcutItem = connectionOptions.shortcutItem {
+            AppDelegate.handleShortcut(shortcutItem)
+        }
+    }
+
+    func windowScene(
+        _ windowScene: UIWindowScene,
+        performActionFor shortcutItem: UIApplicationShortcutItem,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        AppDelegate.handleShortcut(shortcutItem)
+        completionHandler(true)
     }
 }
 
