@@ -736,8 +736,20 @@ extension LinkItem {
     }
 }
 
-func actualDurationText(_ seconds: Int) -> String {
+/// An actual / elapsed duration. The default form is
+/// minutes and seconds (90分37秒); the schedule list
+/// passes `hoursAndMinutes` so its rows read in hours
+/// and minutes (1時間30分), truncated to whole minutes.
+/// Zero stays 0秒 in both forms: a startless completion
+/// registers zero seconds and keeps showing it.
+func actualDurationText(
+    _ seconds: Int, hoursAndMinutes: Bool = false
+) -> String {
     let value = max(0, seconds)
+    if hoursAndMinutes {
+        if value == 0 { return "0秒" }
+        return scheduleMinutesText(minutes: value / 60)
+    }
     if value < 60 { return "\(value)秒" }
     if value % 60 == 0 { return "\(value / 60)分" }
     return "\(value / 60)分\(value % 60)秒"
@@ -5950,7 +5962,7 @@ struct ContentView: View {
     @State private var taskEditNavigationEnabled = false
     /// Repeat whose 「タスクを作成」 creation screen is open.
     @State private var creatingTaskDefinition: TaskDefinition?
-    /// Card whose 「新規タスクを作成」 screen is open.
+    /// Card whose 流用 screen is open.
     @State private var creatingFromCard: TaskCardData?
     /// Task whose settings are being saved as a template (name alert).
     @State private var templateSaveDefinition: TaskDefinition?
@@ -9115,7 +9127,7 @@ struct ContentView: View {
             .preferredColorScheme(appearanceColorScheme)))
     }
 
-    /// 「新規タスクを作成」 from one card, shared by the
+    /// 流用 from one card, shared by the
     /// normal list menu and the occurrence / past / future
     /// screens.
     private func newTaskCreatorView(
@@ -12709,7 +12721,7 @@ struct ContentView: View {
                                 .fixedSize(
                                     horizontal: true,
                                     vertical: false)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(.primary)
                             Image(systemName:
                                 "chevron.up.chevron.down")
                                 .font(.caption)
@@ -15168,14 +15180,20 @@ struct ContentView: View {
             guard let startedAt = values.runningStartedAt
             else { return nil }
             return "経過" + actualDurationText(
-                Int(max(0, listNow.timeIntervalSince(startedAt))))
+                Int(max(0, listNow.timeIntervalSince(startedAt))),
+                hoursAndMinutes: true)
         case .completed:
             if let actual = values.displayActualSeconds {
-                return "実績" + actualDurationText(actual)
+                return "実績" + actualDurationText(
+                    actual, hoursAndMinutes: true)
             }
-            return values.estimateMinutes.map { "目安\($0)分" }
+            return values.estimateMinutes.map {
+                "目安" + scheduleMinutesText(minutes: $0)
+            }
         case .unstarted, .skipped:
-            return values.estimateMinutes.map { "目安\($0)分" }
+            return values.estimateMinutes.map {
+                "目安" + scheduleMinutesText(minutes: $0)
+            }
         }
     }
 
@@ -16496,7 +16514,9 @@ struct ContentView: View {
         Button {
             creatingFromCard = card
         } label: {
-            Label("新規タスクを作成", systemImage: "plus.circle")
+            Label(taskReuseButtonTitle(
+                        repeatKind: card.definition.repeatKind),
+                      systemImage: "plus.circle")
         }
         Button {
             // The template keeps this occurrence's effective
@@ -22944,6 +22964,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.158", ["タスクの「新規タスクを作成」を、単発タスクでは「流用して新規タスクを作成」、繰り返しタスクでは「流用して1回分を作成」に変更し、開く画面のタイトルにも「流用」を入れるようにしました。", "予定一覧で、経過・実績・目安時間が60分以上のとき、時間と分で表示するようにしました。経過時間は分までの表示にしました。", "設定の「起動時」の行の文字色を通常の色にしました。"]),
         ("7.157", ["設定の「起動時」の選択肢の名前を、上から「一覧＋前回サイトなし」「一覧＋前回サイトあり」「最後に見たサイト」にし、折り返さず1行で見えるようにしました。"]),
         ("7.156", ["予定一覧で、開始中の予定がなく次の予定まで空いているときに「次の予定までの時間」を表示するようにしました。"]),
         ("7.155", ["小説の保存ページで、スクリプトとCSSを話ごとに保存せず、ドメインに1つの共通部品として保存するようにし、保存データの容量を減らしました。", "サイト画面で上のタイトルを長押ししても、今までのタイトル全文などの表示が出なかった問題を直しました。", "設定の「起動時」の選択肢の並びと名前を、上から「一覧＋前回サイトなし」「前回サイト復元」「最後のサイト」になるようにしました。", "未来のタスク一覧で「また今度」区分の場所を、検索条件の下、明日の区分の上にしました。", "過去のタスク、未来のタスク、繰り返し、お掃除確認のプレビューの画面で「閉じる」の場所を右上から左上にしました。"]),

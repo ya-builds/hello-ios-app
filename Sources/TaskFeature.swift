@@ -8287,7 +8287,24 @@ extension View {
     }
 }
 
-/// The long-press 「新規タスクを作成」 / 「テンプレートに保存」
+/// The one name judgement for making a task by reusing
+/// an existing one: a one-off task is reused into a new
+/// task, a repeating task into one more occurrence.
+/// Every button and screen title for this route reads
+/// these, so the wording never splits by surface.
+func taskReuseButtonTitle(repeatKind: TaskRepeatKind) -> String {
+    repeatKind == .once
+        ? "流用して新規タスクを作成"
+        : "流用して1回分を作成"
+}
+
+func taskReuseScreenTitle(repeatKind: TaskRepeatKind) -> String {
+    repeatKind == .once
+        ? "流用して作成"
+        : "流用して1回分を作成"
+}
+
+/// The long-press reuse / 「テンプレートに保存」
 /// buttons, shared by the past and future rows (and the
 /// template button of a definition row). Each button is
 /// shown only when its route exists, so a surface with
@@ -8296,6 +8313,7 @@ extension View {
 func taskCreateAndTemplateMenuButtons(
     showCreate: Bool,
     showTemplate: Bool,
+    repeatKind: TaskRepeatKind = .once,
     onCreateNewTask: @escaping () -> Void,
     onSaveTemplate: @escaping () -> Void
 ) -> some View {
@@ -8303,7 +8321,8 @@ func taskCreateAndTemplateMenuButtons(
         Button {
             onCreateNewTask()
         } label: {
-            Label("新規タスクを作成", systemImage: "plus.circle")
+            Label(taskReuseButtonTitle(repeatKind: repeatKind),
+                  systemImage: "plus.circle")
         }
     }
     if showTemplate {
@@ -8796,7 +8815,7 @@ struct TaskDefinitionEditView: View {
 
     private var definitionEditorTitle: String {
         if editingTemplate != nil { return "テンプレートを編集" }
-        if isNewDraft { return "新しいタスク" }
+        if isNewDraft { return taskReuseScreenTitle(repeatKind: .once) }
         if isConfirmation { return "タスクを追加" }
         guard definition != nil else { return "新しいタスク" }
         return repeatKind == .once
@@ -9653,6 +9672,10 @@ struct TaskOccurrenceEditView: View {
     }
 
     var mode: Mode = .editOccurrence
+    /// Title for the create-from-repeat screen when it was
+    /// opened by reusing an existing occurrence; nil keeps
+    /// 「タスクを作成」 for the repeat editor's own route.
+    var creationTitle: String? = nil
     @Environment(\.dismiss) private var dismiss
 
     let card: TaskCardData
@@ -9692,7 +9715,7 @@ struct TaskOccurrenceEditView: View {
     /// Previous/next sequence from the normal or future list.
     /// Nil for creation and other entrances.
     var navigationContext: TaskEditNavigationContext? = nil
-    /// 「新規タスクを作成」 from this occurrence. Shown only
+    /// 流用 from this occurrence. Shown only
     /// in edit mode when set; unsaved changes are saved
     /// first, and the caller opens the creation screen over
     /// this detail instead of replacing it.
@@ -9785,12 +9808,14 @@ struct TaskOccurrenceEditView: View {
          onReopen: (() -> Void)? = nil,
          onDeleteOccurrence: (() -> Void)? = nil,
          mode: Mode = .editOccurrence,
+         creationTitle: String? = nil,
          initialDay: Date? = nil,
          navigationContext: TaskEditNavigationContext? = nil,
          onCreateNewTask: (() -> Void)? = nil,
          onSaveTemplate: (() -> Void)? = nil,
          opensDefinitionEditorInPlace: Bool = false) {
         self.mode = mode
+        self.creationTitle = creationTitle
         self.card = card
         self.onSaveMemo = onSaveMemo
         self.onSaveDefinition = onSaveDefinition
@@ -10097,7 +10122,7 @@ struct TaskOccurrenceEditView: View {
 
     /// 「タスクを送る」: shares the add-task link for this
     /// task, link only, through the share sheet. Unsaved
-    /// changes are saved first, like 「新規タスクを作成」,
+    /// changes are saved first, like 流用,
     /// and the link is built from the values on screen
     /// (this occurrence's effective values) plus the
     /// definition's repeat settings, so it carries what
@@ -10253,7 +10278,7 @@ struct TaskOccurrenceEditView: View {
                 .disabled(mode == .preview)
             }
             .navigationTitle(mode == .createFromRepeat
-                ? "タスクを作成"
+                ? (creationTitle ?? "タスクを作成")
                 : (mode == .preview
                     ? "作成予定"
                     : (card.definition.repeatKind == .once
@@ -10558,7 +10583,8 @@ struct TaskOccurrenceEditView: View {
                                 if hasUnsavedChanges { saveAll() }
                                 onCreateNewTask()
                             } label: {
-                                Label("新規タスクを作成",
+                                Label(taskReuseButtonTitle(
+                                        repeatKind: card.definition.repeatKind),
                                       systemImage: "plus.circle")
                             }
                         }
@@ -10639,7 +10665,7 @@ struct TaskOccurrenceNavigationView: View {
     var definitionEditor:
         ((TaskDefinition, String?,
           @escaping (TaskDefinition) -> Void) -> AnyView)? = nil
-    /// Builds the 「新規タスクを作成」 screen for a card,
+    /// Builds the 流用 screen for a card,
     /// sheeted over the detail.
     var newTaskCreator: ((TaskCardData) -> AnyView)? = nil
     /// Saves a template from the detail, through the shared
@@ -10731,7 +10757,7 @@ struct TaskOccurrenceNavigationView: View {
     }
 
     /// The card as last saved in this sequence. The detail
-    /// saves unsaved changes before 「新規タスクを作成」 /
+    /// saves unsaved changes before 流用 /
     /// 「テンプレートに保存」, and that save replaces the
     /// item here, so reading the card back from `items`
     /// carries the values just saved instead of the
@@ -11050,11 +11076,15 @@ struct TaskManualCreationView: View {
                     effectiveDay: day))
             },
             mode: .createFromRepeat,
+            creationTitle: sourceCard == nil
+                ? nil
+                : taskReuseScreenTitle(
+                    repeatKind: definition.repeatKind),
             initialDay: initialCalendarDay)
     }
 }
 
-/// 「新規タスクを作成」 from an existing card. When the
+/// 流用 from an existing card. When the
 /// latest definition behind the card still repeats, this is
 /// the manual creation screen for that repeat, starting
 /// from the card's effective values on the logical today.
@@ -11253,7 +11283,7 @@ struct TaskDefinitionListView: View {
     /// over through `onEditOccurrence`.
     var occurrenceEditor:
         ((TaskCardData, [TaskEditNavigationItem]) -> AnyView)? = nil
-    /// Builds the 「新規タスクを作成」 screen for a past /
+    /// Builds the 流用 screen for a past /
     /// future row's long-press menu, sheeted over this list.
     var newTaskCreator: ((TaskCardData) -> AnyView)? = nil
 
@@ -11753,6 +11783,7 @@ struct TaskDefinitionListView: View {
                 taskCreateAndTemplateMenuButtons(
                     showCreate: newTaskCreator != nil,
                     showTemplate: onSaveTemplate != nil,
+                    repeatKind: card.definition.repeatKind,
                     onCreateNewTask: { newTaskCard = card },
                     onSaveTemplate: {
                         templateSaveDefinition = card
@@ -12171,6 +12202,7 @@ struct TaskDefinitionListView: View {
         taskCreateAndTemplateMenuButtons(
             showCreate: newTaskCreator != nil,
             showTemplate: onSaveTemplate != nil,
+            repeatKind: card.definition.repeatKind,
             onCreateNewTask: { newTaskCard = card },
             onSaveTemplate: {
                 templateSaveDefinition = card
@@ -12226,6 +12258,7 @@ struct TaskDefinitionListView: View {
         taskCreateAndTemplateMenuButtons(
             showCreate: false,
             showTemplate: onSaveTemplate != nil,
+            repeatKind: definition.repeatKind,
             onCreateNewTask: {},
             onSaveTemplate: {
                 templateSaveDefinition = definition
